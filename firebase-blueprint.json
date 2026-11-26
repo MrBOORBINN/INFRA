@@ -1,0 +1,323 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "A user of the application",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID" },
+        "email": { "type": "string", "description": "User email address" },
+        "displayName": { "type": "string", "description": "User display name" },
+        "photoURL": { "type": "string", "description": "User profile photo URL" },
+        "createdAt": { "type": "timestamp", "description": "Account creation time" }
+      },
+      "required": ["uid", "email"]
+    },
+    "Session": {
+      "title": "Session",
+      "description": "A chat session",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner UID" },
+        "title": { "type": "string", "description": "Session title" },
+        "createdAt": { "type": "timestamp", "description": "Creation time" },
+        "updatedAt": { "type": "timestamp", "description": "Last update time" }
+      },
+      "required": ["userId", "title", "createdAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "A chat message within a session",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "description": "Parent session ID" },
+        "userId": { "type": "string", "description": "Owner UID" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "description": "Message content" },
+        "timestamp": { "type": "number", "description": "Message timestamp" },
+        "reaction": { "type": "string", "description": "User reaction / feedback", "enum": ["thumbs_up", "thumbs_down", "heart"] }
+      },
+      "required": ["sessionId", "userId", "role", "content", "timestamp"]
+    },
+    "NotebookSnippet": {
+      "title": "NotebookSnippet",
+      "description": "A highlighted snippet saved to personal notebook",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner UID" },
+        "text": { "type": "string", "description": "Snippet content" },
+        "note": { "type": "string", "description": "Personal notes on snippet" },
+        "color": { "type": "string", "description": "Highlight color code" },
+        "tag": { "type": "string", "description": "Category or tag" },
+        "messageId": { "type": "string", "description": "Source message ID" },
+        "sessionId": { "type": "string", "description": "Source session ID" },
+        "sessionTitle": { "type": "string", "description": "Source session title" },
+        "createdAt": { "type": "number", "description": "Creation timestamp" }
+      },
+      "required": ["userId", "text", "createdAt"]
+    },
+    "Memory": {
+      "title": "Memory",
+      "description": "A long-term account-based memory record",
+      "type": "object",
+      "properties": {
+        "user_id": { "type": "string", "description": "Immutable owner UID" },
+        "memory": { "type": "string", "description": "The concise factual memory content", "maxLength": 1000 },
+        "category": { "type": "string", "enum": ["preference", "project", "skill", "workflow", "other"] },
+        "importance": { "type": "number", "description": "Importance score 0 to 100" },
+        "confidence": { "type": "number", "description": "Confidence score 0 to 100" },
+        "source": { "type": "string", "description": "Source of memory" },
+        "created_at": { "type": "string", "description": "ISO timestamp string of creation" },
+        "updated_at": { "type": "string", "description": "ISO timestamp string of last update" }
+      },
+      "required": ["user_id", "memory", "category", "importance", "confidence"]
+    },
+    "PersonalAssistant": {
+      "title": "PersonalAssistant",
+      "description": "User PAIP-provisioned assistant profile and learning config",
+      "type": "object",
+      "properties": {
+        "assistantId": { "type": "string" },
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "avatar": { "type": "string" },
+        "personality": { "type": "string" },
+        "customInstructions": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["assistantId", "userId", "name"]
+    },
+    "KnowledgeNode": {
+      "title": "KnowledgeNode",
+      "description": "Isolated knowledge graph record for user assistant",
+      "type": "object",
+      "properties": {
+        "nodeId": { "type": "string" },
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "category": { "type": "string" },
+        "confidence": { "type": "number" },
+        "lastReinforced": { "type": "string" }
+      },
+      "required": ["nodeId", "userId", "title", "content", "category"]
+    },
+    "AccountPolicy": {
+      "title": "AccountPolicy",
+      "description": "Server-only minimized age policy record (no raw DOB/PII)",
+      "type": "object",
+      "properties": {
+        "ageTier": { "type": "string", "enum": ["under_13", "teen", "adult"] },
+        "teenSafetyLocked": { "type": "boolean" },
+        "policyUpdatedAt": { "type": "string" }
+      },
+      "required": ["ageTier", "teenSafetyLocked"]
+    },
+    "CloudFile": {
+      "title": "CloudFile",
+      "description": "INFCLOUD verified cloud file metadata pointing to Firebase Storage object",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 256 },
+        "size": { "type": "number" },
+        "mimeType": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 32 },
+        "sha256": { "type": "string", "maxLength": 128 },
+        "storagePath": { "type": "string", "maxLength": 512 },
+        "downloadUrl": { "type": "string", "maxLength": 1024 },
+        "version": { "type": "number" },
+        "verified": { "type": "boolean" },
+        "folderId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": ["id", "uid", "name", "size", "sha256", "storagePath", "version", "verified", "createdAt", "updatedAt"]
+    },
+    "FileVersion": {
+      "title": "FileVersion",
+      "description": "Immutable file version snapshot for INFCLOUD version control and restore",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "version": { "type": "number" },
+        "name": { "type": "string", "maxLength": 256 },
+        "size": { "type": "number" },
+        "sha256": { "type": "string", "maxLength": 128 },
+        "storagePath": { "type": "string", "maxLength": 512 },
+        "downloadUrl": { "type": "string", "maxLength": 1024 },
+        "createdAt": { "type": "timestamp" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": ["id", "fileId", "uid", "version", "name", "size", "sha256", "storagePath", "createdAt"]
+    },
+    "BackupManifest": {
+      "title": "BackupManifest",
+      "description": "Verified backup manifest record tracking file checksums and byte totals",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "backupType": { "type": "string", "enum": ["manual", "scheduled", "media"] },
+        "fileCount": { "type": "number" },
+        "totalBytes": { "type": "number" },
+        "manifestSha256": { "type": "string", "maxLength": 128 },
+        "fileIds": { "type": "array" },
+        "verified": { "type": "boolean" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": ["id", "uid", "backupType", "fileCount", "totalBytes", "manifestSha256", "verified", "createdAt", "updatedAt"]
+    },
+    "TrashItem": {
+      "title": "TrashItem",
+      "description": "Soft-deleted recoverable file record in INFCLOUD Trash",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 256 },
+        "size": { "type": "number" },
+        "sha256": { "type": "string", "maxLength": 128 },
+        "storagePath": { "type": "string", "maxLength": 512 },
+        "version": { "type": "number" },
+        "trashedAtMs": { "type": "number" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["id", "fileId", "uid", "name", "size", "sha256", "storagePath", "version", "createdAt", "updatedAt"]
+    },
+    "SharedFolder": {
+      "title": "SharedFolder",
+      "description": "Shared workspace folder with granular subcollection RBAC members",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["id", "ownerUid", "name", "createdAt", "updatedAt"]
+    },
+    "SharedFolderMember": {
+      "title": "SharedFolderMember",
+      "description": "Per-UID permission role within a shared folder",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["viewer", "editor", "admin"] },
+        "addedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["uid", "role", "addedBy", "createdAt", "updatedAt"]
+    },
+    "PrivateVaultItem": {
+      "title": "PrivateVaultItem",
+      "description": "Client-side AES-GCM encrypted private vault record (ciphertext only)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "label": { "type": "string", "maxLength": 160 },
+        "iv": { "type": "string", "maxLength": 64 },
+        "salt": { "type": "string", "maxLength": 64 },
+        "ciphertext": { "type": "string", "maxLength": 100000 },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["id", "uid", "label", "iv", "salt", "ciphertext", "createdAt", "updatedAt"]
+    },
+    "BillingWallet": {
+      "title": "BillingWallet",
+      "description": "Server-managed user billing wallet with credits, refill cooldown, and usage totals",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "credits": { "type": "number" },
+        "creditsAllocated": { "type": "number" },
+        "creditsRefillAt": { "type": "number" },
+        "lastRefillAt": { "type": "number" },
+        "refillCooldownMs": { "type": "number" },
+        "refillAmount": { "type": "number" },
+        "totalTokensUsed": { "type": "number" },
+        "totalCreditsSpent": { "type": "number" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["uid", "credits", "creditsAllocated", "creditsRefillAt", "lastRefillAt", "refillCooldownMs", "refillAmount", "totalTokensUsed", "totalCreditsSpent", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "users/{userId}": {
+      "schema": "User",
+      "description": "User profiles"
+    },
+    "users/{userId}/assistant/config": {
+      "schema": "PersonalAssistant",
+      "description": "User personal assistant configuration"
+    },
+    "users/{userId}/knowledgeGraph/{nodeId}": {
+      "schema": "KnowledgeNode",
+      "description": "User personal knowledge graph nodes"
+    },
+    "users/{userId}/privateVault/{itemId}": {
+      "schema": "PrivateVaultItem",
+      "description": "User client-encrypted Private Vault items"
+    },
+    "users/{userId}/billing/wallet": {
+      "schema": "BillingWallet",
+      "description": "Per-UID credit balance, cooldown refill schedule, and total usage metrics"
+    },
+    "sessions/{sessionId}": {
+      "schema": "Session",
+      "description": "User chat sessions"
+    },
+    "messages/{messageId}": {
+      "schema": "Message",
+      "description": "Chat messages"
+    },
+    "notebook/{snippetId}": {
+      "schema": "NotebookSnippet",
+      "description": "User personal notebook snippets"
+    },
+    "memories/{memoryId}": {
+      "schema": "Memory",
+      "description": "User account-isolated long-term memories"
+    },
+    "accountPolicies/{policyId}": {
+      "schema": "AccountPolicy",
+      "description": "Server-managed account age tier policy (client access denied)"
+    },
+    "cloudFiles/{fileId}": {
+      "schema": "CloudFile",
+      "description": "INFCLOUD verified cloud file metadata records"
+    },
+    "cloudVersions/{versionId}": {
+      "schema": "FileVersion",
+      "description": "INFCLOUD file version history snapshots"
+    },
+    "cloudBackups/{backupId}": {
+      "schema": "BackupManifest",
+      "description": "INFCLOUD verified backup manifests"
+    },
+    "cloudTrash/{trashId}": {
+      "schema": "TrashItem",
+      "description": "INFCLOUD soft-deleted recoverable trash records"
+    },
+    "sharedFolders/{folderId}": {
+      "schema": "SharedFolder",
+      "description": "INFCLOUD shared workspace folders"
+    },
+    "sharedFolders/{folderId}/members/{memberId}": {
+      "schema": "SharedFolderMember",
+      "description": "INFCLOUD shared folder member roles"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "zip_1794673681253_268cd78c": {
+    "exportId": "zip_1794673681253_268cd78c",
+    "uid": "Uoq5X0CIx2fq4HVtvN3hoQVlvu72",
+    "projectName": "infra-export-hxoaij",
+    "fileName": "infra-export-hxoaij.zip",
+    "sha256": "f5ada59f70cb51588a78a9e308871a1986764c3c448db103348b404f130db437",
+    "fileCount": 2,
+    "totalBytes": 8342,
+    "filesSummary": [
+      {
+        "path": "index.html",
+        "bytes": 8234
+      },
+      {
+        "path": "README.md",
+        "bytes": 108
+      }
+    ],
+    "createdAt": "2026-11-14T16:28:01.254Z"
+  }
+}

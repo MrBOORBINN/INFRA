@@ -1,0 +1,443 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function hasRequiredFields(fields) {
+      return incoming().keys().hasAll(fields);
+    }
+
+    // --- Core Domain Validators (Strict Tenant Ownership) ---
+    function isValidUser() {
+      return hasRequiredFields(['uid', 'email']) &&
+             incoming().uid == request.auth.uid &&
+             incoming().email is string &&
+             incoming().email.size() <= 320;
+    }
+
+    function isSessionOwner(docData) {
+      return docData.get('userId', '') == request.auth.uid ||
+             docData.get('user_id', '') == request.auth.uid;
+    }
+
+    function isValidSession() {
+      return isSessionOwner(incoming()) &&
+             (!('title' in incoming()) || (incoming().title is string && incoming().title.size() <= 200));
+    }
+
+    function isValidMessage() {
+      return hasRequiredFields(['role', 'content']) &&
+             incoming().role in ['user', 'assistant'] &&
+             incoming().content is string &&
+             incoming().content.size() <= 100000 &&
+             (!('userId' in incoming()) || incoming().userId == request.auth.uid) &&
+             (!('user_id' in incoming()) || incoming().user_id == request.auth.uid);
+    }
+
+    function isValidFeedback() {
+      return incoming().get('userId', '') == request.auth.uid;
+    }
+
+    function isValidNotebookSnippet() {
+      return (incoming().get('userId', '') == request.auth.uid || incoming().get('user_id', '') == request.auth.uid) &&
+             (!('text' in incoming()) || (incoming().text is string && incoming().text.size() <= 50000));
+    }
+
+    function isValidMemory() {
+      return (hasRequiredFields(['user_id', 'memory']) || hasRequiredFields(['userId', 'memory'])) &&
+             (incoming().get('user_id', '') == request.auth.uid || incoming().get('userId', '') == request.auth.uid) &&
+             incoming().memory is string &&
+             incoming().memory.size() > 0 &&
+             incoming().memory.size() <= 1000;
+    }
+
+    // --- INFCLOUD Hardened Validators (Eight Pillars) ---
+    function isValidCloudFile(fileId) {
+      let data = incoming();
+      return isValidId(fileId) &&
+             data.keys().hasAll(['id', 'uid', 'name', 'size', 'sha256', 'storagePath', 'version', 'verified', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'uid', 'name', 'size', 'mimeType', 'category', 'sha256', 'storagePath', 'downloadUrl', 'version', 'verified', 'folderId', 'createdAt', 'updatedAt', 'updatedAtMs']) &&
+             data.id == fileId &&
+             data.uid == request.auth.uid &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 256 &&
+             data.size is int && data.size >= 0 && data.size <= 350000000 &&
+             data.sha256 is string && data.sha256.size() > 0 && data.sha256.size() <= 128 &&
+             data.storagePath is string && data.storagePath.size() > 0 && data.storagePath.size() <= 512 &&
+             (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 128)) &&
+             (!('category' in data) || (data.category is string && data.category.size() <= 32)) &&
+             (!('downloadUrl' in data) || (data.downloadUrl is string && data.downloadUrl.size() <= 1024)) &&
+             (!('folderId' in data) || isValidId(data.folderId)) &&
+             data.version is int && data.version >= 1 &&
+             data.verified is bool &&
+             (!('updatedAtMs' in data) || data.updatedAtMs is int) &&
+             data.updatedAt == request.time;
+    }
+
+    function isValidFileVersion(versionId) {
+      let data = incoming();
+      return isValidId(versionId) &&
+             data.keys().hasAll(['id', 'fileId', 'uid', 'version', 'name', 'size', 'sha256', 'storagePath', 'createdAt']) &&
+             data.keys().hasOnly(['id', 'fileId', 'uid', 'version', 'name', 'size', 'sha256', 'storagePath', 'downloadUrl', 'createdAt', 'createdAtMs']) &&
+             data.id == versionId &&
+             isValidId(data.fileId) &&
+             data.uid == request.auth.uid &&
+             data.version is int && data.version >= 1 &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 256 &&
+             data.size is int && data.size >= 0 && data.size <= 350000000 &&
+             data.sha256 is string && data.sha256.size() > 0 && data.sha256.size() <= 128 &&
+             data.storagePath is string && data.storagePath.size() > 0 && data.storagePath.size() <= 512 &&
+             (!('downloadUrl' in data) || (data.downloadUrl is string && data.downloadUrl.size() <= 1024)) &&
+             (!('createdAtMs' in data) || data.createdAtMs is int) &&
+             data.createdAt == request.time;
+    }
+
+    function isValidBackupManifest(backupId) {
+      let data = incoming();
+      return isValidId(backupId) &&
+             data.keys().hasAll(['id', 'uid', 'backupType', 'fileCount', 'totalBytes', 'manifestSha256', 'verified', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'uid', 'backupType', 'fileCount', 'totalBytes', 'manifestSha256', 'fileIds', 'verified', 'createdAt', 'updatedAt', 'createdAtMs']) &&
+             data.id == backupId &&
+             data.uid == request.auth.uid &&
+             data.backupType in ['manual', 'scheduled', 'media'] &&
+             data.fileCount is int && data.fileCount >= 0 &&
+             data.totalBytes is int && data.totalBytes >= 0 &&
+             data.manifestSha256 is string && data.manifestSha256.size() > 0 && data.manifestSha256.size() <= 128 &&
+             (!('fileIds' in data) || (data.fileIds is list && data.fileIds.size() <= 100 && (data.fileIds.size() == 0 || data.fileIds[0] is string))) &&
+             data.verified is bool &&
+             (!('createdAtMs' in data) || data.createdAtMs is int) &&
+             data.createdAt == request.time &&
+             data.updatedAt == request.time;
+    }
+
+    function isValidTrashItem(trashId) {
+      let data = incoming();
+      return isValidId(trashId) &&
+             data.keys().hasAll(['id', 'fileId', 'uid', 'name', 'size', 'sha256', 'storagePath', 'version', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'fileId', 'uid', 'name', 'size', 'sha256', 'storagePath', 'version', 'trashedAtMs', 'createdAt', 'updatedAt']) &&
+             data.id == trashId &&
+             isValidId(data.fileId) &&
+             data.uid == request.auth.uid &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 256 &&
+             data.size is int && data.size >= 0 &&
+             data.sha256 is string && data.sha256.size() > 0 && data.sha256.size() <= 128 &&
+             data.storagePath is string && data.storagePath.size() > 0 && data.storagePath.size() <= 512 &&
+             data.version is int && data.version >= 1 &&
+             (!('trashedAtMs' in data) || data.trashedAtMs is int) &&
+             data.createdAt == request.time &&
+             data.updatedAt == request.time;
+    }
+
+    function isValidSharedFolder(folderId) {
+      let data = incoming();
+      return isValidId(folderId) &&
+             data.keys().hasAll(['id', 'ownerUid', 'name', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'ownerUid', 'name', 'createdAt', 'updatedAt']) &&
+             data.id == folderId &&
+             data.ownerUid == request.auth.uid &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 120 &&
+             data.updatedAt == request.time;
+    }
+
+    function isValidSharedMember(memberId) {
+      let data = incoming();
+      return isValidId(memberId) &&
+             data.keys().hasAll(['uid', 'role', 'addedBy', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['uid', 'role', 'addedBy', 'createdAt', 'updatedAt']) &&
+             data.uid == memberId &&
+             data.role in ['viewer', 'editor', 'admin'] &&
+             data.addedBy == request.auth.uid &&
+             data.updatedAt == request.time;
+    }
+
+    function isValidVaultItem(itemId) {
+      let data = incoming();
+      return isValidId(itemId) &&
+             data.keys().hasAll(['id', 'uid', 'label', 'iv', 'salt', 'ciphertext', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'uid', 'label', 'iv', 'salt', 'ciphertext', 'createdAt', 'updatedAt']) &&
+             data.id == itemId &&
+             data.uid == request.auth.uid &&
+             data.label is string && data.label.size() > 0 && data.label.size() <= 160 &&
+             data.iv is string && data.iv.size() > 0 && data.iv.size() <= 64 &&
+             data.salt is string && data.salt.size() > 0 && data.salt.size() <= 64 &&
+             data.ciphertext is string && data.ciphertext.size() > 0 && data.ciphertext.size() <= 100000 &&
+             data.updatedAt == request.time;
+    }
+
+    function isValidBillingWallet(walletId) {
+      let data = incoming();
+      return walletId == 'wallet' &&
+             isValidId(walletId) &&
+             data.keys().hasAll(['uid', 'credits', 'creditsAllocated', 'creditsRefillAt', 'lastRefillAt', 'refillCooldownMs', 'refillAmount', 'totalTokensUsed', 'totalCreditsSpent', 'updatedAt']) &&
+             data.keys().hasOnly(['uid', 'credits', 'creditsAllocated', 'creditsRefillAt', 'lastRefillAt', 'refillCooldownMs', 'refillAmount', 'totalTokensUsed', 'totalCreditsSpent', 'updatedAt']) &&
+             data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 &&
+             data.uid == request.auth.uid &&
+             data.credits is int && data.credits >= 0 && data.credits <= 10000 &&
+             data.creditsAllocated is int && data.creditsAllocated >= 1 && data.creditsAllocated <= 10000 &&
+             data.creditsRefillAt is int && data.creditsRefillAt >= 0 &&
+             data.lastRefillAt is int && data.lastRefillAt >= 0 &&
+             data.refillCooldownMs is int && data.refillCooldownMs >= 100 &&
+             data.refillAmount is int && data.refillAmount >= 1 && data.refillAmount <= 1000 &&
+             data.totalTokensUsed is int && data.totalTokensUsed >= 0 &&
+             data.totalCreditsSpent is int && data.totalCreditsSpent >= 0 &&
+             data.updatedAt == request.time;
+    }
+
+    // --- User & Chat Collections (Hardened Eight Pillars) ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidId(userId) && isValidUser() &&
+        !('ageTier' in incoming()) &&
+        !('teenSafetyLocked' in incoming()) &&
+        !('accountStatus' in incoming()) &&
+        !('dob' in incoming()) &&
+        !('birthDate' in incoming()) &&
+        !('storageQuotaBytes' in incoming()) &&
+        !('storageUsedBytes' in incoming()) &&
+        !('storageReservedBytes' in incoming());
+      allow update: if isOwner(userId) && isValidId(userId) &&
+        (!('uid' in incoming()) || incoming().uid == request.auth.uid) &&
+        (!('credits' in incoming()) || incoming().credits == existing().get('credits', 70)) &&
+        (!('ageTier' in incoming()) || incoming().ageTier == existing().get('ageTier', null)) &&
+        (!('teenSafetyLocked' in incoming()) || incoming().teenSafetyLocked == existing().get('teenSafetyLocked', null)) &&
+        (!('accountStatus' in incoming()) || incoming().accountStatus == existing().get('accountStatus', null)) &&
+        (!('storageQuotaBytes' in incoming()) || incoming().storageQuotaBytes == existing().get('storageQuotaBytes', null)) &&
+        (!('storageUsedBytes' in incoming()) || incoming().storageUsedBytes == existing().get('storageUsedBytes', null)) &&
+        (!('storageReservedBytes' in incoming()) || incoming().storageReservedBytes == existing().get('storageReservedBytes', null)) &&
+        !('dob' in incoming()) &&
+        !('birthDate' in incoming());
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /assistant/{configDoc} {
+        allow get, create, update, delete: if isOwner(userId) && isValidId(configDoc);
+        allow list: if isOwner(userId);
+      }
+
+      match /knowledgeGraph/{nodeId} {
+        allow get, create, update, delete: if isOwner(userId) && isValidId(nodeId);
+        allow list: if isOwner(userId);
+      }
+
+      match /tasks/{taskId} {
+        allow get, create, update, delete: if isOwner(userId) && isValidId(taskId);
+        allow list: if isOwner(userId);
+      }
+
+      match /plugins/{pluginId} {
+        allow get, create, update, delete: if isOwner(userId) && isValidId(pluginId);
+        allow list: if isOwner(userId);
+      }
+
+      match /privateVault/{itemId} {
+        allow get: if isOwner(userId) && isValidId(itemId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidVaultItem(itemId) && incoming().createdAt == request.time;
+        allow update: if isOwner(userId) && isValidVaultItem(itemId) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['label', 'iv', 'salt', 'ciphertext', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(itemId);
+      }
+
+      match /billing/{walletId} {
+        allow get: if isOwner(userId) && walletId == 'wallet';
+        allow list: if isOwner(userId) && existing().uid == request.auth.uid;
+        allow create: if isOwner(userId) && isValidBillingWallet(walletId) &&
+          incoming().credits <= 70 &&
+          incoming().lastRefillAt == 0 &&
+          incoming().totalCreditsSpent == 0;
+        allow update: if isOwner(userId) && isValidBillingWallet(walletId) &&
+          incoming().uid == existing().uid &&
+          incoming().refillCooldownMs == existing().refillCooldownMs &&
+          incoming().refillAmount == existing().refillAmount && (
+            // Action 1: Monotonic credit deduction upon settlement
+            (
+              incoming().credits <= existing().credits &&
+              incoming().creditsAllocated == existing().creditsAllocated &&
+              incoming().lastRefillAt == existing().lastRefillAt &&
+              incoming().totalTokensUsed >= existing().totalTokensUsed &&
+              incoming().totalCreditsSpent >= existing().totalCreditsSpent &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['credits', 'creditsRefillAt', 'totalTokensUsed', 'totalCreditsSpent', 'updatedAt'])
+            ) ||
+            // Action 2: Cooldown-verified automatic credit refill (duplicate claim prevented via lastRefillAt)
+            (
+              existing().credits == 0 &&
+              existing().creditsRefillAt > 0 &&
+              request.time.toMillis() >= existing().creditsRefillAt &&
+              existing().lastRefillAt < existing().creditsRefillAt &&
+              incoming().credits == existing().refillAmount &&
+              incoming().lastRefillAt >= existing().creditsRefillAt &&
+              incoming().creditsRefillAt == 0 &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['credits', 'creditsAllocated', 'creditsRefillAt', 'lastRefillAt', 'updatedAt'])
+            ) ||
+            // Action 3: Verified system owner balance adjustment
+            (
+              request.auth.token.email == 'ravimakwana2079@gmail.com' &&
+              request.auth.token.email_verified == true &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['credits', 'creditsAllocated', 'creditsRefillAt', 'lastRefillAt', 'totalTokensUsed', 'totalCreditsSpent', 'updatedAt'])
+            )
+          );
+        allow delete: if false;
+      }
+    }
+
+    match /sessions/{sessionId} {
+      allow get: if isAuthenticated() && isValidId(sessionId) && isSessionOwner(existing());
+      allow list: if isAuthenticated() && isSessionOwner(existing());
+      allow create: if isAuthenticated() && isValidId(sessionId) && isValidSession();
+      allow update: if isAuthenticated() && isValidId(sessionId) &&
+        isSessionOwner(existing()) &&
+        isValidSession();
+      allow delete: if isAuthenticated() && isValidId(sessionId) && isSessionOwner(existing());
+
+      match /messages/{messageId} {
+        allow get: if isAuthenticated() && isValidId(sessionId) && isValidId(messageId) &&
+          isSessionOwner(get(/databases/$(database)/documents/sessions/$(sessionId)).data);
+        allow list: if isAuthenticated() && isValidId(sessionId) &&
+          isSessionOwner(get(/databases/$(database)/documents/sessions/$(sessionId)).data);
+        allow create: if isAuthenticated() && isValidId(sessionId) && isValidId(messageId) &&
+          isSessionOwner(get(/databases/$(database)/documents/sessions/$(sessionId)).data) &&
+          isValidMessage();
+        allow update: if isAuthenticated() && isValidId(sessionId) && isValidId(messageId) &&
+          isSessionOwner(get(/databases/$(database)/documents/sessions/$(sessionId)).data) &&
+          isValidMessage();
+        allow delete: if isAuthenticated() && isValidId(sessionId) && isValidId(messageId) &&
+          isSessionOwner(get(/databases/$(database)/documents/sessions/$(sessionId)).data);
+      }
+    }
+
+    match /feedback/{feedbackId} {
+      allow create: if isAuthenticated() && isValidId(feedbackId) && isValidFeedback();
+      allow get: if isAuthenticated() && isValidId(feedbackId) && existing().get('userId', '') == request.auth.uid;
+      allow list: if isAuthenticated() && existing().get('userId', '') == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /notebook/{snippetId} {
+      allow get: if isAuthenticated() && isValidId(snippetId) &&
+        (existing().get('userId', '') == request.auth.uid || existing().get('user_id', '') == request.auth.uid);
+      allow list: if isAuthenticated() &&
+        (existing().get('userId', '') == request.auth.uid || existing().get('user_id', '') == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(snippetId) && isValidNotebookSnippet();
+      allow update: if isAuthenticated() && isValidId(snippetId) &&
+        (existing().get('userId', '') == request.auth.uid || existing().get('user_id', '') == request.auth.uid) &&
+        isValidNotebookSnippet();
+      allow delete: if isAuthenticated() && isValidId(snippetId) &&
+        (existing().get('userId', '') == request.auth.uid || existing().get('user_id', '') == request.auth.uid);
+    }
+
+    match /memories/{memoryId} {
+      allow get: if isAuthenticated() && isValidId(memoryId) &&
+        (existing().get('user_id', '') == request.auth.uid || existing().get('userId', '') == request.auth.uid);
+      allow list: if isAuthenticated() &&
+        (existing().get('user_id', '') == request.auth.uid || existing().get('userId', '') == request.auth.uid);
+      allow create: if isAuthenticated() && isValidId(memoryId) && isValidMemory();
+      allow update: if isAuthenticated() && isValidId(memoryId) &&
+        (existing().get('user_id', '') == request.auth.uid || existing().get('userId', '') == request.auth.uid) &&
+        isValidMemory();
+      allow delete: if isAuthenticated() && isValidId(memoryId) &&
+        (existing().get('user_id', '') == request.auth.uid || existing().get('userId', '') == request.auth.uid);
+    }
+
+    match /accountPolicies/{policyId} {
+      allow read, write: if false;
+    }
+
+    // --- INFCLOUD Hardened Collections ---
+    match /cloudFiles/{fileId} {
+      allow get: if isAuthenticated() && isValidId(fileId) && existing().uid == request.auth.uid;
+      allow list: if isAuthenticated() && existing().uid == request.auth.uid;
+      allow create: if isAuthenticated() && isValidCloudFile(fileId) && incoming().createdAt == request.time;
+      allow update: if isAuthenticated() && isValidCloudFile(fileId) &&
+        existing().uid == request.auth.uid &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'size', 'mimeType', 'category', 'sha256', 'storagePath', 'downloadUrl', 'version', 'verified', 'folderId', 'updatedAt', 'updatedAtMs']);
+      allow delete: if isAuthenticated() && isValidId(fileId) && existing().uid == request.auth.uid;
+    }
+
+    match /cloudVersions/{versionId} {
+      allow get: if isAuthenticated() && isValidId(versionId) && existing().uid == request.auth.uid;
+      allow list: if isAuthenticated() && existing().uid == request.auth.uid;
+      allow create: if isAuthenticated() && isValidFileVersion(versionId) &&
+        exists(/databases/$(database)/documents/cloudFiles/$(incoming().fileId)) &&
+        get(/databases/$(database)/documents/cloudFiles/$(incoming().fileId)).data.uid == request.auth.uid;
+      allow update: if false;
+      allow delete: if isAuthenticated() && isValidId(versionId) && existing().uid == request.auth.uid;
+    }
+
+    match /cloudBackups/{backupId} {
+      allow get: if isAuthenticated() && isValidId(backupId) && existing().uid == request.auth.uid;
+      allow list: if isAuthenticated() && existing().uid == request.auth.uid;
+      allow create: if isAuthenticated() && isValidBackupManifest(backupId);
+      allow update: if false;
+      allow delete: if isAuthenticated() && isValidId(backupId) && existing().uid == request.auth.uid;
+    }
+
+    match /cloudTrash/{trashId} {
+      allow get: if isAuthenticated() && isValidId(trashId) && existing().uid == request.auth.uid;
+      allow list: if isAuthenticated() && existing().uid == request.auth.uid;
+      allow create: if isAuthenticated() && isValidTrashItem(trashId);
+      allow update: if false;
+      allow delete: if isAuthenticated() && isValidId(trashId) && existing().uid == request.auth.uid;
+    }
+
+    match /sharedFolders/{folderId} {
+      allow get: if isAuthenticated() && isValidId(folderId) && (
+        existing().ownerUid == request.auth.uid ||
+        exists(/databases/$(database)/documents/sharedFolders/$(folderId)/members/$(request.auth.uid))
+      );
+      allow list: if isAuthenticated() && existing().ownerUid == request.auth.uid;
+      allow create: if isAuthenticated() && isValidSharedFolder(folderId) && incoming().createdAt == request.time;
+      allow update: if isAuthenticated() && isValidSharedFolder(folderId) &&
+        existing().ownerUid == request.auth.uid &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']);
+      allow delete: if isAuthenticated() && isValidId(folderId) && existing().ownerUid == request.auth.uid;
+
+      match /members/{memberId} {
+        allow get: if isAuthenticated() && isValidId(memberId) && (
+          get(/databases/$(database)/documents/sharedFolders/$(folderId)).data.ownerUid == request.auth.uid ||
+          request.auth.uid == memberId
+        );
+        allow list: if isAuthenticated() && existing().uid == request.auth.uid;
+        allow create: if isAuthenticated() && isValidSharedMember(memberId) &&
+          incoming().createdAt == request.time &&
+          get(/databases/$(database)/documents/sharedFolders/$(folderId)).data.ownerUid == request.auth.uid;
+        allow update: if isAuthenticated() && isValidSharedMember(memberId) &&
+          existing().uid == incoming().uid &&
+          incoming().createdAt == existing().createdAt &&
+          get(/databases/$(database)/documents/sharedFolders/$(folderId)).data.ownerUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['role', 'addedBy', 'updatedAt']);
+        allow delete: if isAuthenticated() && isValidId(memberId) && (
+          get(/databases/$(database)/documents/sharedFolders/$(folderId)).data.ownerUid == request.auth.uid ||
+          request.auth.uid == memberId
+        );
+      }
+    }
+  }
+}
