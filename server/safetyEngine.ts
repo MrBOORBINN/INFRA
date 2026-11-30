@@ -64,13 +64,31 @@ function saveSafetyAudit() {
   }
 }
 
+const RUNTIME_SECRET_ENV_KEYS = [
+  'GEMINI_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'ADMIN_TOKEN',
+  'INFRA_AI_CONN_ENCRYPTION_SECRET',
+  'JWT_SECRET',
+];
+
 export function redactSecrets(text: string): string {
   if (!text) return '';
-  return text
+  let result = text
     .replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED_GOOGLE_KEY]')
+    .replace(/sk-ant-[0-9A-Za-z\-_]{12,}/g, '[REDACTED_ANTHROPIC_KEY]')
     .replace(/sk-(?:proj-|live-)?[0-9A-Za-z\-_]{16,}/g, '[REDACTED_API_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]')
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]');
+
+  for (const envKey of RUNTIME_SECRET_ENV_KEYS) {
+    const val = process.env[envKey]?.trim();
+    if (val && val.length >= 8) {
+      result = result.split(val).join('[REDACTED_SECRET]');
+    }
+  }
+  return result;
 }
 
 export function logSafetyAuditEvent(event: Omit<SafetyAuditEvent, 'id' | 'timestamp' | 'redactedExcerpt'> & { excerpt: string }): SafetyAuditEvent {

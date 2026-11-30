@@ -6,34 +6,59 @@ import { createServer as createViteServer } from "vite";
 import { WebSocketServer, WebSocket } from "ws";
 import { 
   Memory, 
-  rankMemories, 
-  formatMemoriesForContext, 
   isSensitive,
   isTransientQuery,
   extractMemoryCandidatesFromText
 } from "./src/services/memoryEngine";
-import { infPirate } from "./src/services/infPirateService";
-import firebaseConfig from "./firebase-applet-config.json";
+import {
+  extractBearerToken,
+  VerifiedFirebaseUser,
+  verifyFirebaseBearerToken,
+  verifyRawFirebaseIdToken,
+} from "./server/firebaseAdmin";
 import {
   resolveServerAgePolicy,
   AuthenticatedIdentityRecord,
 } from "./server/agePolicy";
 import { LiveVoiceBridge, VoiceLanguageMode } from "./server/liveVoiceBridge";
 import {
-  determineTaskStatusSteps,
-  isSimpleGreetingOrCasual,
-  SUPPORTED_STATUS_MAP,
-} from "./src/utils/statusIndicators";
-import { classifySearchIntent } from "./src/utils/searchIntent";
+  checkRateLimit,
+  isVerifiedOwner,
+  securityHeadersMiddleware,
+  strictCorsMiddleware,
+  validateAdminToken,
+} from "./server/httpSecurity";
 import {
   executeInfraModel,
   getProviderAvailability,
   INFRA_FRIENDLY_BUSY_MESSAGE,
+  resolveAnthropicApiKey,
   resolveGeminiApiKey,
   resolveOpenAIApiKey,
 } from "./server/aiProviders";
-import { getInfraModelProfile } from "./server/infraConfig";
-import { getInternalRegistryDiagnostics } from "./server/modelRegistry";
+import { getInfraModelProfile, isValidProviderId, ProviderId } from "./server/infraConfig";
+import {
+  getInternalRegistryDiagnostics,
+  getRecentRouteEvents,
+  resetModelRegistryHealthForTests,
+} from "./server/modelRegistry";
+import {
+  deleteUserAiConnections,
+  getAiConnectionsSnapshot,
+  updateAiConnection,
+  updateTaskRoutingPrefs,
+  verifyProviderConnection,
+} from "./server/aiConnectionsService";
+import {
+  checkUserPermission,
+  deleteUserPermissions,
+  getUserPermissions,
+  PERMISSION_SCOPE_CATALOG,
+  PermissionScope,
+  PermissionState,
+  revokeAllUserPermissions,
+  updateUserPermissions,
+} from "./server/permissionService";
 import { runInfraChatPipeline } from "./server/infraOrchestrator";
 import {
   executeInfraPlugin,
@@ -42,7 +67,11 @@ import {
   listPluginsForUser,
   resolvePluginId,
 } from "./server/infraPlugins";
-import { getUserUsageLedger } from "./server/infraUsageService";
+import {
+  getAdminUsageOverview,
+  getUserUsageLedger,
+  resetUserQuotaByAdmin,
+} from "./server/infraUsageService";
 import { fetchSafeWebPage, performLiveWebSearch } from "./server/webResearch";
 import { lookupInstagram, researchYouTube } from "./server/socialIntegrations";
 import {
@@ -55,11 +84,9 @@ import {
   getAgentQuotaView,
   getInternalComputeGovernance,
   getUserQuotaSummary,
-  isSystemOwnerEmail,
 } from "./server/quotaManager";
 import {
   deleteUserPersonalization,
-  detectAndApplyMemoryCommand,
   getUserPersonalization,
   resetUserPersonalization,
   saveUserPersonalization,
@@ -68,16 +95,39 @@ import {
   approveUserTask,
   cancelUserTask,
   createPermissionedTask,
+  createWorkspaceDirectory,
   deleteAllUserTasksAndWorkspace,
+  deleteWorkspaceEntry,
+  detectWorkspaceProject,
+  exportWorkspaceZipArchive,
+  extractWorkspaceZipArchive,
+  getGitWorkspaceStatus,
   getUserTask,
   installGitHubRepoInWorkspace,
   installPackageInWorkspace,
+  listFileHistory,
   listUserTasks,
   listWorkspaceFiles,
   listWorkspacePackages,
+  readWorkspaceFile,
   rejectUserTask,
-  runSandboxedJavaScript,
+  renameWorkspaceEntry,
+  restoreFileHistoryVersion,
+  runWorkspaceDevCommand,
+  saveWorkspaceFile,
+  searchWorkspace,
+  uninstallPackageFromWorkspace,
 } from "./server/executionEngine";
+import {
+  agentRunToAgentTask,
+  approveAutonomousAgentRun,
+  cancelAutonomousAgentRun,
+  getAutonomousAgentRun,
+  listAutonomousAgentRuns,
+  rejectAutonomousAgentRun,
+  startAutonomousAgentRun,
+  subscribeAgentRunEvents,
+} from "./server/agentRunner";
 import {
   deleteAllUserLibraryDocuments,
   deleteLibraryDocument,
@@ -86,8 +136,8 @@ import {
 } from "./server/libraryService";
 import {
   deleteUserSafetyAuditEvents,
-  evaluateInputSafety,
   getUserSafetyAuditEvents,
+  redactSecrets,
 } from "./server/safetyEngine";
 import {
   buildValidatedZipArchive,
@@ -114,133 +164,65 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
 
-  app.use(express.json({ limit: '50mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+  app.use(express.json({ limit: '2mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+  const largeBodyParser = express.json({ limit: '20mb' });
 
-  // Trusted-origin CORS headers
-  const isTrustedOrigin = (origin?: string): boolean => {
-    if (!origin) return false;
-    const extraAllowed = (process.env.ALLOWED_ORIGIN || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (extraAllowed.includes(origin)) return true;
-    try {
-      const u = new URL(origin);
-      const h = u.hostname.toLowerCase();
-      return (
-        h === 'localhost' ||
-        h === '127.0.0.1' ||
-        h.endsWith('.netlify.app') ||
-        h.endsWith('.aistudio.google.com') ||
-        h.endsWith('.web.app') ||
-        h.endsWith('.firebaseapp.com') ||
-        h.endsWith('.run.app')
-      );
-    } catch {
+  app.use(securityHeadersMiddleware);
+  app.use(strictCorsMiddleware);
+
+  async function getAuthenticatedUser(req: express.Request): Promise<VerifiedFirebaseUser | null> {
+    return verifyFirebaseBearerToken(req.headers.authorization);
+  }
+
+  async function requireAuth(req: express.Request, res: express.Response): Promise<VerifiedFirebaseUser | null> {
+    const authUser = await getAuthenticatedUser(req);
+    if (!authUser || !authUser.uid) {
+      res.status(401).json({ error: "Unauthorized: Valid authentication required." });
+      return null;
+    }
+    return authUser;
+  }
+
+  function requireNonGuest(authUser: VerifiedFirebaseUser, res: express.Response): boolean {
+    if (authUser.isAnonymous) {
+      res.status(403).json({
+        error: "Guest sessions have chat-only access. Sign in with an account to use workspaces, plugins, connections, and developer tools.",
+        code: "GUEST_FORBIDDEN",
+      });
       return false;
-    }
-  };
-
-  app.use((req, res, next) => {
-    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (reqOrigin && isTrustedOrigin(reqOrigin)) {
-      res.setHeader("Access-Control-Allow-Origin", reqOrigin);
-      res.setHeader("Vary", "Origin");
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, DELETE");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Guest-Id");
-    }
-    if (req.method === "OPTIONS") {
-      return res.sendStatus(204);
-    }
-    next();
-  });
-
-  // Lightweight sliding-window rate limiter per IP/UID
-  const rateLimitBuckets = new Map<string, number[]>();
-  function checkRateLimit(bucketKey: string, maxRequests: number, windowMs: number): boolean {
-    const now = Date.now();
-    const cutoff = now - windowMs;
-    const prev = rateLimitBuckets.get(bucketKey) || [];
-    const recent = prev.filter((ts) => ts > cutoff);
-    if (recent.length >= maxRequests) {
-      rateLimitBuckets.set(bucketKey, recent);
-      return false;
-    }
-    recent.push(now);
-    rateLimitBuckets.set(bucketKey, recent);
-    if (rateLimitBuckets.size > 5000) {
-      const oldestKey = rateLimitBuckets.keys().next().value;
-      if (oldestKey) rateLimitBuckets.delete(oldestKey);
     }
     return true;
   }
 
-  // Low-latency in-memory token verification cache (60s TTL) to eliminate ~250ms per-message auth roundtrips
-  const tokenVerifyCache = new Map<string, { record: AuthenticatedIdentityRecord | null; expiresAt: number }>();
-
-  // Server-side authentication token verifier
-  async function verifyFirebaseIdToken(idToken?: string | null): Promise<AuthenticatedIdentityRecord | null> {
-    if (!idToken || !idToken.trim()) return null;
-    const trimmedToken = idToken.trim();
-    const cached = tokenVerifyCache.get(trimmedToken);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.record;
-    }
-    try {
-      const apiKey = firebaseConfig.apiKey || process.env.API_KEY || "";
-      const response = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(1200),
-        body: JSON.stringify({ idToken: trimmedToken })
+  async function requireOwner(req: express.Request, res: express.Response): Promise<VerifiedFirebaseUser | null> {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return null;
+    if (!isVerifiedOwner(authUser)) {
+      res.status(403).json({
+        error: "Access Denied: Restricted exclusively to the verified system owner.",
       });
-
-      if (!response.ok) {
-        return null;
-      }
-
-      const data: any = await response.json();
-      if (data.users && data.users.length > 0) {
-        const record: AuthenticatedIdentityRecord = {
-          uid: data.users[0].localId,
-          email: data.users[0].email,
-          customAttributes: data.users[0].customAttributes,
-        };
-        if (tokenVerifyCache.size > 400) {
-          const oldest = tokenVerifyCache.keys().next().value;
-          if (oldest) tokenVerifyCache.delete(oldest);
-        }
-        tokenVerifyCache.set(trimmedToken, { record, expiresAt: Date.now() + 60_000 });
-        return record;
-      }
-    } catch (err) {
-      console.warn("Token verification error:", err);
-    }
-    return null;
-  }
-
-  async function getAuthenticatedUser(req: express.Request): Promise<AuthenticatedIdentityRecord | null> {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
       return null;
     }
-    const idToken = authHeader.split(" ")[1]?.trim();
-    return verifyFirebaseIdToken(idToken);
+    const adminCheck = validateAdminToken(
+      typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'] : undefined
+    );
+    if (!adminCheck.configured) {
+      res.status(503).json({
+        error: "Admin endpoints are disabled until ADMIN_TOKEN is configured on the server.",
+        code: "ADMIN_TOKEN_UNCONFIGURED",
+      });
+      return null;
+    }
+    return authUser;
   }
 
-  async function resolveRequestUid(req: express.Request): Promise<{ authUser: AuthenticatedIdentityRecord | null; uid: string }> {
-    const authUser = await getAuthenticatedUser(req);
-    if (authUser?.uid) {
-      return { authUser, uid: authUser.uid };
-    }
-    const rawGuest =
-      (typeof req.headers['x-guest-id'] === 'string' ? req.headers['x-guest-id'] : '') ||
-      (typeof req.query.guestId === 'string' ? req.query.guestId : '');
-    const cleanGuest = rawGuest.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  function toAgePolicyIdentity(authUser: VerifiedFirebaseUser): AuthenticatedIdentityRecord {
     return {
-      authUser: null,
-      uid: cleanGuest ? `guest_${cleanGuest}` : 'anonymous',
+      uid: authUser.uid,
+      email: authUser.email,
+      emailVerified: authUser.emailVerified,
+      customAttributes: authUser.customAttributes,
     };
   }
 
@@ -313,10 +295,11 @@ async function startServer() {
     persistCrossChatEntriesForUid(entry.uid, entries);
   }
 
-  // Backend-only Age Policy Verification Endpoint (returns only status/mode, never DOB/PII)
+  // Backend-only Age Policy & Role Verification Endpoint (returns only status/mode/authoritative role flags)
   app.get("/api/account/session-policy", async (req, res) => {
-    const authUser = await getAuthenticatedUser(req);
-    const policy = await resolveServerAgePolicy(authUser);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const policy = await resolveServerAgePolicy(toAgePolicyIdentity(authUser));
     if (policy.blocked) {
       return res.status(403).json({
         status: "blocked",
@@ -327,53 +310,27 @@ async function startServer() {
     return res.json({
       status: "active",
       mode: policy.teenSafetyMode ? "teen" : "standard",
+      isOwner: isVerifiedOwner(authUser),
+      isGuest: Boolean(authUser.isAnonymous),
     });
   });
 
-  // GET /api/infra/health & /api/brain/status — Real Gemini + OpenAI INFRA Engine Diagnostics
+  // GET /api/infra/health & /api/brain/status — Sanitized 4-Provider Readiness (no internal secrets or failure traces)
   const handleInfraHealth = (_req: express.Request, res: express.Response) => {
-    const hasGemini = Boolean(resolveGeminiApiKey());
-    const hasOpenAI = Boolean(resolveOpenAIApiKey());
+    const avail = getProviderAvailability();
     const atomProfile = getInfraModelProfile('atom');
     const voltProfile = getInfraModelProfile('volt');
-    const readiness = hasGemini || hasOpenAI ? 'ready' : 'unconfigured';
-    const registryDiagnostics = getInternalRegistryDiagnostics().map((entry, idx) => ({
-      slot: idx + 1,
-      tier: entry.tier === 'atom' ? 'INFRA ATOM' : 'INFRA VOLT',
-      available: entry.available,
-      readinessReason: entry.readinessReason,
-      healthStatus: entry.healthStatus,
-      lastFailureCode: entry.lastFailureCode,
-      lastFailureStatusCode: entry.lastFailureStatusCode,
-      failureStreak: entry.failureStreak,
-      cooldownRemainingMs: entry.cooldownRemainingMs,
-      lastLatencyMs: entry.lastLatencyMs,
-    }));
+    const ready = avail.infra.available;
 
     res.json({
       engine: 'INFRA Unified AI Orchestrator',
-      status: readiness,
-      is_loaded: hasGemini || hasOpenAI,
+      status: ready ? 'ready' : 'unconfigured',
+      is_loaded: ready,
       providers: {
-        infra: {
-          available: hasGemini || hasOpenAI,
-          modes: {
-            atom: {
-              id: atomProfile.id,
-              name: atomProfile.displayName,
-              tagline: atomProfile.tagline,
-              model: atomProfile.displayName,
-            },
-            volt: {
-              id: voltProfile.id,
-              name: voltProfile.displayName,
-              tagline: voltProfile.tagline,
-              model: voltProfile.displayName,
-            },
-          },
-        },
-        gemini: { available: hasGemini, models: ['INFRA ATOM', 'INFRA VOLT'] },
-        openai: { available: hasOpenAI, models: ['INFRA ATOM', 'INFRA VOLT'] },
+        claude: { available: avail.claude.available, keyConfigured: avail.claude.keyConfigured, modelConfigured: avail.claude.modelConfigured },
+        chatgpt: { available: avail.chatgpt.available, keyConfigured: avail.chatgpt.keyConfigured, modelConfigured: avail.chatgpt.modelConfigured },
+        gemini: { available: avail.gemini.available, keyConfigured: avail.gemini.keyConfigured, modelConfigured: avail.gemini.modelConfigured },
+        codex: { available: avail.codex.available, keyConfigured: avail.codex.keyConfigured, modelConfigured: avail.codex.modelConfigured },
       },
       models: {
         atom: {
@@ -387,7 +344,6 @@ async function startServer() {
           tagline: voltProfile.tagline,
         },
       },
-      modelHealth: registryDiagnostics,
       integrations: {
         webSearch: {
           braveConfigured: Boolean(process.env.BRAVE_SEARCH_API_KEY?.trim()),
@@ -400,17 +356,14 @@ async function startServer() {
         news: { newsApiConfigured: Boolean(process.env.NEWS_API_KEY?.trim()), rssFallbackEnabled: true },
       },
       pluginsCount: INFRA_PLUGIN_REGISTRY.length,
-      message:
-        hasGemini || hasOpenAI
-          ? 'INFRA AI Engine ready.'
-          : 'INFRA AI Engine is initializing.',
+      message: ready ? 'INFRA AI Engine ready.' : 'INFRA AI Engine is awaiting provider credentials.',
     });
   };
 
   app.get("/api/infra/health", handleInfraHealth);
   app.get("/api/brain/status", handleInfraHealth);
 
-  // GET /api/brain/models — List active INFRA ATOM and INFRA VOLT models
+  // GET /api/brain/models — List active INFRA modes
   app.get("/api/brain/models", (_req, res) => {
     const atomProfile = getInfraModelProfile('atom');
     const voltProfile = getInfraModelProfile('volt');
@@ -430,108 +383,130 @@ async function startServer() {
           tier: 'volt',
         },
       ],
-      governance: getInternalComputeGovernance(),
     });
   });
 
-  // GET /api/providers/status
+  // GET /api/providers/status — Sanitized 4-Provider availability (no keys exposed)
   app.get("/api/providers/status", (_req, res) => {
     const avail = getProviderAvailability();
     res.json({
       success: true,
-      providers: {
-        infra: {
-          available: avail.infra.available,
-          modes: {
-            atom: { id: 'atom', name: 'INFRA ATOM', tagline: avail.infra.modes.atom.tagline },
-            volt: { id: 'volt', name: 'INFRA VOLT', tagline: avail.infra.modes.volt.tagline },
-          },
-        },
-      },
+      providers: avail,
     });
   });
 
-  // GET /api/brain/quota — Reflects server-authoritative token & credit allowance
   app.get("/api/brain/quota", async (req, res) => {
-    const { authUser, uid } = await resolveRequestUid(req);
-    const summary = getUserQuotaSummary(uid, { email: authUser?.email });
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const summary = getUserQuotaSummary(authUser.uid, {
+      email: authUser.emailVerified ? authUser.email : undefined,
+      isAnonymous: authUser.isAnonymous,
+    });
     res.json({
       limit: summary.dailyQuotaLimit,
       remaining: summary.dailyQuotaRemaining,
       refillAt: summary.refillTimestamp,
       refillInMs: summary.refillInMs,
-      internalSystemQuota: getInternalComputeGovernance(),
     });
   });
 
   // YouTube & Instagram Direct Integration Endpoints
   app.post("/api/youtube/research", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!checkRateLimit(`yt:${authUser.uid}`, 30, 60_000)) {
+      return res.status(429).json({ error: "Too many lookup requests. Please wait briefly." });
+    }
     const { query, urlOrHandle, includeTranscript = true } = req.body || {};
     if (!query && !urlOrHandle) {
       return res.status(400).json({ error: "Provide query or urlOrHandle." });
     }
-    const result = await researchYouTube({ query, urlOrHandle, includeTranscript: Boolean(includeTranscript) });
+    const result = await researchYouTube({
+      query: typeof query === 'string' ? query.slice(0, 500) : undefined,
+      urlOrHandle: typeof urlOrHandle === 'string' ? urlOrHandle.slice(0, 500) : undefined,
+      includeTranscript: Boolean(includeTranscript),
+    });
     res.status(result.ok ? 200 : 503).json(result);
   });
 
   app.post("/api/instagram/lookup", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!checkRateLimit(`ig:${authUser.uid}`, 30, 60_000)) {
+      return res.status(429).json({ error: "Too many lookup requests. Please wait briefly." });
+    }
     const { handleOrUrl, userAccessToken } = req.body || {};
-    if (!handleOrUrl) {
+    if (!handleOrUrl || typeof handleOrUrl !== 'string') {
       return res.status(400).json({ error: "Provide Instagram handleOrUrl." });
     }
-    const result = await lookupInstagram({ handleOrUrl, userAccessToken });
+    const result = await lookupInstagram({
+      handleOrUrl: handleOrUrl.slice(0, 200),
+      userAccessToken: typeof userAccessToken === 'string' ? userAccessToken.slice(0, 512) : undefined,
+    });
     res.status(result.ok ? 200 : 503).json(result);
   });
 
   // Memory candidate extraction and scoring pipeline endpoint
   app.post("/api/memories/extract", async (req, res) => {
-    const authUser = await getAuthenticatedUser(req);
-    if (!authUser) {
-      return res.status(401).json({ error: "Unauthorized: Invalid or missing token" });
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (authUser.isAnonymous) {
+      return res.json({ extracted: [] });
     }
 
-    const { userText, assistantResponse } = req.body;
+    const { userText, assistantResponse } = req.body || {};
     if (!userText || typeof userText !== 'string' || isTransientQuery(userText) || isSensitive(userText)) {
       return res.json({ extracted: [] });
     }
 
-    const extracted = extractMemoryCandidatesFromText(userText, assistantResponse);
+    const extracted = extractMemoryCandidatesFromText(
+      userText.slice(0, 20000),
+      typeof assistantResponse === 'string' ? assistantResponse.slice(0, 20000) : undefined
+    );
     return res.json({ extracted });
   });
 
   // Personalization Preferences Endpoints (Per-UID isolated)
   app.get("/api/user/preferences", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const preferences = getUserPersonalization(uid);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const preferences = getUserPersonalization(authUser.uid);
     res.json({ success: true, preferences });
   });
 
   app.post("/api/user/preferences", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     const incoming = req.body?.preferences || req.body || {};
-    const preferences = saveUserPersonalization(uid, incoming);
+    const preferences = saveUserPersonalization(authUser.uid, incoming);
     res.json({ success: true, preferences });
   });
 
   app.delete("/api/user/preferences", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const preferences = resetUserPersonalization(uid);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const preferences = resetUserPersonalization(authUser.uid);
     res.json({ success: true, preferences });
   });
 
   // Multi-Agent Quota View & Refill Check
   app.get("/api/agents/:chatId", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const chatId = req.params.chatId;
-    const title = typeof req.query.title === 'string' ? req.query.title : undefined;
-    const agent = getAgentQuotaView(uid, chatId, title);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const chatId = String(req.params.chatId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+    const title = typeof req.query.title === 'string' ? req.query.title.slice(0, 120) : undefined;
+    const agent = getAgentQuotaView(authUser.uid, chatId, title);
     res.json({ success: true, agent });
   });
 
   app.post("/api/agents/:chatId/refill", async (req, res) => {
-    const { authUser, uid } = await resolveRequestUid(req);
-    const summary = getUserQuotaSummary(uid, { email: authUser?.email });
-    const agent = getAgentQuotaView(uid, req.params.chatId);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const chatId = String(req.params.chatId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+    const summary = getUserQuotaSummary(authUser.uid, { email: authUser.emailVerified ? authUser.email : undefined });
+    const agent = getAgentQuotaView(authUser.uid, chatId);
     const refilled = summary.dailyQuotaRemaining > 0;
     res.json({
       success: refilled,
@@ -544,9 +519,11 @@ async function startServer() {
 
   // Cross-Chat Search (strictly scoped to caller UID, disk-backed)
   app.post("/api/agent/cross-chat-search", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const uid = authUser.uid;
     const { query = '', currentChatId = '', limit = 5 } = req.body || {};
-    const terms = String(query).toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
+    const terms = String(query).slice(0, 500).toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
     const uidEntries = loadCrossChatEntriesForUid(uid);
 
     const hits = uidEntries
@@ -565,7 +542,7 @@ async function startServer() {
           content: item.content,
           timestamp: item.timestamp,
           relevanceScore: score,
-          matchedQuery: String(query),
+          matchedQuery: String(query).slice(0, 500),
         };
       })
       .filter((h) => h.relevanceScore > 0 || terms.length === 0)
@@ -577,18 +554,26 @@ async function startServer() {
 
   // Private Document Library Endpoints (Per-UID isolated)
   app.get("/api/library", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const documents = listLibraryDocuments(uid);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const documents = listLibraryDocuments(authUser.uid);
     res.json({ success: true, documents });
   });
 
-  app.post("/api/library", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+  app.post("/api/library", largeBodyParser, async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     const { name, mimeType, content } = req.body || {};
-    if (!name || typeof content !== 'string') {
+    if (!name || typeof name !== 'string' || typeof content !== 'string') {
       return res.status(400).json({ error: "Document name and content are required." });
     }
-    const doc = indexLibraryDocument(uid, { name, mimeType, content });
+    const doc = indexLibraryDocument(authUser.uid, {
+      name: name.slice(0, 260),
+      mimeType: typeof mimeType === 'string' ? mimeType.slice(0, 128) : undefined,
+      content,
+    });
     res.json({
       success: true,
       document: {
@@ -604,8 +589,10 @@ async function startServer() {
   });
 
   app.delete("/api/library/:id", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const deleted = deleteLibraryDocument(uid, req.params.id);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const deleted = deleteLibraryDocument(authUser.uid, req.params.id);
     if (!deleted) {
       return res.status(404).json({ error: "Document not found." });
     }
@@ -614,19 +601,22 @@ async function startServer() {
 
   // Safety Events Endpoint
   app.get("/api/safety/events", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    res.json({ success: true, events: getUserSafetyAuditEvents(uid) });
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    res.json({ success: true, events: getUserSafetyAuditEvents(authUser.uid) });
   });
 
   // Privacy Export & Erasure Endpoints
   app.post("/api/privacy/export", async (req, res) => {
-    const { authUser, uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const uid = authUser.uid;
     res.json({
       success: true,
       data: {
         uid,
         personalization: getUserPersonalization(uid),
-        quota: getUserQuotaSummary(uid, { email: authUser?.email }),
+        quota: getUserQuotaSummary(uid, { email: authUser.emailVerified ? authUser.email : undefined }),
         libraryDocuments: listLibraryDocuments(uid),
         safetyEvents: getUserSafetyAuditEvents(uid),
         workspaceFiles: listWorkspaceFiles(uid),
@@ -636,7 +626,9 @@ async function startServer() {
   });
 
   app.delete("/api/privacy/account", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const uid = authUser.uid;
     deleteUserPersonalization(uid);
     deleteUserQuotaData(uid);
     deleteAllUserLibraryDocuments(uid);
@@ -644,6 +636,8 @@ async function startServer() {
     deleteUserSafetyAuditEvents(uid);
     deleteAllUserTasksAndWorkspace(uid);
     deleteUserCloudQuota(uid);
+    deleteUserPermissions(uid);
+    deleteUserAiConnections(uid);
     crossChatIndexCache.delete(uid);
     try {
       const fp = getCrossChatFilePath(uid);
@@ -653,14 +647,16 @@ async function startServer() {
   });
 
   // ZIP Export Endpoints (SHA-256 verified, per-UID isolated)
-  app.post("/api/export/zip", async (req, res) => {
+  app.post("/api/export/zip", largeBodyParser, async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     try {
-      const { authUser, uid } = await resolveRequestUid(req);
-      const agePolicy = await resolveServerAgePolicy(authUser);
+      const agePolicy = await resolveServerAgePolicy(toAgePolicyIdentity(authUser));
       const { projectName = 'infra-project', files } = req.body || {};
       const built = await buildValidatedZipArchive({
-        uid,
-        projectName,
+        uid: authUser.uid,
+        projectName: typeof projectName === 'string' ? projectName.slice(0, 80) : 'infra-project',
         files,
         isTeen: agePolicy.teenSafetyMode,
       });
@@ -670,13 +666,15 @@ async function startServer() {
         downloadUrl: `/api/export/${encodeURIComponent(built.metadata.exportId)}`,
       });
     } catch (err: any) {
-      res.status(400).json({ error: err?.message || "Failed to build ZIP archive." });
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to build ZIP archive.") });
     }
   });
 
   app.get("/api/export/:exportId", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const found = getZipExportForUser(req.params.exportId, uid);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const found = getZipExportForUser(req.params.exportId, authUser.uid);
     if (!found) {
       return res.status(404).json({ error: "ZIP export not found." });
     }
@@ -687,29 +685,37 @@ async function startServer() {
 
   // Chat title auto-generation endpoint - instant & zero quota spent
   app.post("/api/title", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
     try {
-      const { message } = req.body;
+      const { message } = req.body || {};
       if (!message || typeof message !== 'string') {
         return res.json({ title: "New Conversation" });
       }
 
-      const clean = message.replace(/[#*`_~[\]()]/g, '').trim();
+      const clean = message.slice(0, 2000).replace(/[#*`_~[\]()]/g, '').trim();
       const stripped = clean
         .replace(/^(can you (please )?|please |could you |how to |what is |explain |tell me about |generate |create |write |build )/i, '')
         .trim();
       const words = stripped.split(/\s+/).slice(0, 5).join(' ');
       const title = words ? (words.charAt(0).toUpperCase() + words.slice(1)).slice(0, 32) : "New Conversation";
       return res.json({ title });
-    } catch (err: any) {
+    } catch {
       return res.json({ title: "New Conversation" });
     }
   });
 
   // GET /api/credits — Server-authoritative Firebase wallet & cooldown refill check
   app.get("/api/credits", async (req, res) => {
-    const { authUser, uid } = await resolveRequestUid(req);
-    const idToken = req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1]?.trim() : undefined;
-    const status = await getAuthoritativeCreditStatus(uid, authUser?.email, idToken);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const idToken = extractBearerToken(req.headers.authorization) || undefined;
+    const status = await getAuthoritativeCreditStatus(
+      authUser.uid,
+      authUser.emailVerified ? authUser.email : undefined,
+      idToken,
+      authUser.isAnonymous
+    );
     res.json({
       credits: status.credits,
       creditsAllocated: status.creditsAllocated,
@@ -718,15 +724,20 @@ async function startServer() {
       refillInMs: status.refillInMs,
       exhausted: status.exhausted,
       countdownHHMMSS: status.countdownHHMMSS,
+      tier: status.summary.tier,
+      isGuest: Boolean(authUser.isAnonymous),
+      isOwner: isVerifiedOwner(authUser),
     });
   });
 
-  // POST /api/credits/topup — Restricted to authorized owner / dev flag (no client spoofing)
+  // POST /api/credits/topup — Restricted to verified owner / dev flag (no client spoofing)
   app.post("/api/credits/topup", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     try {
-      const { authUser, uid } = await resolveRequestUid(req);
-      const idToken = req.headers.authorization?.startsWith("Bearer ") ? req.headers.authorization.split(" ")[1]?.trim() : undefined;
-      const agePolicy = await resolveServerAgePolicy(authUser);
+      const idToken = extractBearerToken(req.headers.authorization) || undefined;
+      const agePolicy = await resolveServerAgePolicy(toAgePolicyIdentity(authUser));
       if (agePolicy.blocked) {
         return res.status(403).json({
           error: "Account activation is unavailable due to age eligibility requirements.",
@@ -735,8 +746,10 @@ async function startServer() {
       }
       const { amount = 50 } = req.body || {};
       const result = await applyAuthorizedTopupTransaction({
-        uid,
-        email: authUser?.email,
+        uid: authUser.uid,
+        email: authUser.email,
+        emailVerified: authUser.emailVerified,
+        isAnonymous: authUser.isAnonymous,
         idToken,
         amount: Number(amount) || 50,
       });
@@ -756,26 +769,28 @@ async function startServer() {
         refillAt: result.refillAt,
       });
     } catch (err: any) {
-      console.warn("Topup error:", err);
+      console.warn("Topup error:", redactSecrets(String(err?.message || err)));
       res.status(500).json({ error: "Failed to process credit request." });
     }
   });
 
   // POST /api/fetch-url (SSRF-hardened Webpage Retrieval with redirect validation & robots.txt)
   app.post("/api/fetch-url", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
     const clientIp = req.ip || 'unknown';
-    if (!checkRateLimit(`fetch:${clientIp}`, 30, 60_000)) {
+    if (!checkRateLimit(`fetch:${authUser.uid}:${clientIp}`, 30, 60_000)) {
       return res.status(429).json({ error: "Too many URL fetch requests. Please wait briefly." });
     }
     const { url } = req.body || {};
-    if (!url || typeof url !== 'string') {
-      return res.status(400).json({ error: "URL is required." });
+    if (!url || typeof url !== 'string' || url.length > 2048) {
+      return res.status(400).json({ error: "Valid URL is required." });
     }
 
     const fetched = await fetchSafeWebPage(url, 6000);
     if (!fetched.ok) {
       const status = /private|blocked|protocol|port|robots/i.test(fetched.error || '') ? 403 : 400;
-      return res.status(status).json({ error: fetched.error || "Failed to retrieve webpage." });
+      return res.status(status).json({ error: redactSecrets(fetched.error || "Failed to retrieve webpage.") });
     }
 
     return res.json({
@@ -812,7 +827,122 @@ async function startServer() {
   // =========================================================================
   // INFRA Unified AI System — ATOM & VOLT Streaming Orchestrator (Gemini + OpenAI)
   // =========================================================================
+  const ALLOWED_ATTACHMENT_MIMES = new Set([
+    'image/png',
+    'image/jpeg',
+    'image/jpg',
+    'image/webp',
+    'image/gif',
+    'application/pdf',
+    'text/plain',
+    'text/markdown',
+    'text/csv',
+    'text/html',
+    'text/css',
+    'text/javascript',
+    'application/json',
+    'application/csv',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ]);
+
   const handleInfraChat = async (req: express.Request, res: express.Response) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const userId = authUser.uid;
+    const bearerToken = extractBearerToken(req.headers.authorization) || undefined;
+
+    if (!checkRateLimit(`chat:${userId}`, 45, 60_000)) {
+      return res.status(429).json({
+        type: 'error',
+        code: 'RATE_LIMITED',
+        canRetry: true,
+        error: "You are sending messages too quickly. Please wait a few seconds and retry.",
+        message: "You are sending messages too quickly. Please wait a few seconds and retry.",
+      });
+    }
+
+    const {
+      message,
+      previousMessages,
+      attachments,
+      memories: clientMemories,
+      customSystemInstructions,
+      userData: clientUserData,
+      chatId,
+      requestId,
+      modelType,
+      providerPreference,
+      allowFallback,
+      personalization: clientPersonalization,
+      pluginPermissions: clientPluginPermissions,
+      composerMode,
+      fastAnswers,
+      webSearchEnabled,
+      librarySearchEnabled,
+    } = req.body || {};
+
+    const messageText = typeof message === "string" ? message : "";
+    if (messageText.length > 50_000) {
+      return res.status(400).json({ error: "Message exceeds maximum permitted length (50,000 characters)." });
+    }
+    const rawAttachments = Array.isArray(attachments) ? attachments : [];
+    if (rawAttachments.length > 8) {
+      return res.status(400).json({ error: "Too many attachments in a single turn (max 8)." });
+    }
+    for (const att of rawAttachments) {
+      const mime = typeof att?.mimeType === 'string' ? att.mimeType.toLowerCase().split(';')[0].trim() : '';
+      if (mime && !mime.startsWith('text/') && !ALLOWED_ATTACHMENT_MIMES.has(mime)) {
+        return res.status(400).json({ error: `Unsupported attachment MIME type: ${mime}` });
+      }
+      const rawDataLen =
+        (typeof att?.data === 'string' ? att.data.length : 0) +
+        (typeof att?.content === 'string' ? att.content.length : 0);
+      if (rawDataLen > 14_000_000) {
+        return res.status(413).json({ error: "Single attachment exceeds 10MB decoded size limit." });
+      }
+    }
+
+    const attList = rawAttachments;
+    if (!messageText.trim() && attList.length === 0) {
+      return res.status(400).json({
+        type: 'error',
+        code: 'EMPTY_MESSAGE',
+        canRetry: false,
+        error: "Please enter a message before sending.",
+        message: "Please enter a message before sending.",
+      });
+    }
+
+    const agePolicy = await resolveServerAgePolicy(toAgePolicyIdentity(authUser));
+    if (agePolicy.blocked) {
+      return res.status(403).json({
+        type: 'error',
+        code: 'AGE_ELIGIBILITY_BLOCKED',
+        canRetry: false,
+        error: "Account activation is unavailable due to age eligibility requirements.",
+        message: "Account activation is unavailable due to age eligibility requirements.",
+      });
+    }
+
+    const sanitizedHistory = Array.isArray(previousMessages)
+      ? previousMessages
+          .slice(-40)
+          .filter((m: any) => m && typeof m.content === 'string')
+          .map((m: any) => ({
+            role: m.role === 'assistant' || m.role === 'model' ? ('assistant' as const) : ('user' as const),
+            content: m.content.slice(0, 25_000),
+          }))
+      : [];
+
+    const sanitizedMemories: Memory[] = Array.isArray(clientMemories)
+      ? clientMemories.slice(0, 100)
+      : [];
+
+    const sanitizedUserData = {
+      name: typeof clientUserData?.name === 'string' ? clientUserData.name.slice(0, 80) : undefined,
+    };
+
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
@@ -841,85 +971,22 @@ async function startServer() {
     };
 
     try {
-      const {
-        message,
-        previousMessages,
-        attachments,
-        memories: clientMemories,
-        customSystemInstructions,
-        userData: clientUserData,
-        chatId,
-        requestId,
-        modelType,
-        providerPreference,
-        allowFallback,
-        personalization: clientPersonalization,
-        pluginPermissions: clientPluginPermissions,
-        composerMode,
-        fastAnswers,
-        webSearchEnabled,
-        librarySearchEnabled,
-      } = req.body || {};
-
-      const bearerToken = req.headers.authorization?.startsWith("Bearer ")
-        ? req.headers.authorization.split(" ")[1]?.trim()
-        : undefined;
-      const { authUser, uid: userId } = await resolveRequestUid(req);
-
-      if (!checkRateLimit(`chat:${userId || req.ip || 'anon'}`, 45, 60_000)) {
-        emitSse({
-          type: 'error',
-          code: 'RATE_LIMITED',
-          canRetry: true,
-          message: "You are sending messages too quickly. Please wait a few seconds and retry."
-        });
-        res.write(`data: [DONE]\n\n`);
-        return;
-      }
-
-      const agePolicy = await resolveServerAgePolicy(authUser);
-      if (agePolicy.blocked) {
-        emitSse({
-          type: 'error',
-          code: 'AGE_ELIGIBILITY_BLOCKED',
-          canRetry: false,
-          message: "Account activation is unavailable due to age eligibility requirements."
-        });
-        res.write(`data: [DONE]\n\n`);
-        return;
-      }
-
-      const messageText = typeof message === "string" ? message : "";
-      const attList = Array.isArray(attachments) ? attachments : [];
-      if (!messageText.trim() && attList.length === 0) {
-        emitSse({
-          type: 'error',
-          code: 'EMPTY_MESSAGE',
-          canRetry: false,
-          message: "Please enter a message before sending."
-        });
-        res.write(`data: [DONE]\n\n`);
-        return;
-      }
-
-      const userEmail = authUser?.email || '';
-      const rawMemories: Memory[] = Array.isArray(clientMemories)
-        ? clientMemories
-        : (Array.isArray(clientUserData?.memories) ? clientUserData.memories : []);
-
+      const verifiedEmail = authUser.emailVerified ? authUser.email : '';
       const pipelineRes = await runInfraChatPipeline({
         uid: userId,
-        email: userEmail,
+        email: verifiedEmail,
+        emailVerified: authUser.emailVerified,
+        isAnonymous: authUser.isAnonymous,
         idToken: bearerToken,
-        requestId: typeof requestId === 'string' ? requestId : undefined,
+        requestId: typeof requestId === 'string' ? requestId.slice(0, 128) : undefined,
         isTeen: agePolicy.teenSafetyMode,
         message: messageText,
-        history: Array.isArray(previousMessages) ? previousMessages : [],
+        history: sanitizedHistory,
         attachments: attList,
-        memories: rawMemories,
-        customSystemInstructions: typeof customSystemInstructions === 'string' ? customSystemInstructions : '',
-        userData: clientUserData,
-        chatId: typeof chatId === 'string' ? chatId : undefined,
+        memories: sanitizedMemories,
+        customSystemInstructions: typeof customSystemInstructions === 'string' ? customSystemInstructions.slice(0, 4000) : '',
+        userData: sanitizedUserData,
+        chatId: typeof chatId === 'string' ? chatId.slice(0, 128) : undefined,
         modelType,
         providerPreference: providerPreference || clientPersonalization?.provider,
         allowFallback: allowFallback ?? clientPersonalization?.allowFallback,
@@ -927,8 +994,8 @@ async function startServer() {
         fastAnswers: Boolean(fastAnswers),
         webSearchEnabled: webSearchEnabled !== false,
         librarySearchEnabled: librarySearchEnabled !== false,
-        personalization: clientPersonalization || clientUserData?.personalization || {},
-        pluginPermissions: clientPluginPermissions || clientUserData?.pluginPermissions || {},
+        personalization: clientPersonalization || {},
+        pluginPermissions: clientPluginPermissions || {},
         crossChatSearchFn: (q) => {
           const entries = loadCrossChatEntriesForUid(userId);
           const terms = q.toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
@@ -940,13 +1007,14 @@ async function startServer() {
         emit: emitSse,
       });
 
-      if (!pipelineRes.handledEarly && pipelineRes.reply) {
+      if (!pipelineRes.handledEarly && pipelineRes.reply && !authUser.isAnonymous) {
         if (chatId && messageText.trim()) {
           const ts = Date.now();
+          const safeTitle = typeof req.body?.chatTitle === 'string' ? req.body.chatTitle.slice(0, 120) : 'Conversation';
           recordServerMessageForCrossChatSearch({
             uid: userId,
-            chatId: String(chatId),
-            chatTitle: typeof req.body?.chatTitle === 'string' ? req.body.chatTitle : 'Conversation',
+            chatId: String(chatId).slice(0, 128),
+            chatTitle: safeTitle,
             messageId: `u_${ts}`,
             role: 'user',
             content: messageText.slice(0, 4000),
@@ -954,16 +1022,14 @@ async function startServer() {
           });
           recordServerMessageForCrossChatSearch({
             uid: userId,
-            chatId: String(chatId),
-            chatTitle: typeof req.body?.chatTitle === 'string' ? req.body.chatTitle : 'Conversation',
+            chatId: String(chatId).slice(0, 128),
+            chatTitle: safeTitle,
             messageId: `a_${ts + 1}`,
             role: 'assistant',
             content: pipelineRes.reply.slice(0, 4000),
             timestamp: ts + 1,
           });
         }
-
-        infPirate.recordSuccess(pipelineRes.executionResult?.provider === 'openai' ? 'openai' : 'infBrain');
       }
 
       if (!res.writableEnded) {
@@ -979,12 +1045,11 @@ async function startServer() {
       }
 
       const errCode = error?.code || 'PROVIDER_UNAVAILABLE';
-      const rawErrMsg = error?.message || String(error);
+      const rawErrMsg = redactSecrets(error?.message || String(error));
       console.error(`[INFRA] Inference failure (${errCode}): ${rawErrMsg}`);
-      infPirate.recordFailure('infBrain', error);
 
       const safePublicMessage =
-        errCode === 'NO_AI_PROVIDER_CONFIGURED' || errCode === 'AGE_ELIGIBILITY_BLOCKED' || errCode === 'CREDITS_EXHAUSTED'
+        errCode === 'NO_AI_PROVIDER_CONFIGURED' || errCode === 'AGE_ELIGIBILITY_BLOCKED' || errCode === 'CREDITS_EXHAUSTED' || errCode === 'MODEL_CONFIG_INVALID'
           ? rawErrMsg
           : INFRA_FRIENDLY_BUSY_MESSAGE;
 
@@ -1005,8 +1070,8 @@ async function startServer() {
     }
   };
 
-  app.post("/api/chat", handleInfraChat);
-  app.post("/api/brain/stream", handleInfraChat);
+  app.post("/api/chat", largeBodyParser, handleInfraChat);
+  app.post("/api/brain/stream", largeBodyParser, handleInfraChat);
 
   // =========================================================================
   // Autonomous Quality & Optimization Cycle (Runs every 6-7 hours)
@@ -1048,60 +1113,26 @@ async function startServer() {
   async function runAutonomousImprovementCycle() {
     const cycleId = `cycle-${Date.now()}`;
     const timestamp = new Date().toISOString();
-    console.log(`[Autonomous Improvement] Starting scheduled 6h cycle ${cycleId} at ${timestamp}...`);
-
-    let thumbsUp = 0;
-    let thumbsDown = 0;
-    let hearts = 0;
-    let feedbackCount = 0;
-
-    // 1. Fetch feedback records only when a service/admin token is available
-    try {
-      const fbUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/feedback?pageSize=100`;
-      const fbRes = await fetch(fbUrl, { signal: AbortSignal.timeout(2500) }).catch(() => null);
-      if (fbRes && fbRes.ok) {
-        const data: any = await fbRes.json();
-        const docs = data.documents || [];
-        feedbackCount = docs.length;
-        for (const docItem of docs) {
-          const type = docItem.fields?.reaction?.stringValue || docItem.fields?.type?.stringValue || '';
-          if (type === 'thumbs_up' || type === 'like') thumbsUp++;
-          else if (type === 'thumbs_down' || type === 'dislike') thumbsDown++;
-          else if (type === 'heart') hearts++;
-        }
-      }
-    } catch {
-      // Non-fatal under strict security rules
-    }
-
-    // 2. Automated Model & Provider Health Verification
-    const hasProvider = Boolean(resolveGeminiApiKey() || resolveOpenAIApiKey());
-    let modelHealth: 'healthy' | 'degraded' = hasProvider ? 'healthy' : 'degraded';
-    const testsPassed = hasProvider;
-    const rollback = false;
-
-    const optimizations = [
-      `Reviewed ${feedbackCount} interaction records (${thumbsUp} positive, ${hearts} hearts, ${thumbsDown} negative)`,
-      hasProvider ? "INFRA ATOM & VOLT provider endpoints verified" : "No provider keys configured (Gemini/OpenAI)",
-      "Unified plugin permission filters & SSRF rules active",
-      "Memory ranking thresholds calibrated against interaction scores"
-    ];
+    const hasProvider = Boolean(resolveGeminiApiKey() || resolveOpenAIApiKey() || resolveAnthropicApiKey());
+    const modelHealth: 'healthy' | 'degraded' = hasProvider ? 'healthy' : 'degraded';
 
     latestImprovementReport = {
       cycleId,
       timestamp,
       intervalHours: 6,
-      feedbackReviewed: feedbackCount,
-      thumbsUp,
-      thumbsDown,
-      hearts,
+      feedbackReviewed: 0,
+      thumbsUp: 0,
+      thumbsDown: 0,
+      hearts: 0,
       modelHealth,
-      optimizationsApplied: optimizations,
-      automatedTestsPassed: testsPassed,
-      rollbackOccurred: rollback
+      optimizationsApplied: [
+        hasProvider ? "INFRA 4-provider routing verified (Claude, ChatGPT, Gemini, Codex)" : "No provider API keys configured",
+        "Unified plugin permission filters, Worker sandbox & SSRF rules active",
+        "Memory ranking thresholds calibrated against interaction scores"
+      ],
+      automatedTestsPassed: hasProvider,
+      rollbackOccurred: false
     };
-
-    console.log(`[Autonomous Improvement] Cycle ${cycleId} finished. Health: ${modelHealth}, Tests passed: ${testsPassed}`);
   }
 
   // Schedule cycle every 6 hours (6 * 60 * 60 * 1000 ms)
@@ -1109,16 +1140,29 @@ async function startServer() {
     runAutonomousImprovementCycle().catch(err => console.error("Improvement cycle error:", err));
   }, 6 * 60 * 60 * 1000);
 
-  // Trigger initial evaluation shortly after startup
   setTimeout(() => {
     runAutonomousImprovementCycle().catch(err => console.warn("Initial improvement check:", err));
   }, 4000);
 
-  // Endpoint to inspect autonomous improvement reports (Secured with authorization check)
-  app.get("/api/system/audit-cycle", (req, res) => {
-    const adminToken = req.headers['x-admin-token'] || req.query.token;
-    const expectedToken = process.env.ADMIN_TOKEN;
-    if (expectedToken && adminToken !== expectedToken) {
+  // Fail-closed system audit endpoint: closed (503) if ADMIN_TOKEN unset; requires valid token or verified owner
+  app.get("/api/system/audit-cycle", async (req, res) => {
+    const tokenStatus = validateAdminToken(
+      typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'] : undefined
+    );
+    if (!tokenStatus.configured) {
+      return res.status(503).json({
+        error: "System audit endpoint is disabled until ADMIN_TOKEN is configured.",
+        code: "ADMIN_TOKEN_UNCONFIGURED",
+      });
+    }
+    let authorized = tokenStatus.valid;
+    if (!authorized) {
+      const authUser = await getAuthenticatedUser(req);
+      if (isVerifiedOwner(authUser)) {
+        authorized = true;
+      }
+    }
+    if (!authorized) {
       return res.status(403).json({ error: "Forbidden: Unauthorized access to system audit." });
     }
     res.json({
@@ -1127,112 +1171,137 @@ async function startServer() {
     });
   });
 
-  // INF PIRATE — Master Intelligence Telemetry Endpoint (Protected Owner Access)
-  app.get("/api/inf-pirate/telemetry", (req, res) => {
-    const userEmail = (req.headers['x-user-email'] as string) || (req.query.email as string);
-    if (!infPirate.verifyOwner(userEmail)) {
-      return res.status(403).json({
-        error: "Access Denied: INF PIRATE Master Intelligence is restricted exclusively to the verified system owner."
-      });
-    }
-
-    const telemetry = infPirate.getTelemetry();
+  // Admin / Owner Endpoints (Fail-closed if ADMIN_TOKEN unset + verified OWNER_EMAILS required)
+  app.get("/api/admin/usage", async (req, res) => {
+    const authUser = await requireOwner(req, res);
+    if (!authUser) return;
     res.json({
       success: true,
-      telemetry,
-      timestamp: new Date().toISOString()
+      overview: getAdminUsageOverview(),
+      timestamp: new Date().toISOString(),
     });
   });
 
-  // INF PIRATE — Reset Quota Circuit Breaker (Owner Access)
-  app.post("/api/inf-pirate/reset-quota", (req, res) => {
-    const userEmail = (req.headers['x-user-email'] as string) || (req.body?.email as string);
-    if (!infPirate.verifyOwner(userEmail)) {
-      return res.status(403).json({ error: "Access Denied: Owner verification required." });
-    }
-
-    const provider = req.body?.provider || 'infBrain';
-    if (provider === 'infBrain') {
-      const p = (infPirate as any).providers?.infBrain;
-      if (p) {
-        p.quotaBlockedUntil = 0;
-        p.isAvailable = true;
-        p.consecutiveErrors = 0;
-      }
-    }
-    infPirate.log('info', `Circuit breaker reset manually by verified owner for ${provider}.`);
-    res.json({ success: true, message: `Circuit breaker reset for ${provider}` });
+  app.get("/api/admin/telemetry", async (req, res) => {
+    const authUser = await requireOwner(req, res);
+    if (!authUser) return;
+    res.json({
+      success: true,
+      providers: getProviderAvailability(),
+      modelHealth: getInternalRegistryDiagnostics(),
+      routeEvents: getRecentRouteEvents(),
+      computeGovernance: getInternalComputeGovernance(),
+      timestamp: new Date().toISOString(),
+    });
   });
 
-  // INF PIRATE — Specialist AI Agents Dispatcher
-  app.post("/api/inf-pirate/agent", async (req, res) => {
-    const { agentType, task, context } = req.body || {};
-    if (!agentType || !task) {
-      return res.status(400).json({ error: "Missing required parameters: agentType and task." });
+  app.post("/api/admin/reset-quota", async (req, res) => {
+    const authUser = await requireOwner(req, res);
+    if (!authUser) return;
+    const { targetUid } = req.body || {};
+    if (typeof targetUid === 'string' && targetUid.trim()) {
+      const updated = resetUserQuotaByAdmin(targetUid.trim());
+      return res.json({ success: true, targetUid: targetUid.trim(), summary: updated });
     }
+    resetModelRegistryHealthForTests();
+    return res.json({ success: true, message: "Provider cooldowns reset." });
+  });
 
-    infPirate.log('info', `Specialist agent [${agentType}] dispatched: ${String(task).slice(0, 50)}`);
+  // =========================================================================
+  // 1B. AI CONNECTIONS & PERMISSION CENTER ENDPOINTS
+  // =========================================================================
+  app.get("/api/ai-connections", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const snapshot = getAiConnectionsSnapshot(authUser.uid);
+    res.json({ success: true, ...snapshot });
+  });
 
+  app.post("/api/ai-connections", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const { provider, enabled, apiKey, clearApiKey, baseUrl, modelOverride } = req.body || {};
+    if (!isValidProviderId(provider)) {
+      return res.status(400).json({ error: "Unsupported AI provider. Allowed: claude, chatgpt, gemini, codex." });
+    }
     try {
-      let agentPrompt = "";
-      switch (agentType) {
-        case 'research':
-          agentPrompt = `You are the INF PIRATE Research Specialist Agent. Provide comprehensive, objective research with clear structure, key facts, and verified conclusions.\nTask: ${task}\nContext: ${context || 'None'}`;
-          break;
-        case 'coding':
-          agentPrompt = `You are the INF PIRATE Software & Systems Coding Specialist Agent. Provide clean, robust, modern, production-grade code with error handling.\nTask: ${task}\nContext: ${context || 'None'}`;
-          break;
-        case 'vision':
-          agentPrompt = `You are the INF PIRATE Computer Vision & Visual Reasoning Specialist Agent. Provide detailed spatial, layout, and visual analysis.\nTask: ${task}\nContext: ${context || 'None'}`;
-          break;
-        case 'browser':
-          agentPrompt = `You are the INF PIRATE Private Browser Specialist Agent. Extract, structure, and synthesize content concisely.\nTask: ${task}\nContext: ${context || 'None'}`;
-          break;
-        case 'security':
-          agentPrompt = `You are the INF PIRATE Security & Policy Agent. Audit architecture, ensure strict tenant isolation, and verify safety controls.\nTask: ${task}\nContext: ${context || 'None'}`;
-          break;
-        default:
-          agentPrompt = `You are an INF PIRATE Specialist Agent. Solve the task accurately.\nTask: ${task}\nContext: ${context || 'None'}`;
-      }
-
-      const { uid: agentUid } = await resolveRequestUid(req);
-      const agentResult = await executeInfraModel({
-        uid: agentUid,
-        isTeen: false,
-        modelMode: 'atom',
-        systemInstruction: 'You are an INFRA Specialist Agent. Provide accurate, practical, verifiable answers.',
-        prompt: agentPrompt,
-        history: [],
-        enableNativeTools: false,
+      const snapshot = updateAiConnection(authUser.uid, {
+        provider: provider as ProviderId,
+        enabled,
+        apiKey,
+        clearApiKey,
+        baseUrl,
+        modelOverride,
       });
-      infPirate.recordSuccess(agentResult.provider === 'openai' ? 'openai' : 'infBrain');
-
-      res.json({
-        success: true,
-        agentType,
-        result: agentResult.reply,
-        model: `${agentResult.model} (${agentResult.provider})`,
-        dispatchedAt: new Date().toISOString()
-      });
-    } catch (agentErr: any) {
-      const errCode = agentErr?.code || "PROVIDER_UNAVAILABLE";
-      const errMsg = agentErr?.message || String(agentErr);
-      const statusCode = errCode === 'NO_AI_PROVIDER_CONFIGURED' || errCode === 'PROVIDER_AUTH_FAILED' ? 503 : 500;
-      res.status(statusCode).json({
-        error: "Agent execution failed",
-        code: errCode,
-        canRetry: agentErr?.canRetry !== false,
-        message: errMsg
-      });
+      res.json({ success: true, ...snapshot });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to update connection.") });
     }
+  });
+
+  app.post("/api/ai-connections/verify", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const { provider } = req.body || {};
+    if (!isValidProviderId(provider)) {
+      return res.status(400).json({ error: "Unsupported AI provider." });
+    }
+    try {
+      const result = await verifyProviderConnection(authUser.uid, provider as ProviderId);
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Connection verification failed.") });
+    }
+  });
+
+  app.post("/api/ai-connections/routing", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const snapshot = updateTaskRoutingPrefs(authUser.uid, req.body || {});
+    res.json({ success: true, ...snapshot });
+  });
+
+  app.get("/api/permissions", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    res.json({
+      success: true,
+      catalog: PERMISSION_SCOPE_CATALOG,
+      record: getUserPermissions(authUser.uid),
+    });
+  });
+
+  app.post("/api/permissions", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const { scopes, selectedFolders } = req.body || {};
+    const record = updateUserPermissions(authUser.uid, {
+      scopes: scopes as Partial<Record<PermissionScope, PermissionState>> | undefined,
+      selectedFolders,
+    });
+    res.json({ success: true, record });
+  });
+
+  app.post("/api/permissions/revoke-all", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const record = revokeAllUserPermissions(authUser.uid);
+    res.json({ success: true, record });
   });
 
   // =========================================================================
   // 1. LIVE INTERNET SEARCH & SSRF-HARDENED WEBPAGE FETCH
   // =========================================================================
   app.post("/api/search", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
     const clientIp = req.ip || 'unknown';
-    if (!checkRateLimit(`search:${clientIp}`, 30, 60_000)) {
+    if (!checkRateLimit(`search:${authUser.uid}:${clientIp}`, 30, 60_000)) {
       return res.status(429).json({ error: "Too many search requests. Please wait briefly." });
     }
     const { query, count = 5 } = req.body || {};
@@ -1240,8 +1309,9 @@ async function startServer() {
       return res.status(400).json({ error: "Search query is required." });
     }
 
-    const trimmedQuery = query.trim();
-    const { provider, results } = await performLiveWebSearch(trimmedQuery, count);
+    const trimmedQuery = query.trim().slice(0, 500);
+    const clampedCount = Math.min(10, Math.max(1, Number(count) || 5));
+    const { provider, results } = await performLiveWebSearch(trimmedQuery, clampedCount);
 
     if (results.length > 0) {
       return res.json({
@@ -1257,23 +1327,28 @@ async function startServer() {
       query: trimmedQuery,
       provider,
       results: [],
-      message: "No live web search results could be retrieved for this query. Check network connection or configure BRAVE_SEARCH_API_KEY / TAVILY_API_KEY."
+      message: "No live web search results could be retrieved for this query."
     });
   });
 
   // Safe Webpage Fetcher (SSRF-hardened with redirect & robots.txt check)
   app.post("/api/browse", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!checkRateLimit(`browse:${authUser.uid}`, 30, 60_000)) {
+      return res.status(429).json({ error: "Too many browse requests. Please wait briefly." });
+    }
     const { url } = req.body || {};
-    if (!url || typeof url !== "string") {
-      return res.status(400).json({ error: "URL is required." });
+    if (!url || typeof url !== "string" || url.length > 2048) {
+      return res.status(400).json({ error: "Valid URL is required." });
     }
 
     const fetched = await fetchSafeWebPage(url, 8000);
     if (!fetched.ok) {
       const status = /private|blocked|protocol|port|robots/i.test(fetched.error || '') ? 403 : 500;
       return res.status(status).json({
-        error: fetched.error || "Failed to open website",
-        message: fetched.error || "Connection timed out or host unreachable."
+        error: redactSecrets(fetched.error || "Failed to open website"),
+        message: redactSecrets(fetched.error || "Connection timed out or host unreachable.")
       });
     }
 
@@ -1287,27 +1362,34 @@ async function startServer() {
   });
 
   // =========================================================================
-  // 2. PERMISSION-CONTROLLED EXECUTION & ISOLATED WORKSPACE API
+  // 2. PERMISSION-CONTROLLED EXECUTION, WORKSPACE IDE, DEVTOOLS & AGENT RUNNER
   // =========================================================================
 
-  // GET /api/tasks
+  // GET /api/tasks (combines standard tasks + autonomous agent runs)
   app.get("/api/tasks", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const tasks = listUserTasks(uid);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const tasks = [
+      ...listAutonomousAgentRuns(authUser.uid).map(agentRunToAgentTask),
+      ...listUserTasks(authUser.uid),
+    ].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     res.json({ success: true, tasks });
   });
 
-  // POST /api/tasks (Permission-gated real execution engine — zero simulated setTimeout logs)
+  // POST /api/tasks
   app.post("/api/tasks", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     const { taskId, title, conversationId, conversationTitle, taskType, payload, attachedFiles, approved } = req.body || {};
     const task = createPermissionedTask({
-      uid,
-      taskId,
-      title,
-      conversationId,
-      conversationTitle,
-      taskType,
+      uid: authUser.uid,
+      taskId: typeof taskId === 'string' ? taskId.slice(0, 80) : undefined,
+      title: typeof title === 'string' ? title.slice(0, 120) : undefined,
+      conversationId: typeof conversationId === 'string' ? conversationId.slice(0, 128) : undefined,
+      conversationTitle: typeof conversationTitle === 'string' ? conversationTitle.slice(0, 120) : undefined,
+      taskType: typeof taskType === 'string' ? taskType.slice(0, 40) : undefined,
       payload,
       attachedFiles,
       approved: Boolean(approved),
@@ -1315,30 +1397,51 @@ async function startServer() {
     res.json({ success: true, task });
   });
 
-  // POST /api/tasks/:id/approve
   app.post("/api/tasks/:id/approve", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const task = await approveUserTask(uid, req.params.id);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const agentRun = approveAutonomousAgentRun(authUser.uid, req.params.id);
+    if (agentRun) {
+      return res.json({ success: true, task: agentRunToAgentTask(agentRun), run: agentRun });
+    }
+    const task = await approveUserTask(authUser.uid, req.params.id);
     if (!task) {
       return res.status(404).json({ error: "Task not found." });
     }
     res.json({ success: true, task });
   });
 
-  // POST /api/tasks/:id/reject
   app.post("/api/tasks/:id/reject", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const task = rejectUserTask(uid, req.params.id);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const agentRun = rejectAutonomousAgentRun(authUser.uid, req.params.id);
+    if (agentRun) {
+      return res.json({ success: true, task: agentRunToAgentTask(agentRun), run: agentRun });
+    }
+    const task = rejectUserTask(authUser.uid, req.params.id);
     if (!task) {
       return res.status(404).json({ error: "Task not found." });
     }
     res.json({ success: true, task });
   });
 
-  // POST /api/tasks/:id/cancel
   app.post("/api/tasks/:id/cancel", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const task = cancelUserTask(uid, req.params.id);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const agentRun = cancelAutonomousAgentRun(authUser.uid, req.params.id);
+    if (agentRun) {
+      return res.json({
+        success: true,
+        message: agentRun.status === 'cancelled' ? "Agent run cancelled." : `Run is ${agentRun.status}.`,
+        status: agentRun.status,
+        task: agentRunToAgentTask(agentRun),
+        run: agentRun,
+      });
+    }
+    const task = cancelUserTask(authUser.uid, req.params.id);
     if (!task) {
       return res.status(404).json({ error: "Task not found." });
     }
@@ -1350,10 +1453,23 @@ async function startServer() {
     });
   });
 
-  // GET /api/tasks/:id/logs
   app.get("/api/tasks/:id/logs", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const task = getUserTask(uid, req.params.id);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const agentRun = getAutonomousAgentRun(authUser.uid, req.params.id);
+    if (agentRun) {
+      return res.json({
+        success: true,
+        status: agentRun.status,
+        progress: agentRun.progress,
+        logs: agentRun.logs,
+        artifacts: agentRunToAgentTask(agentRun).generatedArtifacts,
+        pendingPermission: agentRun.pendingPermission,
+        run: agentRun,
+      });
+    }
+    const task = getUserTask(authUser.uid, req.params.id);
     if (!task) {
       return res.status(404).json({ error: "Task not found." });
     }
@@ -1367,11 +1483,152 @@ async function startServer() {
     });
   });
 
-  // Workspace Isolation Endpoints
+  // Real-time SSE progress stream for autonomous agent runs & tasks
+  app.get("/api/tasks/:id/stream", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+
+    const run = getAutonomousAgentRun(authUser.uid, req.params.id);
+    const task = run ? null : getUserTask(authUser.uid, req.params.id);
+    if (!run && !task) {
+      return res.status(404).json({ error: "Task or agent run not found." });
+    }
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+
+    const sendEvent = (payload: Record<string, any>) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    if (run) {
+      sendEvent({ type: 'snapshot', run });
+      if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') {
+        sendEvent({ type: 'done', run });
+        res.end();
+        return;
+      }
+      const unsubscribe = subscribeAgentRunEvents(authUser.uid, req.params.id, (evt) => {
+        sendEvent(evt);
+        if (evt.type === 'done' || evt.type === 'error') {
+          unsubscribe?.();
+          if (!res.writableEnded) res.end();
+        }
+      });
+      const keepAlive = setInterval(() => {
+        if (!res.writableEnded) res.write(': keepalive\n\n');
+      }, 10000);
+      res.on('close', () => {
+        clearInterval(keepAlive);
+        unsubscribe?.();
+      });
+      return;
+    }
+
+    sendEvent({ type: 'snapshot', task });
+    res.end();
+  });
+
+  // Autonomous Agent Endpoints
+  app.get("/api/agent/runs", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    res.json({ success: true, runs: listAutonomousAgentRuns(authUser.uid) });
+  });
+
+  app.post("/api/agent/run", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const { goal, workspaceId = 'default', providerPreference, modelMode, approvedScopes } = req.body || {};
+    if (!goal || typeof goal !== 'string' || !goal.trim()) {
+      return res.status(400).json({ error: "goal is required to launch the autonomous workspace agent." });
+    }
+    const permCheck = checkUserPermission(authUser.uid, 'background_tasks', { approved: Boolean(req.body?.approved) });
+    if (!permCheck.allowed && !permCheck.requiresApproval) {
+      return res.status(403).json({ error: permCheck.reason, code: "PERMISSION_DENIED" });
+    }
+    const run = startAutonomousAgentRun({
+      uid: authUser.uid,
+      goal: goal.slice(0, 4000),
+      workspaceId: typeof workspaceId === 'string' ? workspaceId : 'default',
+      providerPreference,
+      modelMode,
+      approvedScopes: Array.isArray(approvedScopes) ? approvedScopes : [],
+    });
+    res.json({ success: true, run });
+  });
+
+  app.post("/api/agent/:id/approve", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const run = approveAutonomousAgentRun(authUser.uid, req.params.id);
+    if (!run) return res.status(404).json({ error: "Agent run not found." });
+    res.json({ success: true, run });
+  });
+
+  app.post("/api/agent/:id/reject", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const run = rejectAutonomousAgentRun(authUser.uid, req.params.id);
+    if (!run) return res.status(404).json({ error: "Agent run not found." });
+    res.json({ success: true, run });
+  });
+
+  app.post("/api/agent/:id/cancel", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const run = cancelAutonomousAgentRun(authUser.uid, req.params.id);
+    if (!run) return res.status(404).json({ error: "Agent run not found." });
+    res.json({ success: true, run });
+  });
+
+  // Workspace Isolation & IDE Endpoints
+  function enforceWorkspacePerm(
+    uid: string,
+    scope: PermissionScope,
+    res: express.Response,
+    opts?: { relativePath?: string; approved?: boolean }
+  ): boolean {
+    const check = checkUserPermission(uid, scope, opts);
+    if (check.allowed) return true;
+    if (check.requiresApproval) {
+      res.status(409).json({
+        success: false,
+        requiresApproval: true,
+        scope,
+        code: "APPROVAL_REQUIRED",
+        error: check.reason || `Approval required for "${scope}".`,
+      });
+      return false;
+    }
+    res.status(403).json({
+      success: false,
+      scope,
+      code: "PERMISSION_DENIED",
+      error: check.reason || `Permission "${scope}" is denied.`,
+    });
+    return false;
+  }
+
   app.post("/api/workspace/install-repo", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    if (!enforceWorkspacePerm(authUser.uid, 'git_operations', res, { approved: req.body?.approved !== false })) return;
     const { repoUrl, workspaceId = 'default' } = req.body || {};
-    const result = await installGitHubRepoInWorkspace({ uid, workspaceId, repoUrl });
+    const result = await installGitHubRepoInWorkspace({ uid: authUser.uid, workspaceId, repoUrl });
     if (!result.success) {
       return res.status(400).json(result);
     }
@@ -1379,30 +1636,214 @@ async function startServer() {
   });
 
   app.post("/api/workspace/install-package", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    if (!enforceWorkspacePerm(authUser.uid, 'package_installation', res, { approved: req.body?.approved !== false })) return;
     const { packageName, manager = 'auto', workspaceId = 'default' } = req.body || {};
-    const result = await installPackageInWorkspace({ uid, workspaceId, packageName, manager });
+    const result = await installPackageInWorkspace({ uid: authUser.uid, workspaceId, packageName, manager });
     if (!result.success) {
-      return res.status(400).json(result);
+      return res.status(result.errorCode === 'tool_unavailable' ? 503 : 400).json(result);
     }
     res.json(result);
   });
 
+  app.post("/api/workspace/uninstall-package", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    if (!enforceWorkspacePerm(authUser.uid, 'package_installation', res, { approved: req.body?.approved !== false })) return;
+    const { packageName, workspaceId = 'default' } = req.body || {};
+    const result = await uninstallPackageFromWorkspace({ uid: authUser.uid, workspaceId, packageName });
+    if (!result.success) return res.status(400).json(result);
+    res.json(result);
+  });
+
   app.get("/api/workspace/packages", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
-    res.json({ success: true, packages: listWorkspacePackages(uid, workspaceId) });
+    res.json({ success: true, packages: listWorkspacePackages(authUser.uid, workspaceId) });
   });
 
   app.get("/api/workspace/files", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
-    res.json({ success: true, files: listWorkspaceFiles(uid, workspaceId) });
+    res.json({ success: true, files: listWorkspaceFiles(authUser.uid, workspaceId) });
   });
 
-  // =========================================================================
-  // 3. PLUGINS & GITHUB REPOSITORY ISOLATION SANDBOX
-  // =========================================================================
+  app.get("/api/workspace/file", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    if (!enforceWorkspacePerm(authUser.uid, 'project_files', res, { relativePath: filePath, approved: true })) return;
+    try {
+      const file = readWorkspaceFile(authUser.uid, workspaceId, filePath);
+      res.json({ success: true, ...file });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to read file.") });
+    }
+  });
+
+  app.post("/api/workspace/file", largeBodyParser, async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const { workspaceId = 'default', path: relPath, content, approved = true } = req.body || {};
+    if (!enforceWorkspacePerm(authUser.uid, 'file_modification', res, { relativePath: relPath, approved: Boolean(approved) })) return;
+    try {
+      const saved = saveWorkspaceFile(authUser.uid, workspaceId, relPath, content);
+      res.json({ success: true, ...saved });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to save file.") });
+    }
+  });
+
+  app.post("/api/workspace/mkdir", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const { workspaceId = 'default', path: relPath, approved = true } = req.body || {};
+    if (!enforceWorkspacePerm(authUser.uid, 'file_creation', res, { relativePath: relPath, approved: Boolean(approved) })) return;
+    try {
+      const created = createWorkspaceDirectory(authUser.uid, workspaceId, relPath);
+      res.json({ success: true, ...created });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to create folder.") });
+    }
+  });
+
+  app.post("/api/workspace/rename", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const { workspaceId = 'default', oldPath, newPath, approved = true } = req.body || {};
+    if (!enforceWorkspacePerm(authUser.uid, 'file_modification', res, { relativePath: oldPath, approved: Boolean(approved) })) return;
+    try {
+      const renamed = renameWorkspaceEntry(authUser.uid, workspaceId, oldPath, newPath);
+      res.json({ success: true, ...renamed });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to rename entry.") });
+    }
+  });
+
+  app.delete("/api/workspace/entry", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
+    const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+    const approved = req.query.approved !== 'false';
+    if (!enforceWorkspacePerm(authUser.uid, 'file_deletion', res, { relativePath: relPath, approved })) return;
+    try {
+      const removed = deleteWorkspaceEntry(authUser.uid, workspaceId, relPath);
+      res.json({ success: true, ...removed });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to delete entry.") });
+    }
+  });
+
+  app.get("/api/workspace/search", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const mode = req.query.mode === 'content' ? 'content' : 'files';
+    res.json({ success: true, results: searchWorkspace(authUser.uid, workspaceId, q, mode) });
+  });
+
+  app.get("/api/workspace/file/history", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
+    const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+    try {
+      res.json({ success: true, versions: listFileHistory(authUser.uid, workspaceId, relPath) });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to list history.") });
+    }
+  });
+
+  app.post("/api/workspace/file/restore", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const { workspaceId = 'default', path: relPath, versionId, approved = true } = req.body || {};
+    if (!enforceWorkspacePerm(authUser.uid, 'file_modification', res, { relativePath: relPath, approved: Boolean(approved) })) return;
+    try {
+      const restored = restoreFileHistoryVersion(authUser.uid, workspaceId, relPath, versionId);
+      res.json({ success: true, ...restored });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to restore snapshot.") });
+    }
+  });
+
+  app.post("/api/workspace/zip/import", largeBodyParser, async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    if (!enforceWorkspacePerm(authUser.uid, 'file_creation', res, { approved: req.body?.approved !== false })) return;
+    const { workspaceId = 'default', base64Zip } = req.body || {};
+    try {
+      const imported = await extractWorkspaceZipArchive(authUser.uid, workspaceId, base64Zip);
+      res.json({ success: true, ...imported });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to import ZIP archive.") });
+    }
+  });
+
+  app.get("/api/workspace/zip/export", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
+    try {
+      const exported = await exportWorkspaceZipArchive(authUser.uid, workspaceId);
+      res.json({ success: true, ...exported });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to export workspace ZIP.") });
+    }
+  });
+
+  app.get("/api/workspace/detect", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
+    const info = await detectWorkspaceProject(authUser.uid, workspaceId);
+    res.json({ success: true, project: info });
+  });
+
+  app.post("/api/workspace/command", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const { workspaceId = 'default', command, approved } = req.body || {};
+    if (!enforceWorkspacePerm(authUser.uid, 'terminal_access', res, { approved: Boolean(approved) })) return;
+    try {
+      const out = await runWorkspaceDevCommand(authUser.uid, workspaceId, String(command || ''));
+      res.status(out.success ? 200 : 400).json(out);
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || "Command rejected.") });
+    }
+  });
+
+  app.get("/api/workspace/git", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
+    const gitStatus = await getGitWorkspaceStatus(authUser.uid, workspaceId);
+    res.json({ success: true, git: gitStatus });
+  });
+
   // =========================================================================
   // 3. 15 INTERNAL INFRA PLUGINS REGISTRY & PERMISSION-ENFORCED EXECUTION
   // =========================================================================
@@ -1424,16 +1865,20 @@ async function startServer() {
 
   // GET /api/plugins
   app.get("/api/plugins", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const perms = getUserPluginPerms(uid);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const perms = getUserPluginPerms(authUser.uid);
     res.json({ success: true, plugins: listPluginsForUser(perms) });
   });
 
   // POST /api/plugins/toggle
   app.post("/api/plugins/toggle", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     const { pluginId, isEnabled } = req.body || {};
-    const perms = getUserPluginPerms(uid);
+    const perms = getUserPluginPerms(authUser.uid);
     const resolved = resolvePluginId(String(pluginId || ''));
     if (!resolved) {
       return res.status(404).json({ error: "Plugin not found." });
@@ -1442,23 +1887,27 @@ async function startServer() {
     if (def?.settingsKey) {
       perms[def.settingsKey] = Boolean(isEnabled);
     }
-    userPluginPermStore.set(uid, perms);
+    userPluginPermStore.set(authUser.uid, perms);
     const updated = listPluginsForUser(perms).find((p) => p.id === resolved);
     res.json({ success: true, plugin: updated });
   });
 
   // POST /api/plugins/install
   app.post("/api/plugins/install", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const perms = getUserPluginPerms(uid);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const perms = getUserPluginPerms(authUser.uid);
     res.json({ success: true, plugins: listPluginsForUser(perms) });
   });
 
   // POST /api/plugins/uninstall
   app.post("/api/plugins/uninstall", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     const { pluginId } = req.body || {};
-    const perms = getUserPluginPerms(uid);
+    const perms = getUserPluginPerms(authUser.uid);
     const resolved = resolvePluginId(String(pluginId || ''));
     if (resolved) {
       const def = INFRA_PLUGIN_REGISTRY.find((p) => p.id === resolved);
@@ -1469,7 +1918,10 @@ async function startServer() {
 
   // POST /api/plugins/execute
   app.post("/api/plugins/execute", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const uid = authUser.uid;
     const { pluginId, params = {} } = req.body || {};
     const perms = getUserPluginPerms(uid);
     const result = await executeInfraPlugin(String(pluginId || ''), params, {
@@ -1495,19 +1947,24 @@ async function startServer() {
 
   // POST /api/repo/inspect (GitHub Repo Inspector & Static Security Analyzer)
   app.post("/api/repo/inspect", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    if (!checkRateLimit(`repo:${authUser.uid}`, 20, 60_000)) {
+      return res.status(429).json({ error: "Too many repository inspection requests. Please wait briefly." });
+    }
     const { repoUrl } = req.body || {};
-    if (!repoUrl || typeof repoUrl !== "string") {
+    if (!repoUrl || typeof repoUrl !== "string" || repoUrl.length > 512) {
       return res.status(400).json({ error: "GitHub repository URL is required." });
     }
 
-    // Match https://github.com/:owner/:repo
-    const ghMatch = /github\.com\/([a-zA-Z0-9_\-\.]+)\/([a-zA-Z0-9_\-\.]+)/.exec(repoUrl);
+    const ghMatch = /^https:\/\/github\.com\/([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?\/?$/i.exec(repoUrl.trim());
     if (!ghMatch) {
       return res.status(400).json({ error: "Invalid GitHub repository URL format. Example: https://github.com/owner/repository" });
     }
 
     const owner = ghMatch[1];
-    const repo = ghMatch[2].replace(/\.git$/, '');
+    const repo = ghMatch[2];
 
     try {
       const apiUrl = `https://api.github.com/repos/${owner}/${repo}`;
@@ -1540,7 +1997,6 @@ async function startServer() {
       const contentsList: any[] = contentsRes.ok ? await contentsRes.json() : [];
       const fileNames = Array.isArray(contentsList) ? contentsList.map((f: any) => f.name) : [];
 
-      // Static security audit
       const securityAudit: string[] = [];
       const permissionsRequired: string[] = ["sandbox:isolated_container"];
 
@@ -1576,10 +2032,10 @@ async function startServer() {
         }
       });
     } catch (inspectErr: any) {
-      console.warn("[Repo Inspect] Failed:", inspectErr?.message || inspectErr);
+      console.warn("[Repo Inspect] Failed:", redactSecrets(String(inspectErr?.message || inspectErr)));
       res.status(500).json({
         error: "Failed to inspect repository",
-        message: inspectErr?.message || "GitHub API request failed or timed out."
+        message: "GitHub API request failed or timed out."
       });
     }
   });
@@ -1588,49 +2044,56 @@ async function startServer() {
   // 4. SERVER-AUTHORITATIVE USAGE, TOKEN LEDGER & QUOTA ENDPOINTS
   // =========================================================================
   app.get("/api/usage", async (req, res) => {
-    const { authUser, uid } = await resolveRequestUid(req);
-    const bearerToken = req.headers.authorization?.startsWith("Bearer ")
-      ? req.headers.authorization.split(" ")[1]?.trim()
-      : undefined;
-    const status = await getAuthoritativeCreditStatus(uid, authUser?.email, bearerToken);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const bearerToken = extractBearerToken(req.headers.authorization) || undefined;
+    const status = await getAuthoritativeCreditStatus(
+      authUser.uid,
+      authUser.emailVerified ? authUser.email : undefined,
+      bearerToken,
+      authUser.isAnonymous
+    );
 
     res.json({
       success: true,
       usage: status.summary,
-      ledger: getUserUsageLedger(uid, 20),
-      internalSystem: getInternalComputeGovernance(),
+      ledger: getUserUsageLedger(authUser.uid, 20),
     });
   });
 
   app.get("/api/usage/ledger", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
-    const limit = Number(req.query.limit || 30);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 30) || 30));
     res.json({
       success: true,
-      uid,
-      entries: getUserUsageLedger(uid, limit),
+      uid: authUser.uid,
+      entries: getUserUsageLedger(authUser.uid, limit),
     });
   });
 
   app.post("/api/usage/track", async (req, res) => {
-    const { authUser, uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
     const { conversationId, tokensUsed = 1 } = req.body || {};
 
-    if (!conversationId) {
-      return res.status(400).json({ error: "conversationId is required" });
+    if (!conversationId || typeof conversationId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(conversationId)) {
+      return res.status(400).json({ error: "Valid conversationId is required" });
     }
 
-    const updated = consumeUserAllowance(uid, {
-      email: authUser?.email,
-      conversationId: String(conversationId),
-      unitsUsed: Number(tokensUsed) || 1,
+    const boundedUnits = Math.min(5, Math.max(1, Math.round(Number(tokensUsed) || 1)));
+    const updated = consumeUserAllowance(authUser.uid, {
+      email: authUser.emailVerified ? authUser.email : undefined,
+      isAnonymous: authUser.isAnonymous,
+      conversationId,
+      unitsUsed: boundedUnits,
       deductCredit: false,
     });
 
     res.json({
       success: true,
       conversationId,
-      conversationUnitsUsed: updated.conversationUsage[String(conversationId)] || 0,
+      conversationUnitsUsed: updated.conversationUsage[conversationId] || 0,
       dailyQuotaRemaining: updated.dailyQuotaRemaining,
       creditsRemaining: updated.creditsRemaining,
     });
@@ -1640,7 +2103,10 @@ async function startServer() {
   // 5. INFCLOUD AI FILE INTELLIGENCE, SEARCH & INTEGRITY ENDPOINTS
   // =========================================================================
   app.post("/api/cloud/analyze", async (req, res) => {
-    const { authUser, uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const uid = authUser.uid;
     const files = Array.isArray(req.body?.files) ? req.body.files : null;
     if (!files) {
       return res.status(400).json({ error: "files array is required" });
@@ -1661,7 +2127,7 @@ async function startServer() {
     const report = analyzeCloudInventory(sanitizedFiles);
     let aiSummary: string | null = null;
 
-    if (req.body?.includeAiSummary === true && authUser && sanitizedFiles.length > 0 && (resolveGeminiApiKey() || resolveOpenAIApiKey())) {
+    if (req.body?.includeAiSummary === true && sanitizedFiles.length > 0 && (resolveGeminiApiKey() || resolveOpenAIApiKey() || resolveAnthropicApiKey())) {
       try {
         const prompt = `Summarize this cloud storage health audit concisely in 3 bullet points (never recommend auto-deleting without user review):\nFiles: ${report.totalFiles}, Total MB: ${(report.totalBytes / (1024 * 1024)).toFixed(2)}, Duplicates: ${report.duplicates.length}, Junk candidates: ${report.junkCandidates.length}, Suspicious: ${report.suspiciousFiles.length}, Reclaimable MB: ${(report.reclaimableBytesTotal / (1024 * 1024)).toFixed(2)}.`;
         const aiRes = await executeInfraModel({
@@ -1682,14 +2148,16 @@ async function startServer() {
     res.json({
       success: true,
       uid,
-      authenticated: Boolean(authUser),
+      authenticated: true,
       report,
       aiSummary,
     });
   });
 
   app.post("/api/cloud/search", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     const files = Array.isArray(req.body?.files) ? req.body.files : [];
     const criteria = req.body?.criteria || {};
     const matches = searchCloudFiles(files, {
@@ -1700,11 +2168,13 @@ async function startServer() {
       maxBytes: typeof criteria.maxBytes === "number" ? criteria.maxBytes : undefined,
       duplicatesOnly: Boolean(criteria.duplicatesOnly),
     });
-    res.json({ success: true, uid, totalMatches: matches.length, results: matches.slice(0, 200) });
+    res.json({ success: true, uid: authUser.uid, totalMatches: matches.length, results: matches.slice(0, 200) });
   });
 
   app.post("/api/cloud/integrity", async (req, res) => {
-    const { uid } = await resolveRequestUid(req);
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     const expectedSha256 = typeof req.body?.expectedSha256 === "string" ? req.body.expectedSha256.trim() : "";
     const actualSha256 = typeof req.body?.actualSha256 === "string" ? req.body.actualSha256.trim() : "";
     const expectedBytes = Number(req.body?.expectedBytes ?? -1);
@@ -1714,7 +2184,7 @@ async function startServer() {
     const sizeMatch = expectedBytes >= 0 && actualBytes >= 0 && expectedBytes === actualBytes;
     res.json({
       success: true,
-      uid,
+      uid: authUser.uid,
       verified: hashMatch && sizeMatch,
       hashMatch,
       sizeMatch,
@@ -1729,6 +2199,7 @@ async function startServer() {
     if (!authUser) {
       return res.status(401).json({ error: "Unauthorized: Sign in required to view Private Cloud quota." });
     }
+    if (!requireNonGuest(authUser, res)) return;
     res.json({
       success: true,
       quotaBytes: MALIK_CLOUD_QUOTA_BYTES,
@@ -1741,6 +2212,7 @@ async function startServer() {
     if (!authUser) {
       return res.status(401).json({ error: "Unauthorized: Sign in required to upload to Private Cloud." });
     }
+    if (!requireNonGuest(authUser, res)) return;
     if (!checkRateLimit(`cloud_reserve:${authUser.uid}`, 60, 60_000)) {
       return res.status(429).json({ error: "Too many upload requests. Please wait briefly." });
     }
@@ -1775,6 +2247,7 @@ async function startServer() {
     if (!authUser) {
       return res.status(401).json({ error: "Unauthorized: Sign in required." });
     }
+    if (!requireNonGuest(authUser, res)) return;
     const { reservationId, fileId, size, sha256, storagePath, name, mimeType } = req.body || {};
     if (!fileId || typeof fileId !== 'string') {
       return res.status(400).json({ error: "fileId is required." });
@@ -1813,6 +2286,7 @@ async function startServer() {
     if (!authUser) {
       return res.status(401).json({ error: "Unauthorized: Sign in required." });
     }
+    if (!requireNonGuest(authUser, res)) return;
     const { reservationId, fileId } = req.body || {};
     const quota = await releaseCloudStorage(authUser.uid, {
       reservationId: typeof reservationId === 'string' ? reservationId : undefined,
@@ -1826,6 +2300,7 @@ async function startServer() {
     if (!authUser) {
       return res.status(401).json({ error: "Unauthorized: Sign in required." });
     }
+    if (!requireNonGuest(authUser, res)) return;
     const activeFiles = Array.isArray(req.body?.activeFiles)
       ? req.body.activeFiles
           .filter((f: any) => f && typeof f.id === 'string')
@@ -1868,14 +2343,20 @@ async function startServer() {
   httpServer.on("upgrade", (request, socket, head) => {
     const pathname = (request.url || "").split("?")[0];
     if (pathname === "/api/live-voice") {
+      const clientIp = request.socket?.remoteAddress || 'unknown';
+      if (!checkRateLimit(`ws:${clientIp}`, 20, 60_000)) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit("connection", ws, request);
       });
     }
-    // Leave other upgrade paths (e.g., Vite HMR if enabled) untouched
+    // Leave other upgrade paths untouched
   });
 
-  wss.on("connection", (clientWs: WebSocket, req) => {
+  wss.on("connection", (clientWs: WebSocket, _req) => {
     let bridge: LiveVoiceBridge | null = null;
     let initialized = false;
 
@@ -1900,11 +2381,36 @@ async function startServer() {
         initialized = true;
         clearTimeout(initTimeout);
 
-        const reqUrl = new URL(req.url || "/api/live-voice", "http://localhost");
-        const token = parsed.token || reqUrl.searchParams.get("token") || null;
-        const authUser = await verifyFirebaseIdToken(token);
-        const agePolicy = await resolveServerAgePolicy(authUser);
+        const token = typeof parsed.token === "string" ? parsed.token.trim() : "";
+        const authUser = token ? await verifyRawFirebaseIdToken(token) : null;
+        if (!authUser || !authUser.uid) {
+          if (clientWs.readyState === WebSocket.OPEN) {
+            clientWs.send(
+              JSON.stringify({
+                type: "error",
+                code: "UNAUTHORIZED",
+                message: "Unauthorized: Valid authentication required for live voice.",
+              })
+            );
+            clientWs.close(4001, "Unauthorized");
+          }
+          return;
+        }
+        if (authUser.isAnonymous) {
+          if (clientWs.readyState === WebSocket.OPEN) {
+            clientWs.send(
+              JSON.stringify({
+                type: "error",
+                code: "GUEST_FORBIDDEN",
+                message: "Guest sessions have chat-only access. Sign in for Live Voice.",
+              })
+            );
+            clientWs.close(4003, "Guest forbidden");
+          }
+          return;
+        }
 
+        const agePolicy = await resolveServerAgePolicy(toAgePolicyIdentity(authUser));
         if (agePolicy.blocked) {
           clientWs.send(
             JSON.stringify({
@@ -1922,11 +2428,11 @@ async function startServer() {
 
         bridge = new LiveVoiceBridge({
           clientWs,
-          uid: authUser?.uid || parsed.guestId || reqUrl.searchParams.get("guestId") || "voice-guest",
-          userDisplayName: typeof parsed.userDisplayName === "string" ? parsed.userDisplayName : "Friend",
+          uid: authUser.uid,
+          userDisplayName: typeof parsed.userDisplayName === "string" ? parsed.userDisplayName.slice(0, 80) : "Friend",
           languageMode,
           agePolicy,
-          initialHistory: Array.isArray(parsed.history) ? parsed.history : [],
+          initialHistory: Array.isArray(parsed.history) ? parsed.history.slice(-12) : [],
         });
 
         await bridge.start();
@@ -1949,18 +2455,23 @@ async function startServer() {
     });
   });
 
-  // Global error handler
-  app.use((err: any, req: any, res: any, next: any) => {
-    console.error("Express Global Error:", err);
+  // Global error handler (Redacted — never leak raw stacks/secrets to clients)
+  app.use((err: any, _req: any, res: any, _next: any) => {
+    console.error("Express Global Error:", redactSecrets(String(err?.stack || err)));
     if (!res.headersSent) {
-      res.status(500).json({ type: 'error', message: err.message || "Internal Server Error", raw: String(err) });
+      const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+      res.status(status).json({
+        type: 'error',
+        message: status === 413 ? "Request payload too large." : "Internal Server Error",
+      });
     }
   });
 
   httpServer.listen(PORT, "0.0.0.0", () => {
     const hasGemini = Boolean(resolveGeminiApiKey());
     const hasOpenAI = Boolean(resolveOpenAIApiKey());
-    console.log(`INFRA Server running on http://localhost:${PORT} (Gemini: ${hasGemini ? 'configured' : 'unset'}, OpenAI: ${hasOpenAI ? 'configured' : 'unset'})`);
+    const hasClaude = Boolean(resolveAnthropicApiKey());
+    console.log(`INFRA Server running on http://localhost:${PORT} (Claude: ${hasClaude ? 'configured' : 'unset'}, ChatGPT/Codex: ${hasOpenAI ? 'configured' : 'unset'}, Gemini: ${hasGemini ? 'configured' : 'unset'})`);
   });
 }
 

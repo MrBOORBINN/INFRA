@@ -1,11 +1,11 @@
 import { UserSettings } from '../types';
-import { db } from '../firebase';
+import { auth, db } from '../firebase';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 
 export const DEFAULT_SETTINGS: UserSettings = {
   account: {
-    displayName: 'Duckeyy / Ravi',
-    email: 'ravimakwana2079@gmail.com',
+    displayName: 'Explorer',
+    email: '',
     avatarUrl: '',
     createdAt: new Date().toISOString(),
   },
@@ -127,8 +127,14 @@ export function saveLocalSettings(settings: UserSettings): void {
   }
 }
 
+/**
+ * Read-only Firestore sync on sign-in.
+ * Never performs unconditional setDoc writes on page load to protect Firestore write quota.
+ */
 export async function syncSettingsWithFirestore(userId: string, current: UserSettings): Promise<UserSettings> {
-  if (!userId || userId === 'guest') return current;
+  if (!userId || userId === 'guest' || !auth.currentUser || auth.currentUser.isAnonymous || auth.currentUser.uid !== userId) {
+    return current;
+  }
   try {
     const userRef = doc(db, 'users', userId);
     const snap = await getDoc(userRef);
@@ -151,8 +157,6 @@ export async function syncSettingsWithFirestore(userId: string, current: UserSet
         return merged;
       }
     }
-    // Write current settings to Firestore
-    await setDoc(userRef, { settings: current }, { merge: true });
   } catch (err) {
     console.warn('Firestore settings sync notice:', err);
   }
@@ -174,10 +178,17 @@ export async function updateRemoteSettingsCategory<K extends keyof UserSettings>
   };
   saveLocalSettings(updated);
 
-  if (userId && userId !== 'guest') {
+  if (
+    userId &&
+    userId !== 'guest' &&
+    auth.currentUser &&
+    !auth.currentUser.isAnonymous &&
+    auth.currentUser.uid === userId
+  ) {
     try {
       const userRef = doc(db, 'users', userId);
-      await setDoc(userRef, { settings: { [category]: updated[category] } }, { merge: true });
+      const ownerEmail = auth.currentUser?.email || updated.account.email || '';
+      await setDoc(userRef, { uid: userId, email: ownerEmail, settings: { [category]: updated[category] } }, { merge: true });
     } catch (err) {
       console.warn('Error saving setting to Firestore:', err);
     }

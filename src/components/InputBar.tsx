@@ -14,7 +14,7 @@ import {
   Square
 } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { Attachment, ComposerMode } from '../types';
+import { Attachment, ComposerMode, ProviderId, ProviderPreference } from '../types';
 import { processUploadedFile } from '../utils/fileProcessor';
 import { infCloudService } from '../services/infCloudService';
 import VoiceInputButton from './chat/VoiceInputButton';
@@ -47,6 +47,9 @@ interface InputBarProps {
   onOpenLiveVoice?: () => void;
   onStop?: () => void;
   onError?: (message: string) => void;
+  providerPreference?: ProviderPreference;
+  setProviderPreference?: (p: ProviderPreference) => void;
+  suggestedProvider?: ProviderId | null;
 }
 
 const InputBar: React.FC<InputBarProps> = ({
@@ -77,6 +80,9 @@ const InputBar: React.FC<InputBarProps> = ({
   onOpenLiveVoice,
   onStop,
   onError,
+  providerPreference = 'auto',
+  setProviderPreference,
+  suggestedProvider = null,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const replaceIndexRef = useRef<number | null>(null);
@@ -170,9 +176,59 @@ const InputBar: React.FC<InputBarProps> = ({
     }
   };
 
+  const codingHintActive =
+    providerPreference !== 'codex' &&
+    (suggestedProvider === 'codex' ||
+      /\b(code|debug|refactor|typescript|javascript|python|react|api|build|compile|fix error|function|class|sql|test)\b/i.test(
+        input
+      ));
+
+  const providerOptions: Array<{ id: ProviderPreference; label: string }> = [
+    { id: 'auto', label: 'Auto' },
+    { id: 'claude', label: 'Claude' },
+    { id: 'chatgpt', label: 'ChatGPT' },
+    { id: 'gemini', label: 'Gemini' },
+    { id: 'codex', label: 'Codex' },
+  ];
+
   return (
     <div className="p-3 sm:p-4 bg-gradient-to-t from-[#000000] via-[#000000]/95 to-transparent">
       <div className="max-w-3xl mx-auto">
+        {setProviderPreference && (
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2 px-1">
+            <div className="inline-flex items-center gap-1 rounded-xl bg-[#141416] border border-[#26262a] p-1">
+              {providerOptions.map((opt) => {
+                const active = providerPreference === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isLoading}
+                    onClick={() => setProviderPreference(opt.id)}
+                    className={cn(
+                      'min-h-[30px] px-2.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
+                      active
+                        ? 'bg-white text-black'
+                        : 'text-zinc-400 hover:text-white'
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {codingHintActive && (
+              <button
+                type="button"
+                onClick={() => setProviderPreference('codex')}
+                className="min-h-[30px] px-2.5 rounded-lg bg-[#141416] border border-emerald-500/30 text-[11px] text-emerald-300 hover:bg-emerald-500/10 transition-colors cursor-pointer"
+              >
+                Coding detected · Switch to Codex
+              </button>
+            )}
+          </div>
+        )}
         {/* Attachment preview cards */}
         <AnimatePresence>
           {attachments.length > 0 && (

@@ -26,7 +26,7 @@ import {
  * Fetch all memories for the authenticated user from Firestore
  */
 export async function getMemoriesForUser(userId: string): Promise<Memory[]> {
-  if (!userId || !auth.currentUser || auth.currentUser.uid !== userId) {
+  if (!userId || !auth.currentUser || auth.currentUser.isAnonymous || auth.currentUser.uid !== userId) {
     return [];
   }
 
@@ -66,8 +66,8 @@ export async function saveOrUpdateMemory(
   candidate: Omit<Memory, 'id' | 'created_at' | 'updated_at'>,
   existingMemories: Memory[]
 ): Promise<string | null> {
-  if (!auth.currentUser || auth.currentUser.uid !== candidate.user_id) {
-    throw new Error('Unauthorized: User identity mismatch');
+  if (!auth.currentUser || auth.currentUser.isAnonymous || auth.currentUser.uid !== candidate.user_id) {
+    return null;
   }
 
   if (isSensitive(candidate.memory)) {
@@ -131,7 +131,7 @@ export async function saveOrUpdateMemory(
  * Delete a specific memory (enforcing user ownership)
  */
 export async function deleteMemory(memoryId: string): Promise<boolean> {
-  if (!auth.currentUser) return false;
+  if (!auth.currentUser || auth.currentUser.isAnonymous) return false;
   try {
     await deleteDoc(doc(db, 'memories', memoryId));
     return true;

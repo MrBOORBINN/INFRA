@@ -1,7 +1,14 @@
 import crypto from 'crypto';
-import { parseBoundedIntEnv, sanitizeUpstreamModelId } from './infraConfig';
+import {
+  normalizeProviderPreference,
+  parseBoundedIntEnv,
+  ProviderId,
+  ProviderPreference,
+  resolveModelFromEnv,
+} from './infraConfig';
+import { resolveEffectiveProviderAuth } from './aiConnectionsService';
 
-export type ProviderId = 'gemini' | 'openai';
+export type { ProviderId } from './infraConfig';
 export type ModelTier = 'volt' | 'atom';
 export type ModelHealthStatus = 'healthy' | 'degraded' | 'cooldown' | 'auth_failed';
 export type ModelCapability =
@@ -11,7 +18,8 @@ export type ModelCapability =
   | 'vision'
   | 'pdf'
   | 'thinking'
-  | 'search_grounding';
+  | 'search_grounding'
+  | 'coding';
 
 export interface ModelRateLimits {
   rpm: number;
@@ -21,11 +29,8 @@ export interface ModelRateLimits {
 export interface ModelPricingRule {
   inputUsdPer1M: number;
   outputUsdPer1M: number;
-  /** Minimum credits charged per successful completion for this model tier */
   minCreditsPerTurn: number;
-  /** Tokens included in base 1 credit before scaling */
   tokensPerAdditionalCredit: number;
-  /** Credit multiplier applied on output token scaling */
   creditMultiplier: number;
 }
 
@@ -43,6 +48,8 @@ export interface RegisteredModelConfig {
   enabled: boolean;
   pricing: ModelPricingRule;
   rateLimits: ModelRateLimits;
+  apiKey?: string;
+  baseUrl?: string;
 }
 
 export interface ModelRuntimeHealth {
@@ -64,24 +71,39 @@ export interface ModelRuntimeHealth {
   keyFingerprint?: string;
 }
 
+function isPlaceholderKey(raw: string): boolean {
+  return !raw || /^(your_|placeholder|changeme|none|null|undefined)/i.test(raw);
+}
+
+/**
+ * Gemini API key is strictly resolved from server env GEMINI_API_KEY only (zero API_KEY fallback).
+ */
 export function resolveGeminiApiKeySafe(): string {
-  const raw = process.env.GEMINI_API_KEY?.trim() || process.env.API_KEY?.trim() || '';
-  if (!raw || /^(your_|placeholder|changeme|none|null|undefined)/i.test(raw)) {
-    return '';
-  }
-  return raw;
+  const raw = process.env.GEMINI_API_KEY?.trim() || '';
+  return isPlaceholderKey(raw) ? '' : raw;
 }
 
 export function resolveOpenAIApiKeySafe(): string {
   const raw = process.env.OPENAI_API_KEY?.trim() || '';
-  if (!raw || /^(your_|placeholder|changeme|none|null|undefined)/i.test(raw)) {
-    return '';
-  }
-  return raw;
+  return isPlaceholderKey(raw) ? '' : raw;
 }
 
-function getProviderKeyFingerprint(provider: ProviderId): string {
-  const raw = provider === 'gemini' ? resolveGeminiApiKeySafe() : resolveOpenAIApiKeySafe();
+export function resolveAnthropicApiKeySafe(): string {
+  const raw = process.env.ANTHROPIC_API_KEY?.trim() || '';
+  return isPlaceholderKey(raw) ? '' : raw;
+}
+
+export function resolveProviderApiKeySafe(provider: ProviderId, uid?: string): string {
+  if (uid) {
+    return resolveEffectiveProviderAuth(uid, provider).apiKey;
+  }
+  if (provider === 'gemini') return resolveGeminiApiKeySafe();
+  if (provider === 'claude') return resolveAnthropicApiKeySafe();
+  return resolveOpenAIApiKeySafe();
+}
+
+function getProviderKeyFingerprint(provider: ProviderId, apiKeyOverride?: string): string {
+  const raw = apiKeyOverride || resolveProviderApiKeySafe(provider);
   if (!raw) return 'unset';
   return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 12);
 }
@@ -111,89 +133,105 @@ const AUTH_FAILURE_COOLDOWN_MS = parseBoundedIntEnv(
   30 * 60_000
 );
 
-function buildDefaultRegistry(): RegisteredModelConfig[] {
-  const voltGeminiModel = sanitizeUpstreamModelId(process.env.INFRA_VOLT_GEMINI_MODEL, 'gemini', 'gemini-3.1-flash-lite');
-  const atomGeminiModel = sanitizeUpstreamModelId(process.env.INFRA_ATOM_GEMINI_MODEL, 'gemini', 'gemini-4-hydrogen');
-  const backupGeminiModel = sanitizeUpstreamModelId(process.env.INFRA_BACKUP_GEMINI_MODEL, 'gemini', 'gemini-4-neon');
-  const voltOpenAIModel = sanitizeUpstreamModelId(process.env.INFRA_VOLT_OPENAI_MODEL, 'openai', 'gpt-4o-mini');
-  const atomOpenAIModel = sanitizeUpstreamModelId(process.env.INFRA_ATOM_OPENAI_MODEL, 'openai', 'gpt-4o');
+function buildDefaultRegistry(uid?: string): RegisteredModelConfig[] {
+  const geminiAuth = uid ? resolveEffectiveProviderAuth(uid, 'gemini') : null;
+  const chatgptAuth = uid ? resolveEffectiveProviderAuth(uid, 'chatgpt') : null;
+  const claudeAuth = uid ? resolveEffectiveProviderAuth(uid, 'claude') : null;
+  const codexAuth = uid ? resolveEffectiveProviderAuth(uid, 'codex') : null;
+
+  const voltGeminiModel = resolveModelFromEnv('gemini', 'volt') || geminiAuth?.modelId || '';
+  const atomGeminiModel = resolveModelFromEnv('gemini', 'atom') || geminiAuth?.modelId || '';
+  const claudeModel = claudeAuth?.modelId || resolveModelFromEnv('claude');
+  const chatgptVoltModel = resolveModelFromEnv('chatgpt', 'volt') || chatgptAuth?.modelId || '';
+  const chatgptAtomModel = resolveModelFromEnv('chatgpt', 'atom') || chatgptAuth?.modelId || '';
+  const codexModel = codexAuth?.modelId || resolveModelFromEnv('codex');
+
+  const voltTimeout = parseBoundedIntEnv(process.env.INFRA_VOLT_TIMEOUT_MS, 45_000, 8000, 120_000);
+  const atomTimeout = parseBoundedIntEnv(process.env.INFRA_ATOM_TIMEOUT_MS, 60_000, 10_000, 120_000);
 
   const base: RegisteredModelConfig[] = [
     {
       provider: 'gemini',
       modelId: voltGeminiModel,
-      internalRole: 'fast-chat',
+      internalRole: 'gemini-fast',
       tier: 'volt',
-      capabilities: ['text', 'streaming', 'tools', 'search_grounding'],
+      capabilities: ['text', 'streaming', 'tools', 'vision', 'pdf', 'search_grounding'],
       contextWindow: 1_000_000,
       maxOutputTokens: 4096,
-      timeoutMs: parseBoundedIntEnv(process.env.INFRA_VOLT_TIMEOUT_MS, 45_000, 8000, 120_000),
+      timeoutMs: voltTimeout,
       priority: 1,
       fallbackPriority: 1,
-      enabled: true,
+      enabled: Boolean(voltGeminiModel) && (geminiAuth ? geminiAuth.enabled : true),
       pricing: {
-        inputUsdPer1M: 0.075,
-        outputUsdPer1M: 0.30,
+        inputUsdPer1M: 0.10,
+        outputUsdPer1M: 0.40,
         minCreditsPerTurn: 1,
         tokensPerAdditionalCredit: 4000,
         creditMultiplier: 1,
       },
       rateLimits: { rpm: 120, tpm: 1_000_000 },
+      apiKey: geminiAuth?.apiKey || resolveGeminiApiKeySafe(),
     },
     {
       provider: 'gemini',
       modelId: atomGeminiModel,
-      internalRole: 'balanced-reasoning',
+      internalRole: 'gemini-balanced',
       tier: 'atom',
       capabilities: ['text', 'streaming', 'tools', 'vision', 'pdf', 'thinking', 'search_grounding'],
       contextWindow: 1_000_000,
       maxOutputTokens: 8192,
-      timeoutMs: parseBoundedIntEnv(process.env.INFRA_ATOM_TIMEOUT_MS, 60_000, 10_000, 120_000),
+      timeoutMs: atomTimeout,
       priority: 2,
       fallbackPriority: 2,
-      enabled: true,
+      enabled:
+        Boolean(atomGeminiModel) &&
+        atomGeminiModel !== voltGeminiModel &&
+        (geminiAuth ? geminiAuth.enabled : true),
       pricing: {
-        inputUsdPer1M: 0.15,
-        outputUsdPer1M: 0.60,
+        inputUsdPer1M: 0.25,
+        outputUsdPer1M: 1.0,
         minCreditsPerTurn: 1,
         tokensPerAdditionalCredit: 2500,
         creditMultiplier: 1.5,
       },
       rateLimits: { rpm: 60, tpm: 1_000_000 },
+      apiKey: geminiAuth?.apiKey || resolveGeminiApiKeySafe(),
     },
     {
-      provider: 'gemini',
-      modelId: backupGeminiModel,
-      internalRole: 'deep-reasoning-backup',
+      provider: 'claude',
+      modelId: claudeModel,
+      internalRole: 'claude-reasoning',
       tier: 'atom',
-      capabilities: ['text', 'streaming', 'tools', 'vision', 'pdf', 'thinking', 'search_grounding'],
-      contextWindow: 1_000_000,
+      capabilities: ['text', 'streaming', 'tools', 'vision', 'thinking', 'coding'],
+      contextWindow: 200_000,
       maxOutputTokens: 8192,
-      timeoutMs: parseBoundedIntEnv(process.env.INFRA_BACKUP_TIMEOUT_MS, 60_000, 12_000, 120_000),
-      priority: 6,
-      fallbackPriority: 6,
-      enabled: backupGeminiModel !== atomGeminiModel && backupGeminiModel !== voltGeminiModel,
+      timeoutMs: atomTimeout,
+      priority: 3,
+      fallbackPriority: 3,
+      enabled: Boolean(claudeModel) && (claudeAuth ? claudeAuth.enabled : true),
       pricing: {
-        inputUsdPer1M: 1.25,
-        outputUsdPer1M: 5.0,
-        minCreditsPerTurn: 2,
-        tokensPerAdditionalCredit: 2000,
-        creditMultiplier: 2,
+        inputUsdPer1M: 3.0,
+        outputUsdPer1M: 15.0,
+        minCreditsPerTurn: 1,
+        tokensPerAdditionalCredit: 2500,
+        creditMultiplier: 1.5,
       },
-      rateLimits: { rpm: 30, tpm: 500_000 },
+      rateLimits: { rpm: 60, tpm: 400_000 },
+      apiKey: claudeAuth?.apiKey || resolveAnthropicApiKeySafe(),
+      baseUrl: claudeAuth?.baseUrl,
     },
     {
-      provider: 'openai',
-      modelId: voltOpenAIModel,
-      internalRole: 'fast-openai-backup',
+      provider: 'chatgpt',
+      modelId: chatgptVoltModel,
+      internalRole: 'chatgpt-fast',
       tier: 'volt',
       capabilities: ['text', 'streaming', 'tools', 'vision'],
       contextWindow: 128_000,
       maxOutputTokens: 4096,
-      timeoutMs: parseBoundedIntEnv(process.env.INFRA_VOLT_TIMEOUT_MS, 45_000, 8000, 120_000),
-      priority: 3,
-      fallbackPriority: 3,
-      enabled: true,
+      timeoutMs: voltTimeout,
+      priority: 4,
+      fallbackPriority: 4,
+      enabled: Boolean(chatgptVoltModel) && (chatgptAuth ? chatgptAuth.enabled : true),
       pricing: {
         inputUsdPer1M: 0.15,
         outputUsdPer1M: 0.60,
@@ -202,19 +240,24 @@ function buildDefaultRegistry(): RegisteredModelConfig[] {
         creditMultiplier: 1,
       },
       rateLimits: { rpm: 60, tpm: 200_000 },
+      apiKey: chatgptAuth?.apiKey || resolveOpenAIApiKeySafe(),
+      baseUrl: chatgptAuth?.baseUrl,
     },
     {
-      provider: 'openai',
-      modelId: atomOpenAIModel,
-      internalRole: 'capable-openai-backup',
+      provider: 'chatgpt',
+      modelId: chatgptAtomModel,
+      internalRole: 'chatgpt-capable',
       tier: 'atom',
-      capabilities: ['text', 'streaming', 'tools', 'vision'],
+      capabilities: ['text', 'streaming', 'tools', 'vision', 'thinking'],
       contextWindow: 128_000,
       maxOutputTokens: 8192,
-      timeoutMs: parseBoundedIntEnv(process.env.INFRA_ATOM_TIMEOUT_MS, 60_000, 10_000, 120_000),
+      timeoutMs: atomTimeout,
       priority: 5,
       fallbackPriority: 5,
-      enabled: true,
+      enabled:
+        Boolean(chatgptAtomModel) &&
+        chatgptAtomModel !== chatgptVoltModel &&
+        (chatgptAuth ? chatgptAuth.enabled : true),
       pricing: {
         inputUsdPer1M: 2.50,
         outputUsdPer1M: 10.0,
@@ -223,36 +266,35 @@ function buildDefaultRegistry(): RegisteredModelConfig[] {
         creditMultiplier: 2,
       },
       rateLimits: { rpm: 30, tpm: 150_000 },
+      apiKey: chatgptAuth?.apiKey || resolveOpenAIApiKeySafe(),
+      baseUrl: chatgptAuth?.baseUrl,
+    },
+    {
+      provider: 'codex',
+      modelId: codexModel,
+      internalRole: 'codex-engineering',
+      tier: 'atom',
+      capabilities: ['text', 'streaming', 'tools', 'coding', 'thinking'],
+      contextWindow: 200_000,
+      maxOutputTokens: 8192,
+      timeoutMs: atomTimeout,
+      priority: 6,
+      fallbackPriority: 6,
+      enabled: Boolean(codexModel) && (codexAuth ? codexAuth.enabled : true),
+      pricing: {
+        inputUsdPer1M: 2.0,
+        outputUsdPer1M: 8.0,
+        minCreditsPerTurn: 1,
+        tokensPerAdditionalCredit: 2500,
+        creditMultiplier: 1.5,
+      },
+      rateLimits: { rpm: 60, tpm: 300_000 },
+      apiKey: codexAuth?.apiKey || resolveOpenAIApiKeySafe(),
+      baseUrl: codexAuth?.baseUrl,
     },
   ];
 
-  // Optional JSON overrides for custom deployments (never trusts untrusted runtime client input)
-  const rawOverride = process.env.INFRA_MODEL_REGISTRY_JSON?.trim();
-  if (rawOverride) {
-    try {
-      const parsed = JSON.parse(rawOverride);
-      if (Array.isArray(parsed)) {
-        for (const ov of parsed) {
-          if (!ov || typeof ov !== 'object' || !ov.modelId || !ov.provider) continue;
-          const idx = base.findIndex(
-            (m) => m.provider === ov.provider && m.modelId === ov.modelId
-          );
-          if (idx >= 0) {
-            base[idx] = {
-              ...base[idx],
-              ...ov,
-              pricing: { ...base[idx].pricing, ...(ov.pricing || {}) },
-              rateLimits: { ...base[idx].rateLimits, ...(ov.rateLimits || {}) },
-            };
-          }
-        }
-      }
-    } catch {
-      // Ignore malformed env JSON gracefully
-    }
-  }
-
-  return base.filter((m) => m.enabled);
+  return base.filter((m) => m.enabled && Boolean(m.modelId));
 }
 
 const runtimeHealthStore = new Map<string, ModelRuntimeHealth>();
@@ -273,9 +315,13 @@ function getHealthKey(provider: ProviderId, modelId: string): string {
   return `${provider}:${modelId}`;
 }
 
-export function getModelHealth(provider: ProviderId, modelId: string): ModelRuntimeHealth {
+export function getModelHealth(
+  provider: ProviderId,
+  modelId: string,
+  apiKeyOverride?: string
+): ModelRuntimeHealth {
   const key = getHealthKey(provider, modelId);
-  const currentFingerprint = getProviderKeyFingerprint(provider);
+  const currentFingerprint = getProviderKeyFingerprint(provider, apiKeyOverride);
   let state = runtimeHealthStore.get(key);
 
   if (!state) {
@@ -295,7 +341,6 @@ export function getModelHealth(provider: ProviderId, modelId: string): ModelRunt
     return state;
   }
 
-  // If the server API key rotated/changed (or was set in test), recover from prior auth_failed cleanly
   if (state.keyFingerprint !== currentFingerprint) {
     state.keyFingerprint = currentFingerprint;
     if (state.healthStatus === 'auth_failed') {
@@ -307,13 +352,17 @@ export function getModelHealth(provider: ProviderId, modelId: string): ModelRunt
   }
 
   const now = Date.now();
-  if ((state.healthStatus === 'cooldown' || state.healthStatus === 'degraded' || state.healthStatus === 'auth_failed') && state.cooldownUntil > 0 && now >= state.cooldownUntil) {
-    // Half-open recovery once cooldown expires
+  if (
+    (state.healthStatus === 'cooldown' ||
+      state.healthStatus === 'degraded' ||
+      state.healthStatus === 'auth_failed') &&
+    state.cooldownUntil > 0 &&
+    now >= state.cooldownUntil
+  ) {
     state.healthStatus = 'healthy';
     state.cooldownUntil = 0;
   }
 
-  // Prune sliding RPM window (> 60s)
   state.recentRequestTimestamps = state.recentRequestTimestamps.filter((ts) => now - ts < 60_000);
   return state;
 }
@@ -364,15 +413,15 @@ export function markModelFailure(
   }
 
   if (errorCode === 'PROVIDER_RATE_LIMITED' || options?.statusCode === 429) {
-    const cooldown = options?.retryAfterMs && options.retryAfterMs > 0
-      ? Math.min(MAX_COOLDOWN_MS, options.retryAfterMs)
-      : Math.min(MAX_COOLDOWN_MS, RATE_LIMIT_COOLDOWN_MS * Math.pow(2, Math.min(3, health.failureStreak - 1)));
+    const cooldown =
+      options?.retryAfterMs && options.retryAfterMs > 0
+        ? Math.min(MAX_COOLDOWN_MS, options.retryAfterMs)
+        : Math.min(MAX_COOLDOWN_MS, RATE_LIMIT_COOLDOWN_MS * Math.pow(2, Math.min(3, health.failureStreak - 1)));
     health.healthStatus = 'cooldown';
     health.cooldownUntil = now + cooldown;
     return health;
   }
 
-  // Transient 503, 500, 502, 504, timeout, empty output
   const expCooldown = Math.min(
     MAX_COOLDOWN_MS,
     DEFAULT_BASE_COOLDOWN_MS * Math.pow(2, Math.min(4, health.failureStreak - 1))
@@ -382,16 +431,19 @@ export function markModelFailure(
   return health;
 }
 
-export function isModelHealthyAndReady(cfg: RegisteredModelConfig, now: number = Date.now()): {
+export function isModelHealthyAndReady(
+  cfg: RegisteredModelConfig,
+  now: number = Date.now()
+): {
   ready: boolean;
   reason?: string;
 } {
   if (!cfg.enabled) return { ready: false, reason: 'disabled' };
-  const hasKey =
-    cfg.provider === 'gemini' ? Boolean(resolveGeminiApiKeySafe()) : Boolean(resolveOpenAIApiKeySafe());
+  if (!cfg.modelId) return { ready: false, reason: 'missing_model_env' };
+  const hasKey = Boolean(cfg.apiKey || resolveProviderApiKeySafe(cfg.provider));
   if (!hasKey) return { ready: false, reason: 'missing_api_key' };
 
-  const health = getModelHealth(cfg.provider, cfg.modelId);
+  const health = getModelHealth(cfg.provider, cfg.modelId, cfg.apiKey);
   if (health.cooldownUntil > now) {
     return {
       ready: false,
@@ -404,19 +456,23 @@ export function isModelHealthyAndReady(cfg: RegisteredModelConfig, now: number =
   return { ready: true };
 }
 
-export function getRegisteredModels(): RegisteredModelConfig[] {
-  return buildDefaultRegistry();
+export function getRegisteredModels(uid?: string): RegisteredModelConfig[] {
+  return buildDefaultRegistry(uid);
 }
 
-export function getModelConfig(provider: ProviderId, modelId: string): RegisteredModelConfig | undefined {
-  return buildDefaultRegistry().find((m) => m.provider === provider && m.modelId === modelId);
+export function getModelConfig(
+  provider: ProviderId,
+  modelId: string,
+  uid?: string
+): RegisteredModelConfig | undefined {
+  return buildDefaultRegistry(uid).find((m) => m.provider === provider && m.modelId === modelId);
 }
 
-export function getInternalRegistryDiagnostics() {
-  const models = buildDefaultRegistry();
+export function getInternalRegistryDiagnostics(uid?: string) {
+  const models = buildDefaultRegistry(uid);
   const now = Date.now();
   return models.map((cfg) => {
-    const health = getModelHealth(cfg.provider, cfg.modelId);
+    const health = getModelHealth(cfg.provider, cfg.modelId, cfg.apiKey);
     const readiness = isModelHealthyAndReady(cfg, now);
     return {
       provider: cfg.provider,
@@ -450,6 +506,13 @@ export function resetModelRegistryHealthForTests(): void {
 
 export type RequestComplexity = 'low' | 'medium' | 'high';
 
+export function isCodingWorkflowPrompt(prompt: string, composerMode?: string): boolean {
+  if (composerMode === 'building_workflow') return true;
+  return /\b(code|debug|fix|bug|error|stack\s*trace|function|class|component|typescript|javascript|python|react|sql|npm|pip|git|refactor|compile|test|workspace|script|terminal|command|api\s*route)\b|```/i.test(
+    prompt || ''
+  );
+}
+
 export function classifyRequestComplexity(params: {
   prompt: string;
   historyCount?: number;
@@ -458,7 +521,11 @@ export function classifyRequestComplexity(params: {
   composerMode?: string;
 }): RequestComplexity {
   if (params.hasImages || params.hasPdfs) return 'high';
-  if (params.composerMode === 'deep_research' || params.composerMode === 'reasoning' || params.composerMode === 'building_workflow') {
+  if (
+    params.composerMode === 'deep_research' ||
+    params.composerMode === 'reasoning' ||
+    params.composerMode === 'building_workflow'
+  ) {
     return 'high';
   }
   const text = (params.prompt || '').trim();
@@ -477,17 +544,15 @@ export function classifyRequestComplexity(params: {
 export interface RouteModelSelection {
   candidates: RegisteredModelConfig[];
   complexity: RequestComplexity;
+  isCodingTask: boolean;
+  suggestedProvider?: ProviderId;
   skippedReasons: Record<string, string>;
 }
 
-/**
- * Intelligent automatic model router:
- * Evaluates complexity, required multimodal/PDF capabilities, health/cooldown state,
- * rate limits, available user credits, provider preference, and fallback rules.
- */
 export function routeInfraModels(params: {
+  uid?: string;
   requestedTier: ModelTier;
-  providerPreference?: 'auto' | ProviderId;
+  providerPreference?: 'auto' | ProviderPreference;
   allowFallback?: boolean;
   prompt: string;
   historyCount?: number;
@@ -498,7 +563,7 @@ export function routeInfraModels(params: {
   availableCredits?: number;
   isOwner?: boolean;
 }): RouteModelSelection {
-  const registry = buildDefaultRegistry();
+  const registry = buildDefaultRegistry(params.uid);
   const complexity = classifyRequestComplexity({
     prompt: params.prompt,
     historyCount: params.historyCount,
@@ -506,16 +571,24 @@ export function routeInfraModels(params: {
     hasPdfs: params.hasPdfs,
     composerMode: params.composerMode,
   });
+  const isCodingTask = isCodingWorkflowPrompt(params.prompt, params.composerMode);
 
-  const pref = params.providerPreference || 'auto';
+  const pref = normalizeProviderPreference(params.providerPreference);
   const allowFallback = params.allowFallback !== false;
   const now = Date.now();
   const skippedReasons: Record<string, string> = {};
 
-  // Filter by configured keys, provider preference, and capability requirements
+  // Check env missing diagnostics for all 4 strict providers
+  for (const p of ['claude', 'chatgpt', 'gemini', 'codex'] as ProviderId[]) {
+    const auth = params.uid ? resolveEffectiveProviderAuth(params.uid, p) : null;
+    const key = auth ? auth.apiKey : resolveProviderApiKeySafe(p);
+    const mod = auth ? auth.modelId : resolveModelFromEnv(p);
+    if (!key) skippedReasons[`${p}:key`] = 'missing_api_key';
+    else if (!mod) skippedReasons[`${p}:model`] = 'missing_model_env';
+  }
+
   const capable = registry.filter((cfg) => {
-    const keySet =
-      cfg.provider === 'gemini' ? Boolean(resolveGeminiApiKeySafe()) : Boolean(resolveOpenAIApiKeySafe());
+    const keySet = Boolean(cfg.apiKey || resolveProviderApiKeySafe(cfg.provider, params.uid));
     if (!keySet) {
       skippedReasons[`${cfg.provider}:${cfg.modelId}`] = 'missing_api_key';
       return false;
@@ -532,7 +605,6 @@ export function routeInfraModels(params: {
       skippedReasons[`${cfg.provider}:${cfg.modelId}`] = 'no_vision_support';
       return false;
     }
-    // Credit guardrail: if low credits (e.g., 1 credit left) and not owner, avoid costlier 2-credit backup first unless needed
     if (
       !params.isOwner &&
       typeof params.availableCredits === 'number' &&
@@ -545,7 +617,6 @@ export function routeInfraModels(params: {
     return true;
   });
 
-  // Score each capable model deterministically
   const preferCapableFirst =
     params.hasImages ||
     params.hasPdfs ||
@@ -553,34 +624,36 @@ export function routeInfraModels(params: {
 
   const scored = capable.map((cfg) => {
     const readiness = isModelHealthyAndReady(cfg, now);
-    const health = getModelHealth(cfg.provider, cfg.modelId);
+    const health = getModelHealth(cfg.provider, cfg.modelId, cfg.apiKey);
     let score = 0;
 
-    // 1. Healthy models ALWAYS outrank cooled-down / degraded / auth-failed models
     if (readiness.ready) score += 10_000;
     else if (readiness.reason === 'cooldown' || readiness.reason === 'local_rpm_limit') score += 500;
-    else score += 0; // auth_cooldown is lowest
+    else score += 0;
 
-    // 2. Explicit provider preference boosts primary provider while preserving fallback order
     if (pref !== 'auto') {
-      score += cfg.provider === pref ? 2000 : 0;
+      score += cfg.provider === pref ? 2500 : 0;
+    } else if (isCodingTask && cfg.provider === 'codex') {
+      score += 900;
+    } else if (isCodingTask && cfg.provider === 'claude') {
+      score += 700;
     } else {
-      // Auto mode prefers Gemini primary in INFRA (ultra-low latency + large context)
-      score += cfg.provider === 'gemini' ? 500 : 250;
+      score +=
+        cfg.provider === 'gemini'
+          ? 550
+          : cfg.provider === 'claude'
+          ? 450
+          : cfg.provider === 'chatgpt'
+          ? 350
+          : 300;
     }
 
-    // 3. Capability / Speed routing by complexity & mode (avoid paid-only deep-reasoning-backup ahead of standard backups)
     if (preferCapableFirst) {
-      if (cfg.internalRole === 'deep-reasoning-backup') {
-        score += 100;
-      } else {
-        score += cfg.tier === 'atom' ? 400 : 180;
-      }
+      score += cfg.tier === 'atom' ? 400 : 180;
     } else {
-      score += cfg.tier === 'volt' ? 400 : cfg.internalRole === 'deep-reasoning-backup' ? 100 : 180;
+      score += cfg.tier === 'volt' ? 400 : 180;
     }
 
-    // 4. Priority tie-breaker (lower priority value = preferred)
     score += Math.max(0, 100 - cfg.fallbackPriority * 10);
     score -= Math.min(80, health.failureStreak * 20);
 
@@ -589,13 +662,9 @@ export function routeInfraModels(params: {
 
   scored.sort((a, b) => b.score - a.score);
 
-  // Exclude auth_failed models if healthy models exist, EXCEPT keep fallback only if nothing else exists
   const healthyOrCooldown = scored.filter((s) => s.readiness.reason !== 'auth_cooldown');
   const finalOrdered = (healthyOrCooldown.length > 0 ? healthyOrCooldown : scored).map((s) => s.cfg);
 
-  // If allowFallback is strictly false on 'auto', keep only the top single candidate?
-  // Wait: existing contract keeps 'auto' fallback across providers ONLY when allowFallback !== false.
-  // When allowFallback === false on 'auto', keep single top candidate; when allowFallback === false on explicit provider, filter already excluded others, allow intra-provider? Wait: Scenario 34 expects allowFallback: false to fail fast without switching providers!
   let candidates = finalOrdered;
   if (!allowFallback && pref !== 'auto') {
     candidates = finalOrdered.filter((c) => c.provider === pref).slice(0, 1);
@@ -606,14 +675,12 @@ export function routeInfraModels(params: {
   return {
     candidates,
     complexity,
+    isCodingTask,
+    suggestedProvider: isCodingTask ? 'codex' : undefined,
     skippedReasons,
   };
 }
 
-/**
- * Calculates actual credit deduction for a completed turn using real model pricing + usage tokens.
- * Never returns negative or NaN values.
- */
 export function calculateCreditsForTurn(params: {
   provider: ProviderId;
   modelId: string;
@@ -633,12 +700,16 @@ export function calculateCreditsForTurn(params: {
     creditMultiplier: 1,
   };
 
-  const totalTokens = Math.max(0, Math.round(params.inputTokens || 0)) + Math.max(0, Math.round(params.outputTokens || 0));
+  const totalTokens =
+    Math.max(0, Math.round(params.inputTokens || 0)) +
+    Math.max(0, Math.round(params.outputTokens || 0));
   if (totalTokens <= 0) {
     return 0;
   }
 
-  const extraSteps = Math.floor(Math.max(0, totalTokens - pricing.tokensPerAdditionalCredit) / pricing.tokensPerAdditionalCredit);
+  const extraSteps = Math.floor(
+    Math.max(0, totalTokens - pricing.tokensPerAdditionalCredit) / pricing.tokensPerAdditionalCredit
+  );
   const scaled = pricing.minCreditsPerTurn + Math.round(extraSteps * pricing.creditMultiplier);
   return Math.max(pricing.minCreditsPerTurn, Math.min(20, scaled));
 }

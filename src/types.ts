@@ -72,6 +72,9 @@ export interface Message {
   };
   provider?: string;
   model?: string;
+  fallbackUsed?: boolean;
+  fallbackFrom?: string;
+  suggestedProvider?: string;
   isError?: boolean;
   canRetry?: boolean;
 }
@@ -193,7 +196,7 @@ export interface UserSettings {
     emojiFrequency?: 'none' | 'low' | 'medium' | 'high';
     enableEmoji: boolean;
     codeFirst: boolean;
-    provider?: 'auto' | 'gemini' | 'openai';
+    provider?: 'auto' | 'claude' | 'chatgpt' | 'gemini' | 'codex';
     allowFallback?: boolean;
     defaultModel?: 'atom' | 'volt';
   };
@@ -442,7 +445,7 @@ export interface UserUsageSummary {
   refillAt?: number;
   refillInMs: number;
   conversationUsage: Record<string, number>;
-  tier: 'free' | 'pro' | 'owner';
+  tier: 'guest' | 'free' | 'pro' | 'owner';
   dailyRequestsUsed?: number;
   dailyRequestLimit?: number;
   dailyTokensUsed?: number;
@@ -494,4 +497,150 @@ export interface ArtifactCardData {
   code: string;
   previewType?: 'html' | 'game' | 'canvas' | 'none';
   sandboxRunnable?: boolean;
+}
+
+export type ProviderId = 'claude' | 'chatgpt' | 'gemini' | 'codex';
+export type ProviderPreference = 'auto' | ProviderId;
+
+export type ProviderVerificationStatus =
+  | 'verified'
+  | 'unverified'
+  | 'missing_api_key'
+  | 'missing_model_env'
+  | 'auth_failed'
+  | 'rate_limited'
+  | 'unreachable';
+
+export interface TaskRoutingPrefs {
+  general: ProviderPreference;
+  coding: ProviderPreference;
+  research: ProviderPreference;
+  file_editing: ProviderPreference;
+  fallbackEnabled: boolean;
+}
+
+export interface AiConnectionInfo {
+  provider: ProviderId;
+  label: string;
+  authMode: 'server_env_auto' | 'api_key_or_server_env';
+  allowUserApiKeyInput: boolean;
+  enabled: boolean;
+  configured: boolean;
+  keySource: 'server_env' | 'user_connection' | 'none';
+  hasCustomKey: boolean;
+  modelConfigured: boolean;
+  modelIdConfigured: boolean;
+  modelName: string;
+  modelEnvVar: string;
+  baseUrl?: string;
+  verificationStatus: ProviderVerificationStatus;
+  lastVerifiedAt?: string;
+  lastError?: string;
+  subscriptionNote: string;
+}
+
+export type PermissionScope =
+  | 'project_files'
+  | 'selected_folders'
+  | 'file_creation'
+  | 'file_modification'
+  | 'file_deletion'
+  | 'terminal_access'
+  | 'package_installation'
+  | 'git_operations'
+  | 'network_access'
+  | 'browser_access'
+  | 'external_apis'
+  | 'build_tools'
+  | 'background_tasks'
+  | 'notifications'
+  | 'project_execution';
+
+export type PermissionState = 'allowed' | 'ask' | 'denied' | 'workspace_only';
+
+export interface PermissionScopeMeta {
+  scope: PermissionScope;
+  label: string;
+  description: string;
+  risk: 'low' | 'medium' | 'high';
+  defaultState: PermissionState;
+}
+
+export interface PermissionRecord {
+  uid: string;
+  scopes: Record<PermissionScope, PermissionState>;
+  selectedFolders: string[];
+  updatedAt: string;
+}
+
+export interface WorkspaceFileEntry {
+  name: string;
+  path: string;
+  size: number;
+  isDirectory: boolean;
+  modifiedAt: string;
+}
+
+export interface FileHistoryVersion {
+  versionId: string;
+  path: string;
+  savedAt: string;
+  size: number;
+}
+
+export interface WorkspaceProjectInfo {
+  workspaceId: string;
+  projectTypes: string[];
+  manifests: string[];
+  scripts: Record<string, string>;
+  availableTools: Record<string, boolean>;
+  hasGitRepo: boolean;
+}
+
+export interface GitWorkspaceStatus {
+  isRepo: boolean;
+  branch?: string;
+  changedFiles: Array<{ status: string; path: string }>;
+  diffPreview: string;
+  recentCommits: string[];
+}
+
+export type AgentRunStageId =
+  | 'understand'
+  | 'inspect_project'
+  | 'plan'
+  | 'read_files'
+  | 'edit_files'
+  | 'install_deps'
+  | 'run_checks'
+  | 'report';
+
+export interface AgentRunStage {
+  id: AgentRunStageId;
+  label: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
+  startedAt?: string;
+  completedAt?: string;
+  elapsedMs?: number;
+  summary?: string;
+}
+
+export interface AgentRunRecord {
+  id: string;
+  userId: string;
+  workspaceId: string;
+  goal: string;
+  status: AgentTaskStatus;
+  currentStage: AgentRunStageId;
+  progress: number;
+  stages: AgentRunStage[];
+  logs: TaskLog[];
+  modifiedFiles: Array<{ path: string; added: number; removed: number; diffPreview?: string }>;
+  executedCommands: Array<{ command: string; exitCode: number; output: string }>;
+  approvedScopes: string[];
+  pendingPermission?: { action: string; command: string; reason: string };
+  finalReport?: string;
+  error?: string;
+  startedAt: string;
+  updatedAt: string;
 }

@@ -1,10 +1,11 @@
 /**
  * INFRA AI Unified Service
- * Connects to INFRA ATOM (Balanced Intelligence) and INFRA VOLT (High-Speed Inference)
- * powered by real Gemini and OpenAI inference on the server.
+ * Connects strictly to server-side 4-provider orchestration (Claude, ChatGPT, Gemini, Codex)
+ * with zero client-side API keys or browser-direct fallback calls.
  */
 
-import { Attachment, Memory } from "../types";
+import { Attachment, Memory, ProviderId, ProviderPreference } from "../types";
+import { auth } from "../firebase";
 
 export type ModelType = 'atom' | 'volt' | 'fast' | 'pro' | 'brain-0.1' | 'brain-turbo';
 
@@ -20,7 +21,7 @@ export interface BrainStatus {
   engine: string;
   status: 'ready' | 'unconfigured' | 'training_in_progress' | 'loading';
   is_loaded: boolean;
-  providers?: any;
+  providers?: Record<ProviderId, { configured: boolean; available: boolean; model: string }>;
   message: string;
 }
 
@@ -29,6 +30,15 @@ export interface BrainQuota {
   remaining: number;
   refillAt: number;
   refillInMs: number;
+}
+
+export interface ProviderStatusEntry {
+  provider: ProviderId;
+  label: string;
+  configured: boolean;
+  available: boolean;
+  inCooldown: boolean;
+  model: string;
 }
 
 export async function getInfBrainStatus(): Promise<BrainStatus> {
@@ -48,10 +58,27 @@ export async function getInfBrainStatus(): Promise<BrainStatus> {
   };
 }
 
+export async function getProvidersStatus(idToken?: string): Promise<ProviderStatusEntry[]> {
+  try {
+    const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
+    const headers: Record<string, string> = {};
+    if (resolvedToken) headers['Authorization'] = `Bearer ${resolvedToken}`;
+    const res = await fetch('/api/providers/status', { headers });
+    if (res.ok) {
+      const data = await res.json();
+      return Array.isArray(data?.providers) ? data.providers : [];
+    }
+  } catch (err) {
+    console.warn("Failed to fetch provider status:", err);
+  }
+  return [];
+}
+
 export async function getInfBrainQuota(idToken?: string): Promise<BrainQuota> {
   try {
+    const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
     const headers: Record<string, string> = {};
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+    if (resolvedToken) headers['Authorization'] = `Bearer ${resolvedToken}`;
     const res = await fetch('/api/brain/quota', { headers });
     if (res.ok) {
       return await res.json();
@@ -67,17 +94,23 @@ export async function getInfBrainQuota(idToken?: string): Promise<BrainQuota> {
   };
 }
 
-export async function generateChatTitle(prompt: string): Promise<string> {
+export async function generateChatTitle(prompt: string, idToken?: string): Promise<string> {
   try {
-    const res = await fetch('/api/title', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: prompt })
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.title && data.title !== 'New Conversation') {
-        return data.title;
+    const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
+    if (resolvedToken) {
+      const res = await fetch('/api/title', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${resolvedToken}`,
+        },
+        body: JSON.stringify({ message: prompt })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.title && data.title !== 'New Conversation') {
+          return data.title;
+        }
       }
     }
   } catch (e) {
@@ -108,7 +141,7 @@ export async function* getChatResponseStream(
     fastAnswers?: boolean;
     webSearchEnabled?: boolean;
     librarySearchEnabled?: boolean;
-    providerPreference?: 'auto' | 'gemini' | 'openai';
+    providerPreference?: ProviderPreference;
     allowFallback?: boolean;
     personalization?: any;
     pluginPermissions?: any;
@@ -133,19 +166,20 @@ export async function* getChatResponseStream(
     `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
   try {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json'
-    };
-    if (idToken) {
-      headers['Authorization'] = `Bearer ${idToken}`;
-    } else if (typeof window !== 'undefined') {
-      let guestId = localStorage.getItem('infra_guest_id');
-      if (!guestId) {
-        guestId = `g_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-        try { localStorage.setItem('infra_guest_id', guestId); } catch {}
-      }
-      headers['X-Guest-Id'] = guestId;
+    const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
+    if (!resolvedToken) {
+      yield {
+        type: 'error',
+        code: 'AUTH_REQUIRED',
+        message: 'Please sign in to send messages to INFRA.',
+        canRetry: false
+      };
+      return;
     }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${resolvedToken}`
+    };
 
     const requestPayload = safeStringify({
       requestId,
@@ -165,7 +199,7 @@ export async function* getChatResponseStream(
       fastAnswers: options?.fastAnswers,
       webSearchEnabled: options?.webSearchEnabled ?? enableSearch,
       librarySearchEnabled: options?.librarySearchEnabled,
-      providerPreference: options?.providerPreference || options?.personalization?.provider,
+      providerPreference: options?.providerPreference || options?.personalization?.provider || 'auto',
       allowFallback: options?.allowFallback ?? options?.personalization?.allowFallback,
       personalization: options?.personalization,
       pluginPermissions: options?.pluginPermissions,
@@ -205,24 +239,28 @@ export async function* getChatResponseStream(
     }
 
     if (!response) {
-      throw new Error('Unable to establish chat connection.');
+      throw new Error('Unable to reach INFRA backend server. Please check your connection.');
     }
 
     if (!response.ok) {
       const serverErrorText = await response.text();
-      let errorMsg = "INFRA is temporarily busy. Your message is safe, and you can try again shortly.";
+      let errorMsg = response.status >= 500
+        ? "Unable to complete request from INFRA backend right now. Please try again."
+        : "Request could not be processed. Please review your input or account limits.";
       let errCode = `HTTP_${response.status}`;
-      let canRetry = true;
+      let canRetry = response.status >= 500 || response.status === 429;
       try {
         const parsedErr = JSON.parse(serverErrorText);
         if (parsedErr.code) errCode = parsedErr.code;
         if (typeof parsedErr.canRetry === 'boolean') canRetry = parsedErr.canRetry;
         const candidate = parsedErr.error || parsedErr.message;
-        if (candidate && !/gemini|openai|gpt-|google|\b(500|502|503|504|429)\b/i.test(String(candidate))) {
-          errorMsg = candidate;
+        if (candidate && typeof candidate === 'string') {
+          errorMsg = /\b(500|502|503|504)\b/i.test(candidate)
+            ? "Unable to complete request from INFRA backend right now. Please try again."
+            : candidate;
         }
       } catch {
-        // Keep friendly fallback error message on non-JSON responses
+        // Keep clean connection message on non-JSON responses
       }
       yield {
         type: 'error',
@@ -283,13 +321,13 @@ export async function* getChatResponseStream(
     }
     const rawMsg = typeof error?.message === 'string' ? error.message : '';
     console.warn("INFRA AI stream interrupted:", rawMsg || "Connection reset");
-    const safeMsg =
-      rawMsg && !/gemini|openai|gpt-|google|\b(500|502|503|504|429)\b|failed to fetch|networkerror|unable to establish/i.test(rawMsg)
-        ? rawMsg
-        : "INFRA is temporarily busy. Your message is safe, and you can try again shortly.";
+    const isNetworkErr = /failed to fetch|networkerror|load failed|unable to reach/i.test(rawMsg);
     yield {
       type: 'error',
-      message: safeMsg,
+      code: isNetworkErr ? 'BACKEND_UNAVAILABLE' : 'STREAM_ERROR',
+      message: isNetworkErr
+        ? "Unable to connect to the INFRA backend server. Please verify the server is running and try again."
+        : (rawMsg || "INFRA connection interrupted. Your message is safe — you can retry."),
       canRetry: true
     };
   }
@@ -307,20 +345,25 @@ export async function summarizeContent(content: string): Promise<string> {
 export interface AccountSessionPolicy {
   status: 'active' | 'blocked';
   mode: 'teen' | 'standard';
+  isOwner: boolean;
+  isGuest: boolean;
   code?: string;
   error?: string;
 }
 
 export async function fetchAccountSessionPolicy(idToken?: string): Promise<AccountSessionPolicy> {
   try {
+    const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
     const headers: Record<string, string> = {};
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+    if (resolvedToken) headers['Authorization'] = `Bearer ${resolvedToken}`;
     const res = await fetch('/api/account/session-policy', { headers });
     const data = await res.json();
     if (res.status === 403 || data?.status === 'blocked') {
       return {
         status: 'blocked',
         mode: 'standard',
+        isOwner: false,
+        isGuest: Boolean(data?.isGuest),
         code: data?.code || 'AGE_ELIGIBILITY_BLOCKED',
         error: data?.error || 'Account activation is unavailable due to age eligibility requirements.',
       };
@@ -328,8 +371,10 @@ export async function fetchAccountSessionPolicy(idToken?: string): Promise<Accou
     return {
       status: 'active',
       mode: data?.mode === 'teen' ? 'teen' : 'standard',
+      isOwner: Boolean(data?.isOwner),
+      isGuest: Boolean(data?.isGuest),
     };
   } catch {
-    return { status: 'active', mode: 'standard' };
+    return { status: 'active', mode: 'standard', isOwner: false, isGuest: Boolean(auth.currentUser?.isAnonymous) };
   }
 }

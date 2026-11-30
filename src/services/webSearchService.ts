@@ -4,6 +4,8 @@
  * Provides real-time internet access with verifiable source citations.
  */
 
+import { auth } from '../firebase';
+
 export interface SearchResultItem {
   title: string;
   url: string;
@@ -34,9 +36,13 @@ export interface WebpageBrowseResult {
  */
 export async function searchLiveInternet(query: string, count: number = 5): Promise<SearchResponse> {
   try {
+    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+
     const res = await fetch('/api/search', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ query, count })
     });
 
@@ -70,9 +76,13 @@ export async function searchLiveInternet(query: string, count: number = 5): Prom
  */
 export async function fetchWebpageContent(url: string): Promise<WebpageBrowseResult> {
   try {
+    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+
     const res = await fetch('/api/browse', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ url })
     });
 

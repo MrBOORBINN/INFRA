@@ -2,8 +2,11 @@ import { GoogleGenAI, ThinkingLevel, type FunctionDeclaration } from '@google/ge
 import OpenAI from 'openai';
 import {
   getInfraModelProfile,
+  getProviderDisplayName,
   InfraModelMode,
+  normalizeProviderPreference,
   parseBoundedIntEnv,
+  ProviderId,
   ProviderPreference,
 } from './infraConfig';
 import {
@@ -17,20 +20,61 @@ import {
   markModelFailure,
   markModelRequestStarted,
   markModelSuccess,
-  ProviderId,
   recordRouteAttemptEvent,
   RequestComplexity,
+  resolveAnthropicApiKeySafe,
   resolveGeminiApiKeySafe,
   resolveOpenAIApiKeySafe,
+  resolveProviderApiKeySafe,
   routeInfraModels,
 } from './modelRegistry';
 import { evaluateOutputSafety, redactSecrets, TEEN_SAFETY_SYSTEM_GUARDRAIL } from './safetyEngine';
 
-export type { ProviderId } from './modelRegistry';
+export type { ProviderId } from './infraConfig';
 export type ComposerMode = 'standard' | 'browsing' | 'deep_research' | 'reasoning' | 'building_workflow';
 
 export const INFRA_FRIENDLY_BUSY_MESSAGE =
-  'INFRA is temporarily busy. Your message is safe, and you can try again shortly.';
+  'Requested AI providers are temporarily unavailable or unconfigured. Please check AI Connections or try again shortly.';
+
+export interface UnifiedProviderTurnParams {
+  provider: ProviderId;
+  model: string;
+  apiKey: string;
+  baseUrl?: string;
+  maxTokens: number;
+  thinkingLevel?: ThinkingLevel;
+  systemInstruction: string;
+  userMessageWithContext: string;
+  history: Array<{ role: 'user' | 'assistant' | 'model'; content: string }>;
+  attachments?: Array<{ type: string; data: string; mimeType?: string; name?: string }>;
+  pdfParts?: Array<{ name: string; mimeType: string; data: string }>;
+  functionDecls?: FunctionDeclaration[];
+  openAITools?: ReturnType<typeof getOpenAIToolDefinitions>;
+  useGoogleSearchGrounding?: boolean;
+  timeoutMs: number;
+  abortSignal?: AbortSignal;
+  onStatus?: (s: string) => void;
+  onChunk?: (c: string) => void;
+  onToolCall?: (name: string, args: Record<string, any>) => Promise<PluginExecutionResult>;
+}
+
+export interface UnifiedProviderTurnOutput {
+  reply: string;
+  provider: ProviderId;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  ttftMs: number;
+  toolCallsExecuted: number;
+  sources: Array<{ title: string; url: string }>;
+}
+
+export interface CommonAiProviderInterface {
+  id: ProviderId;
+  sendMessage: (params: Omit<UnifiedProviderTurnParams, 'onChunk'>) => Promise<UnifiedProviderTurnOutput>;
+  stream: (params: UnifiedProviderTurnParams) => Promise<UnifiedProviderTurnOutput>;
+}
 
 export interface InfraExecutionParams {
   uid: string;
@@ -39,7 +83,7 @@ export interface InfraExecutionParams {
   isOwner?: boolean;
   availableCredits?: number;
   modelMode: InfraModelMode;
-  providerPreference?: ProviderPreference;
+  providerPreference?: ProviderPreference | string;
   allowFallback?: boolean;
   maxRetries?: number;
   systemInstruction: string;
@@ -67,6 +111,8 @@ export interface InfraExecutionResult {
   complexity: RequestComplexity;
   thinkingLevel?: string;
   fallbackUsed: boolean;
+  fallbackFrom?: ProviderId;
+  suggestedProvider?: ProviderId;
   attemptedProviders: string[];
   inputTokens: number;
   outputTokens: number;
@@ -85,8 +131,21 @@ export function resolveOpenAIApiKey(): string {
   return resolveOpenAIApiKeySafe();
 }
 
-export function getGeminiClient(): GoogleGenAI | null {
-  const key = resolveGeminiApiKey();
+export function resolveAnthropicApiKey(): string {
+  return resolveAnthropicApiKeySafe();
+}
+
+export function hasAnyProviderKeyConfigured(uid?: string): boolean {
+  return Boolean(
+    resolveProviderApiKeySafe('gemini', uid) ||
+      resolveProviderApiKeySafe('claude', uid) ||
+      resolveProviderApiKeySafe('chatgpt', uid) ||
+      resolveProviderApiKeySafe('codex', uid)
+  );
+}
+
+export function getGeminiClient(apiKeyOverride?: string): GoogleGenAI | null {
+  const key = apiKeyOverride || resolveGeminiApiKey();
   if (!key) return null;
   const customBaseUrl = process.env.INFRA_GEMINI_BASE_URL?.trim();
   return new GoogleGenAI({
@@ -97,10 +156,10 @@ export function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-export function getOpenAIClient(): OpenAI | null {
-  const key = resolveOpenAIApiKey();
+export function getOpenAIClient(apiKeyOverride?: string, baseUrlOverride?: string): OpenAI | null {
+  const key = apiKeyOverride || resolveOpenAIApiKey();
   if (!key) return null;
-  const customBaseUrl = process.env.INFRA_OPENAI_BASE_URL?.trim();
+  const customBaseUrl = baseUrlOverride || process.env.INFRA_OPENAI_BASE_URL?.trim();
   return new OpenAI({
     apiKey: key,
     ...(customBaseUrl ? { baseURL: customBaseUrl } : {}),
@@ -126,7 +185,6 @@ export function parseRetryAfterMs(err: any, rawMsg: string = ''): number | undef
     }
   }
 
-  // Google Gemini API embeds google.rpc.RetryInfo { retryDelay: "12s" } in ApiError message JSON
   const retryDelayMatch = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i.exec(rawMsg);
   if (retryDelayMatch) {
     const secs = Number(retryDelayMatch[1]);
@@ -167,17 +225,17 @@ export function classifyUpstreamApiError(
       ? err.statusCode
       : /403|PERMISSION_DENIED/i.test(rawMsg)
       ? 403
-      : /401|UNAUTHENTICATED|invalid.*api.*key|API_KEY_INVALID|incorrect api key/i.test(rawMsg)
+      : /401|UNAUTHENTICATED|invalid.*api.*key|API_KEY_INVALID|incorrect api key|authentication_error/i.test(rawMsg)
       ? 401
       : /400|INVALID_ARGUMENT/i.test(rawMsg) && /key|api_key/i.test(rawMsg)
       ? 400
       : /404|NOT_FOUND/i.test(rawMsg)
       ? 404
-      : /429|RESOURCE_EXHAUSTED|rate limit|quota/i.test(rawMsg)
+      : /429|RESOURCE_EXHAUSTED|rate limit|quota|rate_limit_error/i.test(rawMsg)
       ? 429
       : /504|DEADLINE_EXCEEDED/i.test(rawMsg)
       ? 504
-      : /503|UNAVAILABLE|overloaded/i.test(rawMsg)
+      : /503|UNAVAILABLE|overloaded|overloaded_error/i.test(rawMsg)
       ? 503
       : /502|BAD_GATEWAY/i.test(rawMsg)
       ? 502
@@ -244,61 +302,95 @@ export function classifyUpstreamApiError(
 export function getProviderAvailability() {
   const atomProfile = getInfraModelProfile('atom');
   const voltProfile = getInfraModelProfile('volt');
+  const hasClaude = Boolean(resolveAnthropicApiKey());
+  const hasChatGPT = Boolean(resolveOpenAIApiKey());
   const hasGemini = Boolean(resolveGeminiApiKey());
-  const hasOpenAI = Boolean(resolveOpenAIApiKey());
+  const hasCodex = Boolean(resolveOpenAIApiKey());
 
   return {
     infra: {
-      available: hasGemini || hasOpenAI,
+      available: hasClaude || hasChatGPT || hasGemini || hasCodex,
       modes: {
         atom: {
           id: 'atom',
           name: atomProfile.displayName,
           tagline: atomProfile.tagline,
           geminiModel: atomProfile.geminiModel,
-          openaiModel: atomProfile.openaiModel,
+          chatgptModel: atomProfile.chatgptModel,
+          claudeModel: atomProfile.claudeModel,
+          codexModel: atomProfile.codexModel,
         },
         volt: {
           id: 'volt',
           name: voltProfile.displayName,
           tagline: voltProfile.tagline,
           geminiModel: voltProfile.geminiModel,
-          openaiModel: voltProfile.openaiModel,
+          chatgptModel: voltProfile.chatgptModel,
+          claudeModel: voltProfile.claudeModel,
+          codexModel: voltProfile.codexModel,
         },
       },
     },
-    gemini: {
-      available: hasGemini,
-      models: [atomProfile.geminiModel, voltProfile.geminiModel],
+    claude: {
+      available: hasClaude && Boolean(atomProfile.claudeModel),
+      keyConfigured: hasClaude,
+      modelConfigured: Boolean(atomProfile.claudeModel),
+      models: atomProfile.claudeModel ? [atomProfile.claudeModel] : [],
     },
-    openai: {
-      available: hasOpenAI,
-      models: [atomProfile.openaiModel, voltProfile.openaiModel],
+    chatgpt: {
+      available: hasChatGPT && Boolean(atomProfile.chatgptModel || voltProfile.chatgptModel),
+      keyConfigured: hasChatGPT,
+      modelConfigured: Boolean(atomProfile.chatgptModel || voltProfile.chatgptModel),
+      models: [atomProfile.chatgptModel, voltProfile.chatgptModel].filter(Boolean),
+    },
+    gemini: {
+      available: hasGemini && Boolean(atomProfile.geminiModel || voltProfile.geminiModel),
+      keyConfigured: hasGemini,
+      modelConfigured: Boolean(atomProfile.geminiModel || voltProfile.geminiModel),
+      models: [atomProfile.geminiModel, voltProfile.geminiModel].filter(Boolean),
+    },
+    codex: {
+      available: hasCodex && Boolean(atomProfile.codexModel),
+      keyConfigured: hasCodex,
+      modelConfigured: Boolean(atomProfile.codexModel),
+      models: atomProfile.codexModel ? [atomProfile.codexModel] : [],
     },
   };
 }
 
 export function buildProviderPlan(params: {
-  providerPreference?: ProviderPreference;
+  providerPreference?: ProviderPreference | string;
   allowFallback?: boolean;
 }): ProviderId[] {
-  const pref = params.providerPreference || 'auto';
+  const pref = normalizeProviderPreference(params.providerPreference);
   const allowFallback = params.allowFallback !== false;
-  const hasGemini = Boolean(resolveGeminiApiKey());
-  const hasOpenAI = Boolean(resolveOpenAIApiKey());
 
-  if (pref === 'gemini') {
-    if (allowFallback && hasOpenAI) return ['gemini', 'openai'];
-    return ['gemini'];
-  }
-  if (pref === 'openai') {
-    if (allowFallback && hasGemini) return ['openai', 'gemini'];
-    return ['openai'];
+  const ready: Record<ProviderId, boolean> = {
+    claude: Boolean(resolveAnthropicApiKey()),
+    chatgpt: Boolean(resolveOpenAIApiKey()),
+    gemini: Boolean(resolveGeminiApiKey()),
+    codex: Boolean(resolveOpenAIApiKey()),
+  };
+
+  const defaultOrder: ProviderId[] = ['gemini', 'claude', 'chatgpt', 'codex'];
+
+  if (pref !== 'auto') {
+    if (!allowFallback) {
+      return [pref];
+    }
+    const plan: ProviderId[] = [pref];
+    for (const p of defaultOrder) {
+      if (p !== pref && ready[p]) {
+        plan.push(p);
+      }
+    }
+    return plan;
   }
 
-  const list: ProviderId[] = [];
-  if (hasGemini) list.push('gemini');
-  if (hasOpenAI && (allowFallback || !hasGemini)) list.push('openai');
+  const list = defaultOrder.filter((p) => ready[p]);
+  if (!allowFallback && list.length > 1) {
+    return list.slice(0, 1);
+  }
   return list;
 }
 
@@ -377,6 +469,7 @@ function createStreamWatchdog(
 async function runGeminiTurn(params: {
   ai: GoogleGenAI;
   model: string;
+  tier: 'atom' | 'volt';
   thinkingLevel: ThinkingLevel;
   systemInstruction: string;
   userMessageWithContext: string;
@@ -450,12 +543,12 @@ async function runGeminiTurn(params: {
     toolsConfig.push({ googleSearch: {} });
   }
 
-  const effectiveThinkingLevel =
-    params.model === 'gemini-3.1-flash-lite'
-      ? ThinkingLevel.MINIMAL
-      : params.thinkingLevel === ThinkingLevel.MINIMAL
-      ? ThinkingLevel.LOW
-      : params.thinkingLevel;
+  const isLightweightModel = /flash-lite/i.test(params.model) || params.tier === 'volt';
+  const effectiveThinkingLevel = isLightweightModel
+    ? ThinkingLevel.MINIMAL
+    : params.thinkingLevel === ThinkingLevel.MINIMAL
+    ? ThinkingLevel.LOW
+    : params.thinkingLevel;
 
   const config: Record<string, any> = {
     systemInstruction: params.systemInstruction,
@@ -781,12 +874,339 @@ async function runOpenAITurn(params: {
 }
 
 /**
- * Unified INFRA Execution Router:
- * - Registry-driven model selection & complexity routing
- * - Jittered exponential backoff with configurable retries
- * - Provider/model cooldown circuit breaker & automatic half-open recovery
- * - Full history, system instructions, and attachment preservation across failover
- * - Friendly error masking on total outage
+ * Anthropic Claude Messages API SSE streaming turn (${baseUrl}/v1/messages).
+ */
+async function runAnthropicClaudeTurn(params: {
+  apiKey: string;
+  baseUrl?: string;
+  model: string;
+  maxTokens: number;
+  systemInstruction: string;
+  userMessageWithContext: string;
+  history: InfraExecutionParams['history'];
+  attachments: NonNullable<InfraExecutionParams['attachments']>;
+  tools: ReturnType<typeof getOpenAIToolDefinitions>;
+  timeoutMs: number;
+  abortSignal?: AbortSignal;
+  onStatus?: (s: string) => void;
+  onChunk?: (c: string) => void;
+  onToolCall?: InfraExecutionParams['onToolCall'];
+}): Promise<{
+  reply: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  ttftMs: number;
+  toolCallsExecuted: number;
+  sources: Array<{ title: string; url: string }>;
+}> {
+  const startedAt = Date.now();
+  let ttftMs = 0;
+  const base = (
+    params.baseUrl ||
+    process.env.INFRA_ANTHROPIC_BASE_URL?.trim() ||
+    'https://api.anthropic.com'
+  ).replace(/\/+$/, '');
+
+  const messages: Array<{ role: 'user' | 'assistant'; content: any }> = [];
+  for (const h of params.history.slice(-24)) {
+    if (!h?.content?.trim()) continue;
+    const role = h.role === 'assistant' || h.role === 'model' ? 'assistant' : 'user';
+    if (messages.length > 0 && messages[messages.length - 1].role === role) {
+      messages[messages.length - 1].content += `\n\n${h.content}`;
+    } else {
+      messages.push({ role, content: h.content });
+    }
+  }
+
+  const userBlocks: any[] = [];
+  for (const att of params.attachments) {
+    if (att?.type === 'image' && typeof att.data === 'string' && att.data.length > 0) {
+      const cleanBase64 = att.data.includes(',') ? att.data.split(',')[1] : att.data;
+      userBlocks.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: att.mimeType || 'image/png',
+          data: cleanBase64,
+        },
+      });
+    }
+  }
+  const extraFileText = params.attachments
+    .filter((a) => a?.type !== 'image' && a?.data && !params.userMessageWithContext.includes(a.name || '___nonexistent___'))
+    .map((a) => `[Attached ${a.name || 'file'}]: ${String(a.data).slice(0, 8000)}`)
+    .join('\n\n');
+
+  userBlocks.push({
+    type: 'text',
+    text: extraFileText ? `${params.userMessageWithContext}\n\n${extraFileText}` : params.userMessageWithContext,
+  });
+
+  if (messages.length > 0 && messages[messages.length - 1].role === 'user') {
+    messages.push({ role: 'assistant', content: 'Understood.' });
+  }
+  messages.push({ role: 'user', content: userBlocks });
+
+  const claudeTools =
+    params.tools.length > 0 && params.onToolCall
+      ? params.tools.map((t) => ({
+          name: t.function.name,
+          description: t.function.description,
+          input_schema: t.function.parameters || { type: 'object', properties: {} },
+        }))
+      : [];
+
+  let accumulatedText = '';
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let toolCallsExecuted = 0;
+  const collectedSources: Array<{ title: string; url: string }> = [];
+
+  for (let step = 0; step < 3; step++) {
+    const watchdog = createStreamWatchdog(
+      params.timeoutMs,
+      Math.max(params.timeoutMs * 2, 120_000),
+      params.abortSignal
+    );
+
+    try {
+      const response = await fetch(`${base}/v1/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': params.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: params.model,
+          max_tokens: params.maxTokens,
+          system: params.systemInstruction,
+          messages,
+          stream: true,
+          ...(claudeTools.length > 0 ? { tools: claudeTools } : {}),
+        }),
+        signal: watchdog.signal,
+      });
+
+      if (!response.ok || !response.body) {
+        const errBody = await response.text().catch(() => '');
+        throw Object.assign(
+          new Error(errBody || `Anthropic HTTP ${response.status}`),
+          { status: response.status, headers: response.headers }
+        );
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = '';
+      let roundText = '';
+      const activeToolUses = new Map<number, { id: string; name: string; inputJson: string }>();
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        watchdog.touch();
+        if (params.abortSignal?.aborted) {
+          throw Object.assign(new Error('Generation stopped by user.'), { code: 'MODEL_ABORTED', canRetry: false });
+        }
+
+        sseBuffer += decoder.decode(value, { stream: true });
+        const lines = sseBuffer.split('\n');
+        sseBuffer = lines.pop() || '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+
+          let evt: any;
+          try {
+            evt = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+
+          if (evt.type === 'error') {
+            throw Object.assign(
+              new Error(evt.error?.message || 'Anthropic stream error'),
+              { status: evt.error?.type === 'overloaded_error' ? 503 : evt.error?.type === 'rate_limit_error' ? 429 : 500 }
+            );
+          }
+          if (evt.type === 'message_start' && evt.message?.usage) {
+            inputTokens += evt.message.usage.input_tokens || 0;
+            outputTokens += evt.message.usage.output_tokens || 0;
+          }
+          if (evt.type === 'message_delta' && evt.usage) {
+            outputTokens = Math.max(outputTokens, evt.usage.output_tokens || 0);
+          }
+          if (evt.type === 'content_block_start' && evt.content_block?.type === 'tool_use') {
+            activeToolUses.set(evt.index ?? 0, {
+              id: evt.content_block.id || `tool_${evt.index ?? 0}`,
+              name: evt.content_block.name || '',
+              inputJson: '',
+            });
+          }
+          if (evt.type === 'content_block_delta') {
+            if (evt.delta?.type === 'text_delta' && evt.delta.text) {
+              const piece = String(evt.delta.text);
+              if (ttftMs === 0) ttftMs = Date.now() - startedAt;
+              roundText += piece;
+              accumulatedText += piece;
+              params.onChunk?.(piece);
+            } else if (evt.delta?.type === 'input_json_delta' && typeof evt.delta.partial_json === 'string') {
+              const idx = evt.index ?? 0;
+              const rec = activeToolUses.get(idx);
+              if (rec) rec.inputJson += evt.delta.partial_json;
+            }
+          }
+        }
+      }
+
+      if (activeToolUses.size > 0 && params.onToolCall) {
+        watchdog.pauseIdle();
+        const calls = Array.from(activeToolUses.values());
+        params.onStatus?.('Working on it');
+        toolCallsExecuted += calls.length;
+
+        const assistantContent: any[] = [];
+        if (roundText) assistantContent.push({ type: 'text', text: roundText });
+        const parsedCalls = calls.map((c) => {
+          let inputObj: Record<string, any> = {};
+          try {
+            inputObj = c.inputJson ? JSON.parse(c.inputJson) : {};
+          } catch {}
+          assistantContent.push({
+            type: 'tool_use',
+            id: c.id,
+            name: c.name,
+            input: inputObj,
+          });
+          return { id: c.id, name: c.name, args: inputObj };
+        });
+        messages.push({ role: 'assistant', content: assistantContent });
+
+        const toolResults = await Promise.all(
+          parsedCalls.map((c) => params.onToolCall!(c.name, c.args))
+        );
+        const toolResultBlocks = toolResults.map((tr, idx) => {
+          if (Array.isArray(tr.sources)) collectedSources.push(...tr.sources);
+          return {
+            type: 'tool_result',
+            tool_use_id: parsedCalls[idx].id,
+            content: JSON.stringify({
+              ok: tr.ok,
+              summary: tr.summaryText,
+              data: tr.data ?? null,
+            }),
+          };
+        });
+        messages.push({ role: 'user', content: toolResultBlocks });
+        continue;
+      }
+
+      break;
+    } finally {
+      watchdog.cleanup();
+    }
+  }
+
+  return {
+    reply: accumulatedText,
+    inputTokens,
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    ttftMs: ttftMs || Date.now() - startedAt,
+    toolCallsExecuted,
+    sources: collectedSources,
+  };
+}
+
+export async function runSingleProviderTurn(
+  params: UnifiedProviderTurnParams
+): Promise<UnifiedProviderTurnOutput> {
+  if (params.provider === 'gemini') {
+    const ai = getGeminiClient(params.apiKey);
+    if (!ai) {
+      throw Object.assign(new Error('Gemini client unavailable'), { status: 401 });
+    }
+    const out = await runGeminiTurn({
+      ai,
+      model: params.model,
+      tier: 'atom',
+      thinkingLevel: params.thinkingLevel ?? ThinkingLevel.LOW,
+      systemInstruction: params.systemInstruction,
+      userMessageWithContext: params.userMessageWithContext,
+      history: params.history,
+      attachments: params.attachments || [],
+      pdfParts: params.pdfParts || [],
+      functionDecls: params.functionDecls || [],
+      useGoogleSearchGrounding: Boolean(params.useGoogleSearchGrounding),
+      timeoutMs: params.timeoutMs,
+      abortSignal: params.abortSignal,
+      onStatus: params.onStatus,
+      onChunk: params.onChunk,
+      onToolCall: params.onToolCall,
+    });
+    return { ...out, provider: 'gemini', model: params.model };
+  }
+
+  if (params.provider === 'claude') {
+    const out = await runAnthropicClaudeTurn({
+      apiKey: params.apiKey,
+      baseUrl: params.baseUrl,
+      model: params.model,
+      maxTokens: params.maxTokens,
+      systemInstruction: params.systemInstruction,
+      userMessageWithContext: params.userMessageWithContext,
+      history: params.history,
+      attachments: params.attachments || [],
+      tools: params.openAITools || [],
+      timeoutMs: params.timeoutMs,
+      abortSignal: params.abortSignal,
+      onStatus: params.onStatus,
+      onChunk: params.onChunk,
+      onToolCall: params.onToolCall,
+    });
+    return { ...out, provider: 'claude', model: params.model };
+  }
+
+  // chatgpt or codex (OpenAI API)
+  const openai = getOpenAIClient(params.apiKey, params.baseUrl);
+  if (!openai) {
+    throw Object.assign(new Error(`${getProviderDisplayName(params.provider)} client unavailable`), { status: 401 });
+  }
+  const out = await runOpenAITurn({
+    openai,
+    model: params.model,
+    maxTokens: params.maxTokens,
+    systemInstruction: params.systemInstruction,
+    userMessageWithContext: params.userMessageWithContext,
+    history: params.history,
+    attachments: params.attachments || [],
+    tools: params.openAITools || [],
+    timeoutMs: params.timeoutMs,
+    abortSignal: params.abortSignal,
+    onStatus: params.onStatus,
+    onChunk: params.onChunk,
+    onToolCall: params.onToolCall,
+  });
+  return { ...out, provider: params.provider, model: params.model };
+}
+
+export function createUnifiedProviderClient(provider: ProviderId): CommonAiProviderInterface {
+  return {
+    id: provider,
+    sendMessage: (params) =>
+      runSingleProviderTurn({ ...params, provider, onChunk: undefined }),
+    stream: (params) =>
+      runSingleProviderTurn({ ...params, provider }),
+  };
+}
+
+/**
+ * Unified 4-Provider Execution Router (Claude, ChatGPT, Gemini, Codex)
  */
 export async function executeInfraModel(params: InfraExecutionParams): Promise<InfraExecutionResult> {
   const {
@@ -814,9 +1234,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
     onToolCall,
   } = params;
 
-  const hasGeminiKey = Boolean(resolveGeminiApiKey());
-  const hasOpenAIKey = Boolean(resolveOpenAIApiKey());
-  if (!hasGeminiKey && !hasOpenAIKey) {
+  if (!hasAnyProviderKeyConfigured(uid)) {
     throw Object.assign(
       new Error('No AI provider credentials are configured on the server.'),
       { code: 'NO_AI_PROVIDER_CONFIGURED', canRetry: false, requestId }
@@ -827,10 +1245,12 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
   const startMs = Date.now();
   const hasImages = attachments.some((a) => a?.type === 'image');
   const hasPdfs = pdfParts.length > 0;
+  const normalizedPref = normalizeProviderPreference(providerPreference);
 
   const routing = routeInfraModels({
+    uid,
     requestedTier: modelMode,
-    providerPreference,
+    providerPreference: normalizedPref,
     allowFallback,
     prompt,
     historyCount: history.length,
@@ -843,13 +1263,21 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
   });
 
   if (routing.candidates.length === 0) {
+    const missingModelOnly = Object.values(routing.skippedReasons).includes('missing_model_env');
     throw Object.assign(
-      new Error(INFRA_FRIENDLY_BUSY_MESSAGE),
-      { code: 'NO_AI_PROVIDER_CONFIGURED', canRetry: false, requestId }
+      new Error(
+        missingModelOnly
+          ? 'Configured provider has no model environment variable set.'
+          : INFRA_FRIENDLY_BUSY_MESSAGE
+      ),
+      {
+        code: missingModelOnly ? 'MODEL_CONFIG_INVALID' : 'NO_AI_PROVIDER_CONFIGURED',
+        canRetry: false,
+        requestId,
+      }
     );
   }
 
-  // Max retries defaults to 2 (i.e. up to 3 total attempts: initial + 2 retries) and guards against NaN env values
   const maxRetries = parseBoundedIntEnv(
     params.maxRetries ?? process.env.INFRA_PROVIDER_MAX_RETRIES,
     2,
@@ -868,7 +1296,10 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
   const geminiDecls = enableNativeTools ? getGeminiFunctionDeclarations(pluginPermissions) : [];
   const openAITools = enableNativeTools ? getOpenAIToolDefinitions(pluginPermissions) : [];
 
+  const explicitPref = normalizeProviderPreference(providerPreference);
   const attemptedProviders: string[] = [];
+  let primaryProviderAttempted: ProviderId | undefined;
+  let skippedCooldownProvider: ProviderId | undefined;
   let lastClassifiedError: any = null;
   let primaryTransientError: any = null;
   let lastAuthOrConfigError: any = null;
@@ -896,15 +1327,29 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
 
     const candidate = routing.candidates[cIdx];
     const readiness = isModelHealthyAndReady(candidate);
-    // Only call a cooled-down candidate if there is literally only 1 candidate left
     if (!readiness.ready && cIdx < routing.candidates.length - 1) {
+      if (!skippedCooldownProvider) {
+        skippedCooldownProvider = candidate.provider;
+      }
       continue;
     }
 
-    const fallbackUsed = attemptedProviders.length > 0;
+    if (!primaryProviderAttempted) {
+      primaryProviderAttempted =
+        skippedCooldownProvider ||
+        (explicitPref !== 'auto' && explicitPref !== candidate.provider ? explicitPref : candidate.provider);
+    }
+    const fallbackUsed =
+      attemptedProviders.length > 0 ||
+      Boolean(skippedCooldownProvider && skippedCooldownProvider !== candidate.provider) ||
+      (explicitPref !== 'auto' && explicitPref !== candidate.provider);
     const candidateTag = `${candidate.provider}:${candidate.modelId}`;
     attemptedProviders.push(candidateTag);
-    emitStatusOnce(fallbackUsed ? 'Refining response path' : 'INFRA is thinking...');
+    emitStatusOnce(
+      fallbackUsed
+        ? `Switching to ${getProviderDisplayName(candidate.provider)}`
+        : `${getProviderDisplayName(candidate.provider)} is thinking...`
+    );
 
     const totalAttempts = fallbackUsed ? 1 : maxRetries + 1;
     let emittedTokensFromCandidate = false;
@@ -919,24 +1364,18 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
       markModelRequestStarted(candidate.provider, candidate.modelId);
 
       try {
-        let out: {
-          reply: string;
-          inputTokens: number;
-          outputTokens: number;
-          totalTokens: number;
-          ttftMs: number;
-          toolCallsExecuted: number;
-          sources: Array<{ title: string; url: string }>;
-        };
+        const providerApiKey = candidate.apiKey || resolveProviderApiKeySafe(candidate.provider, uid);
+        let out: UnifiedProviderTurnOutput;
 
         if (candidate.provider === 'gemini') {
-          const ai = getGeminiClient();
+          const ai = getGeminiClient(providerApiKey);
           if (!ai) {
             throw Object.assign(new Error('Gemini client unavailable'), { status: 401 });
           }
-          out = await runGeminiTurn({
+          const gemOut = await runGeminiTurn({
             ai,
             model: candidate.modelId,
+            tier: candidate.tier,
             thinkingLevel: candidate.tier === 'volt' ? ThinkingLevel.MINIMAL : profile.geminiThinking,
             systemInstruction: enforcedSystemInstruction,
             userMessageWithContext,
@@ -957,12 +1396,34 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
             },
             onToolCall,
           });
+          out = { ...gemOut, provider: 'gemini', model: candidate.modelId };
+        } else if (candidate.provider === 'claude') {
+          const claudeOut = await runAnthropicClaudeTurn({
+            apiKey: providerApiKey,
+            baseUrl: candidate.baseUrl,
+            model: candidate.modelId,
+            maxTokens: candidate.maxOutputTokens,
+            systemInstruction: enforcedSystemInstruction,
+            userMessageWithContext,
+            history,
+            attachments,
+            tools: openAITools,
+            timeoutMs: candidate.timeoutMs,
+            abortSignal,
+            onStatus: emitStatusOnce,
+            onChunk: (piece) => {
+              if (piece) emittedTokensFromCandidate = true;
+              onChunk?.(piece);
+            },
+            onToolCall,
+          });
+          out = { ...claudeOut, provider: 'claude', model: candidate.modelId };
         } else {
-          const openai = getOpenAIClient();
+          const openai = getOpenAIClient(providerApiKey, candidate.baseUrl);
           if (!openai) {
-            throw Object.assign(new Error('OpenAI client unavailable'), { status: 401 });
+            throw Object.assign(new Error(`${getProviderDisplayName(candidate.provider)} client unavailable`), { status: 401 });
           }
-          out = await runOpenAITurn({
+          const oaiOut = await runOpenAITurn({
             openai,
             model: candidate.modelId,
             maxTokens: candidate.maxOutputTokens,
@@ -980,6 +1441,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
             },
             onToolCall,
           });
+          out = { ...oaiOut, provider: candidate.provider, model: candidate.modelId };
         }
 
         if (!out.reply || !out.reply.trim()) {
@@ -1019,6 +1481,13 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
           complexity: routing.complexity,
           thinkingLevel: candidate.provider === 'gemini' ? String(profile.geminiThinking) : undefined,
           fallbackUsed,
+          fallbackFrom:
+            fallbackUsed && primaryProviderAttempted && primaryProviderAttempted !== candidate.provider
+              ? primaryProviderAttempted
+              : fallbackUsed && explicitPref !== 'auto' && explicitPref !== candidate.provider
+              ? explicitPref
+              : undefined,
+          suggestedProvider: routing.suggestedProvider,
           attemptedProviders,
           inputTokens: out.inputTokens,
           outputTokens: out.outputTokens,
@@ -1053,12 +1522,10 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
           canRetry: classified.canRetry,
         });
 
-        // If partial output already streamed to user, do not duplicate output or silently switch mid-sentence
         if (emittedTokensFromCandidate || !classified.canRetry || attempt >= totalAttempts - 1) {
           break;
         }
 
-        // Fast fail over on rate-limit 429 (or long Retry-After) if another healthy model is ready immediately
         const hasImmediateBackup = routing.candidates.slice(cIdx + 1).some((b) => isModelHealthyAndReady(b).ready);
         if (
           hasImmediateBackup &&
@@ -1081,7 +1548,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
       markModelFailure(candidate.provider, candidate.modelId, candidateLastFailure.code, {
         retryAfterMs: candidateLastFailure.retryAfterMs,
         statusCode: candidateLastFailure.statusCode,
-        hint: candidateLastFailure.message.replace(/gemini-[a-z0-9.-]+|gpt-[a-z0-9.-]+/gi, 'INFRA'),
+        hint: redactSecrets(candidateLastFailure.message),
       });
     }
   }
@@ -1095,7 +1562,6 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
     })
   );
 
-  // Preserve friendly message for chat UI while exposing machine-readable code cleanly
   const terminalCode =
     lastAuthOrConfigError && attemptedProviders.length === 1
       ? lastAuthOrConfigError.code

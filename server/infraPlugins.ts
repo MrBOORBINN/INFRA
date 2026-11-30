@@ -540,7 +540,7 @@ export async function executeInfraPlugin(
             if (!code.trim() || code.length > 6000) {
               return { ok: false, summaryText: 'safe_code_runner requires JS code between 1 and 6000 chars.', error: 'INVALID_ARGS' };
             }
-            const res = runSandboxedJavaScript(code, 1500);
+            const res = await runSandboxedJavaScript(code, 1500);
             return {
               ok: res.success,
               data: res,

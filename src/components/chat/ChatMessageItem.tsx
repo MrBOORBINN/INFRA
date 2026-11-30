@@ -29,6 +29,7 @@ import { CompactArtifactCard } from '../CompactArtifactCard';
 import { DynamicWidget } from './DynamicWidget';
 import { ChatStatusIndicator } from './ChatStatusIndicator';
 import { ZipExportCard } from './ZipExportCard';
+import { sanitizeExternalHref, sanitizeImageSrc } from '../../utils/safeUrl';
 
 interface ChatMessageItemProps {
   msg: Message;
@@ -129,13 +130,15 @@ const ChatMessageItemBase: React.FC<ChatMessageItemProps> = ({
         {/* Attachments preview inside message */}
         {msg.attachments && msg.attachments.length > 0 && (
           <div className="flex flex-wrap gap-2 mb-3">
-            {msg.attachments.map((att: Attachment, idx: number) => (
+            {msg.attachments.map((att: Attachment, idx: number) => {
+              const safeAttSrc = att.type === 'image' ? sanitizeImageSrc(att.downloadUrl || att.data) : undefined;
+              return (
               <div
                 key={`msg-att-${idx}`}
                 className="flex items-center gap-2 bg-black/40 px-2.5 py-1.5 rounded-lg border border-white/10 text-xs"
               >
-                {att.type === 'image' && att.data ? (
-                  <img src={att.data} alt="uploaded" className="w-8 h-8 object-cover rounded" />
+                {att.type === 'image' && safeAttSrc ? (
+                  <img src={safeAttSrc} alt="uploaded" className="w-8 h-8 object-cover rounded" />
                 ) : (
                   <FileCode size={14} className="text-[#4285f4]" />
                 )}
@@ -143,7 +146,8 @@ const ChatMessageItemBase: React.FC<ChatMessageItemProps> = ({
                   {att.name || 'File'}
                 </span>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -231,15 +235,17 @@ const ChatMessageItemBase: React.FC<ChatMessageItemProps> = ({
             <div className="prose prose-invert prose-sm max-w-none leading-relaxed break-words">
               <Markdown
                 remarkPlugins={[remarkGfm]}
-                urlTransform={(url) => url}
+                urlTransform={(url) => sanitizeExternalHref(url) || sanitizeImageSrc(url) || ''}
                 components={{
                   p({ children }: any) {
                     return <div className="mb-3 leading-relaxed last:mb-0">{children}</div>;
                   },
                   a({ href, children }: any) {
+                    const safeHref = sanitizeExternalHref(href);
+                    if (!safeHref) return <span className="text-[#c4c7c5]">{children}</span>;
                     return (
                       <a
-                        href={href}
+                        href={safeHref}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="text-[#4285f4] underline hover:opacity-80"
@@ -247,6 +253,11 @@ const ChatMessageItemBase: React.FC<ChatMessageItemProps> = ({
                         {children}
                       </a>
                     );
+                  },
+                  img({ src, alt }: any) {
+                    const safeSrc = sanitizeImageSrc(src);
+                    if (!safeSrc) return null;
+                    return <img src={safeSrc} alt={alt || 'Image'} className="max-w-full rounded-xl my-2 border border-white/10" />;
                   },
                   table({ children }: any) {
                     return (
@@ -363,10 +374,13 @@ const ChatMessageItemBase: React.FC<ChatMessageItemProps> = ({
               <span>Web Sources & Grounding</span>
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {msg.sources.map((src, sIdx) => (
+              {msg.sources.map((src, sIdx) => {
+                const safeUrl = sanitizeExternalHref(src.url);
+                if (!safeUrl) return null;
+                return (
                 <a
                   key={`src-${sIdx}`}
-                  href={src.url}
+                  href={safeUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#4285f4]/10 border-[#4285f4]/30 text-[#4285f4] hover:bg-[#4285f4]/20 border text-[11px] transition-colors"
@@ -374,7 +388,8 @@ const ChatMessageItemBase: React.FC<ChatMessageItemProps> = ({
                   <span className="truncate max-w-[200px]">{src.title || src.url}</span>
                   <ExternalLink size={10} className="shrink-0 opacity-70" />
                 </a>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -382,9 +397,17 @@ const ChatMessageItemBase: React.FC<ChatMessageItemProps> = ({
         {/* Assistant Response Footer: Metadata + Regenerate, Copy & Reactions */}
         {msg.role === 'assistant' && msg.content && !isStreaming && (
           <div className="mt-3 pt-2.5 border-t border-white/5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8e918f] select-none">
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              {msg.provider && (
+                <span className="font-mono text-zinc-400 capitalize" title={msg.model || msg.provider}>
+                  {msg.provider}
+                  {msg.model ? ` · ${msg.model}` : ''}
+                  {msg.fallbackUsed && msg.fallbackFrom ? ` (fallback from ${msg.fallbackFrom})` : ''}
+                </span>
+              )}
+
               {msg.generationTimeMs !== undefined && (
-                <span className="flex items-center gap-1 font-mono text-[#4285f4] font-medium" title="Response latency">
+                <span className="flex items-center gap-1 font-mono text-[#4285f4] font-medium tabular-nums" title="Response latency">
                   <Zap size={11} />
                   <span>
                     {msg.generationTimeMs >= 1000

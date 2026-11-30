@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { motion } from 'motion/react';
 import { Sparkles, Mail, Lock, UserPlus, LogIn, ArrowRight, Zap, ExternalLink, AlertTriangle } from 'lucide-react';
 import LiquidBackground from './LiquidBackground';
-import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signInWithPopup } from 'firebase/auth';
+import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signInWithPopup, signInAnonymously } from 'firebase/auth';
 import { auth, googleProvider } from '../firebase';
 
 interface AuthScreenProps {
@@ -18,28 +18,23 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onGuestLogin, externalError }) 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
 
-  const handleGuestSignIn = () => {
+  const handleGuestSignIn = async () => {
     setError('');
     setShowConsoleGuide(false);
     setLoading(true);
     try {
-      const guestId = 'guest_' + Math.random().toString(36).substring(2, 10);
-      const guestData = {
-        uid: guestId,
-        email: 'guest@infra.ai',
-        displayName: 'Guest Explorer',
-        photoURL: '',
-        isAnonymous: true,
-        isGuest: true
-      };
-      try {
-        localStorage.setItem('infra_guest_user', JSON.stringify(guestData));
-      } catch (e) {}
+      try { localStorage.removeItem('infra_guest_user'); } catch {}
+      const cred = await signInAnonymously(auth);
       if (onGuestLogin) {
-        onGuestLogin(guestData);
+        onGuestLogin(cred.user);
       }
     } catch (gErr: any) {
-      setError(gErr?.message || 'Guest access is currently unavailable.');
+      if (gErr?.code === 'auth/operation-not-allowed' || gErr?.code === 'auth/admin-restricted-operation') {
+        setError('Guest (Anonymous) sign-in is disabled in Firebase Console. Please enable Anonymous auth or sign in with Google/Email.');
+        setShowConsoleGuide(true);
+      } else {
+        setError(gErr?.message || 'Guest access is currently unavailable.');
+      }
     } finally {
       setLoading(false);
     }
@@ -211,7 +206,7 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onGuestLogin, externalError }) 
             className="w-full min-h-[50px] py-3 px-4 bg-[#1F1F24] hover:bg-[#2A2A32] border border-white/15 rounded-2xl text-white text-sm font-bold flex items-center justify-center gap-2.5 transition-all cursor-pointer active:scale-98"
           >
             <Zap size={18} className="text-white" />
-            <span>Instant Demo / Guest Access (70 Free Credits)</span>
+            <span>Instant Demo / Guest Access (10 Free Chat Credits)</span>
           </button>
         </div>
 

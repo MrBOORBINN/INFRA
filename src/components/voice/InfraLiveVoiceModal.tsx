@@ -23,7 +23,6 @@ interface InfraLiveVoiceModalProps {
   isOpen: boolean;
   onClose: () => void;
   userDisplayName?: string;
-  guestId?: string;
   strictTeenMode?: boolean;
   onSaveVoiceTranscriptToChat?: (transcript: { user: string; infra: string }[]) => void;
 }
@@ -72,7 +71,6 @@ export const InfraLiveVoiceModal: React.FC<InfraLiveVoiceModalProps> = ({
   isOpen,
   onClose,
   userDisplayName = 'Friend',
-  guestId,
   strictTeenMode = false,
   onSaveVoiceTranscriptToChat,
 }) => {
@@ -225,6 +223,12 @@ export const InfraLiveVoiceModal: React.FC<InfraLiveVoiceModalProps> = ({
 
       if (cancelled) return;
 
+      if (!idToken) {
+        setOrbState('ERROR');
+        setInfraCaption('Sign in required to start Live Voice.');
+        return;
+      }
+
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/api/live-voice`);
       wsRef.current = ws;
@@ -237,8 +241,7 @@ export const InfraLiveVoiceModal: React.FC<InfraLiveVoiceModalProps> = ({
         ws.send(
           JSON.stringify({
             type: 'init',
-            token: idToken || undefined,
-            guestId: guestId || undefined,
+            token: idToken,
             userDisplayName,
             languageMode: languageModeRef.current,
             history: historyRef.current.slice(-12),
@@ -376,7 +379,7 @@ export const InfraLiveVoiceModal: React.FC<InfraLiveVoiceModalProps> = ({
       cancelled = true;
       cleanupMediaAndSocket();
     };
-  }, [isOpen, guestId, userDisplayName, playPcm24Chunk, stopAllPlayback, reconnectTrigger]);
+  }, [isOpen, userDisplayName, playPcm24Chunk, stopAllPlayback, reconnectTrigger]);
 
   const toggleMute = () => {
     const nextMuted = !isMuted;

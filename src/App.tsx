@@ -14,7 +14,8 @@ import {
   ModelType, 
   normalizeClientModelType,
   summarizeContent, 
-  generateChatTitle
+  generateChatTitle,
+  fetchAccountSessionPolicy
 } from './services/infBrainService';
 import { 
   collection, 
@@ -45,7 +46,9 @@ import {
   AgentState,
   UserPreferenceProfile,
   ComposerMode,
-  UserSettings
+  UserSettings,
+  ProviderId,
+  ProviderPreference
 } from './types';
 import { 
   deleteMemory, 
@@ -74,7 +77,7 @@ import { PersonalAssistant } from './types';
 import { initializePersonalAssistant } from './services/paipService';
 import { getUserKnowledgeGraph, queryKnowledgeGraph, formatKnowledgeForContext } from './services/personalBrainService';
 import { PrivateWorkspaceDrawer } from './components/workspace/PrivateWorkspaceDrawer';
-import { InfPirateControlPlane } from './components/owner/InfPirateControlPlane';
+import { OwnerDashboardModal } from './components/owner/OwnerDashboardModal';
 import { InfraLiveVoiceModal } from './components/voice/InfraLiveVoiceModal';
 import { NotificationService } from './services/notificationService';
 import { multiAgentService } from './services/multiAgentService';
@@ -150,7 +153,7 @@ export function sanitizeAttachmentsForFirestore(attachments?: Attachment[]): Att
 }
 
 function isRegisteredFirebaseUser(u: any): boolean {
-  return Boolean(u?.uid && !u?.isGuest && auth.currentUser?.uid === u.uid);
+  return Boolean(u?.uid && !u?.isGuest && !u?.isAnonymous && auth.currentUser?.uid === u.uid);
 }
 
 interface PendingFirestoreSyncOp {
@@ -294,7 +297,13 @@ export function App() {
   const [isUserScrolledUp, setIsUserScrolledUp] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
 
-  const isSystemOwner = user?.email?.toLowerCase().trim() === 'ravimakwana2079@gmail.com';
+  // Server-authoritative ownership & guest isolation (zero hardcoded emails)
+  const [isSystemOwner, setIsSystemOwner] = useState(false);
+  const [isGuestUser, setIsGuestUser] = useState(false);
+  const [providerPreference, setProviderPreference] = useState<ProviderPreference>(
+    () => (getLocalSettings().personalization.provider as ProviderPreference) || 'auto'
+  );
+  const [suggestedProvider, setSuggestedProvider] = useState<ProviderId | null>(null);
   const isRegisteredUser = isRegisteredFirebaseUser(user);
 
   const persistSessionDoc = useCallback(async (sessionId: string, payload: Record<string, any>, merge: boolean = false) => {
@@ -392,10 +401,13 @@ export function App() {
       return;
     }
     try {
-      const idToken = user?.getIdToken ? await user.getIdToken().catch(() => null) : null;
-      const headers: Record<string, string> = {};
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      else if (user?.uid) headers['X-Guest-Id'] = user.uid;
+      const idToken =
+        (await auth.currentUser?.getIdToken().catch(() => null)) ||
+        (user?.getIdToken ? await user.getIdToken().catch(() => null) : null);
+      if (!idToken) return;
+      const headers: Record<string, string> = {
+        'Authorization': `Bearer ${idToken}`,
+      };
       const res = await fetch('/api/credits', { headers });
       if (res.ok) {
         const data = await res.json();
@@ -445,6 +457,9 @@ export function App() {
       const detail = (ev as CustomEvent<UserSettings>).detail;
       if (detail) {
         setSettings(detail);
+        if (detail.personalization?.provider) {
+          setProviderPreference(detail.personalization.provider as ProviderPreference);
+        }
       }
     };
     window.addEventListener('infra-settings-changed', handler);
@@ -546,22 +561,12 @@ export function App() {
     console.info('[Auth] Initializing Firebase auth listener...');
     let mounted = true;
     let authResolved = false;
-    let localGuest: any = null;
-    try {
-      const savedGuest = localStorage.getItem('infra_guest_user');
-      if (savedGuest) {
-        localGuest = JSON.parse(savedGuest);
-        console.info('[Auth] Found local guest user cache:', localGuest?.uid);
-      }
-    } catch (e) {
-      console.warn('[Auth] Failed reading local guest user:', e);
-    }
+    try { localStorage.removeItem('infra_guest_user'); } catch {}
 
     // Fail-safe timeout ensures isAuthChecking never permanently blocks the UI
     const safetyTimer = setTimeout(() => {
       if (mounted && !authResolved) {
         console.warn('[Auth] Auth listener timed out after 5s; releasing loading gate.');
-        if (localGuest) setUser(localGuest);
         setIsAuthChecking(false);
       }
     }, 5000);
@@ -574,40 +579,45 @@ export function App() {
           if (!mounted) return;
           authResolved = true;
           clearTimeout(safetyTimer);
-          const effectiveUser = currentUser || localGuest;
-          console.info('[Auth] Auth state resolved:', effectiveUser ? (effectiveUser.isGuest ? `guest:${effectiveUser.uid}` : `user:${effectiveUser.uid}`) : 'signed-out');
+          const effectiveUser = currentUser;
+          console.info('[Auth] Auth state resolved:', effectiveUser ? (effectiveUser.isAnonymous ? `anon:${effectiveUser.uid}` : `user:${effectiveUser.uid}`) : 'signed-out');
 
           if (currentUser) {
             try {
               const idToken = await currentUser.getIdToken().catch(() => null);
               if (idToken) {
-                const policyRes = await fetch('/api/account/session-policy', {
-                  headers: { Authorization: `Bearer ${idToken}` }
-                }).catch(() => null);
-                if (policyRes && policyRes.status === 403) {
-                  const errData = await policyRes.json().catch(() => ({}));
+                const policyData = await fetchAccountSessionPolicy(idToken);
+                if (policyData.status === 'blocked') {
                   console.warn('[Auth] Session blocked by server age eligibility policy.');
-                  try {
-                    localStorage.removeItem('infra_guest_user');
-                  } catch {}
                   await signOut(auth).catch(() => {});
                   if (mounted) {
                     setUser(null);
-                    setAuthBlockedError(errData?.error || 'Account activation is unavailable due to age eligibility requirements.');
+                    setIsSystemOwner(false);
+                    setIsGuestUser(false);
+                    setAuthBlockedError(policyData.error || 'Account activation is unavailable due to age eligibility requirements.');
                     setIsAuthChecking(false);
                   }
                   return;
                 }
-                if (policyRes && policyRes.ok) {
-                  const policyData = await policyRes.json().catch(() => ({}));
-                  if (mounted) {
-                    setSessionPolicyMode(policyData?.mode === 'teen' ? 'teen' : 'standard');
-                  }
+                if (mounted) {
+                  setSessionPolicyMode(policyData.mode === 'teen' ? 'teen' : 'standard');
+                  setIsSystemOwner(Boolean(policyData.isOwner) && !currentUser.isAnonymous);
+                  setIsGuestUser(Boolean(policyData.isGuest ?? currentUser.isAnonymous));
                 }
+              } else if (mounted) {
+                setIsSystemOwner(false);
+                setIsGuestUser(Boolean(currentUser.isAnonymous));
               }
             } catch (policyErr) {
               console.warn('[Auth] Session policy check non-blocking warning:', policyErr);
+              if (mounted) {
+                setIsSystemOwner(false);
+                setIsGuestUser(Boolean(currentUser.isAnonymous));
+              }
             }
+          } else if (mounted) {
+            setIsSystemOwner(false);
+            setIsGuestUser(false);
           }
 
           if (!mounted) return;
@@ -624,7 +634,7 @@ export function App() {
               .then((nodes) => { if (mounted) setUserKnowledge(nodes); })
               .catch((err) => console.warn('[PersonalBrain] Knowledge load warning:', err));
 
-            if (!effectiveUser.isGuest) {
+            if (!effectiveUser.isAnonymous) {
               syncSettingsWithFirestore(effectiveUser.uid, getLocalSettings())
                 .then((synced) => {
                   if (mounted) setSettings(synced);
@@ -642,7 +652,7 @@ export function App() {
           authResolved = true;
           clearTimeout(safetyTimer);
           if (mounted) {
-            setUser(localGuest || null);
+            setUser(null);
             setIsAuthChecking(false);
           }
         }
@@ -651,7 +661,7 @@ export function App() {
       console.error('[Auth] Failed subscribing to onAuthStateChanged:', initErr);
       clearTimeout(safetyTimer);
       if (mounted) {
-        setUser(localGuest || null);
+        setUser(null);
         setIsAuthChecking(false);
       }
     }
@@ -1204,7 +1214,9 @@ export function App() {
         console.warn("User correction processing:", err);
       });
     }
-    const idToken = isRegisteredFirebaseUser(user) && user?.getIdToken ? await user.getIdToken().catch(() => undefined) : undefined;
+    const idToken =
+      (await auth.currentUser?.getIdToken().catch(() => undefined)) ||
+      (user?.getIdToken ? await user.getIdToken().catch(() => undefined) : undefined);
 
     try {
       let fullContent = '';
@@ -1299,7 +1311,6 @@ export function App() {
 
       const userDataPayload = {
         name: profileData.fullName || user?.displayName || (user?.email ? user.email.split('@')[0] : 'Friend'),
-        email: user?.email || '',
         memories: settings.memory.enabled ? memories.map(m => ({ id: m.id, fact: m.memory, category: m.category })) : [],
         knowledge: userKnowledge,
         customInstructions: effectiveInstructions,
@@ -1307,6 +1318,7 @@ export function App() {
         userPreferences
       };
 
+      setSuggestedProvider(null);
       const stream = getChatResponseStream(
         promptText,
         historyMessages,
@@ -1326,7 +1338,7 @@ export function App() {
           fastAnswers: Boolean(settings.general.fastAnswers),
           webSearchEnabled: isSearchEnabled,
           librarySearchEnabled: isLibrarySearchEnabled,
-          providerPreference: settings.personalization.provider || 'auto',
+          providerPreference: providerPreference || settings.personalization.provider || 'auto',
           allowFallback: settings.personalization.allowFallback !== false,
           personalization: {
             ...settings.personalization,
@@ -1344,6 +1356,8 @@ export function App() {
 
       let activeProvider: string | undefined;
       let activeModel: string | undefined;
+      let activeFallbackUsed = false;
+      let activeFallbackFrom: string | undefined;
       let lastUpdateTime = Date.now();
       let wasAborted = false;
       let receivedError = false;
@@ -1409,8 +1423,21 @@ export function App() {
         } else if (chunk.type === 'provider' || chunk.type === 'meta') {
           activeProvider = chunk.provider || activeProvider;
           activeModel = chunk.model || activeModel;
+          if (chunk.fallbackUsed) activeFallbackUsed = true;
+          if (typeof chunk.fallbackFrom === 'string' && chunk.fallbackFrom) activeFallbackFrom = chunk.fallbackFrom;
+          const nextSuggested = chunk.suggestedProvider as ProviderId | undefined;
+          if (nextSuggested) {
+            setSuggestedProvider(nextSuggested);
+          }
           setMessages(prev =>
-            prev.map(m => m.id === assistantMessageId ? { ...m, provider: activeProvider, model: activeModel } : m)
+            prev.map(m => m.id === assistantMessageId ? {
+              ...m,
+              provider: activeProvider,
+              model: activeModel,
+              fallbackUsed: activeFallbackUsed || m.fallbackUsed,
+              fallbackFrom: activeFallbackFrom || m.fallbackFrom,
+              suggestedProvider: nextSuggested || m.suggestedProvider,
+            } : m)
           );
         } else if (chunk.type === 'text' && chunk.content) {
           fullContent += chunk.content;
@@ -1463,6 +1490,8 @@ export function App() {
           canRetry: isEmptyStreamError,
           provider: activeProvider || m.provider,
           model: activeModel || m.model,
+          fallbackUsed: activeFallbackUsed || m.fallbackUsed,
+          fallbackFrom: activeFallbackFrom || m.fallbackFrom,
           generationTimeMs: genTime
         } : m)
       );
@@ -1676,10 +1705,17 @@ export function App() {
       const entryFile = extMap[language.toLowerCase()] || 'snippet.txt';
       const projectName = currentSessionId ? `infra-export-${String(currentSessionId).slice(-6)}` : 'infra-project';
 
-      const idToken = user?.getIdToken ? await user.getIdToken().catch(() => null) : null;
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      else if (user?.uid) headers['X-Guest-Id'] = user.uid;
+      const idToken =
+        (await auth.currentUser?.getIdToken().catch(() => null)) ||
+        (user?.getIdToken ? await user.getIdToken().catch(() => null) : null);
+      if (!idToken) {
+        showToast('Sign in required to export ZIP archives.', 'error');
+        return;
+      }
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${idToken}`,
+      };
 
       const res = await fetch('/api/export/zip', {
         method: 'POST',
@@ -1950,7 +1986,7 @@ export function App() {
           onOpenTopUp={() => setIsTopUpModalOpen(true)}
           onOpenWorkspace={() => setIsWorkspaceOpen(true)}
           onOpenMasterControl={() => setIsMasterControlOpen(true)}
-          isOwner={isSystemOwner}
+          isOwner={isSystemOwner && !isGuestUser}
           activeAgent={activeAgent}
         />
 
@@ -2139,6 +2175,9 @@ export function App() {
           onOpenLiveVoice={() => setIsLiveVoiceOpen(true)}
           onStop={handleStopGeneration}
           onError={(msg) => showToast(msg, 'error')}
+          providerPreference={providerPreference}
+          setProviderPreference={setProviderPreference}
+          suggestedProvider={suggestedProvider}
         />
       </main>
 
@@ -2198,8 +2237,12 @@ export function App() {
         }}
         userCredits={userCredits}
         onOpenTopUp={() => setIsTopUpModalOpen(true)}
+        isGuest={isGuestUser}
+        onOpenWorkspace={() => {
+          setIsProfileModalOpen(false);
+          setIsWorkspaceOpen(true);
+        }}
         onSignOut={async () => {
-          localStorage.removeItem('infra_guest_user');
           setUser(null);
           await signOut(auth).catch(() => {});
           setIsProfileModalOpen(false);
@@ -2222,20 +2265,20 @@ export function App() {
         user={user}
       />
 
-      {/* INFRA Personal AI Network — Private Workspace Drawer */}
+      {/* INFRA Workspace — File Explorer, DevTools, Git & Agent IDE */}
       {isWorkspaceOpen && user && (
         <PrivateWorkspaceDrawer
           assistant={personalAssistant}
           userId={user.uid}
+          isGuest={isGuestUser}
           onClose={() => setIsWorkspaceOpen(false)}
           onUpdateAssistant={(updated) => setPersonalAssistant(updated)}
         />
       )}
 
-      {/* INF PIRATE Master Intelligence — Owner Control Plane */}
-      {isMasterControlOpen && isSystemOwner && (
-        <InfPirateControlPlane
-          userEmail={user?.email || ''}
+      {/* Owner Operations & Security Telemetry Dashboard (server-verified owner only) */}
+      {isMasterControlOpen && isSystemOwner && !isGuestUser && (
+        <OwnerDashboardModal
           onClose={() => setIsMasterControlOpen(false)}
         />
       )}
@@ -2245,7 +2288,6 @@ export function App() {
         isOpen={isLiveVoiceOpen}
         onClose={() => setIsLiveVoiceOpen(false)}
         userDisplayName={profileData?.fullName}
-        guestId={user?.isGuest ? user.uid : undefined}
         strictTeenMode={sessionPolicyMode === 'teen'}
       />
     </div>

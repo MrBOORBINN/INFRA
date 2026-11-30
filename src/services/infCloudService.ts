@@ -203,12 +203,16 @@ class InfCloudService {
     return InfCloudService.instance;
   }
 
+  private hasRegisteredAccount(): boolean {
+    return Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+  }
+
   private getCurrentUid(): string {
     return auth.currentUser?.uid || 'guest';
   }
 
   private async getAuthHeaders(): Promise<Record<string, string> | null> {
-    if (!auth.currentUser) return null;
+    if (!this.hasRegisteredAccount() || !auth.currentUser) return null;
     try {
       const idToken = await auth.currentUser.getIdToken();
       if (!idToken) return null;
@@ -426,9 +430,9 @@ class InfCloudService {
     const sha256 = await computeSha256Hex(file);
     const mimeType = file.type || 'application/octet-stream';
 
-    // Server-authoritative 350 MB quota reservation for signed-in users BEFORE persisting or transferring
+    // Server-authoritative 350 MB quota reservation for signed-in non-guest users BEFORE persisting or transferring
     let reservationId: string | undefined;
-    if (auth.currentUser) {
+    if (this.hasRegisteredAccount()) {
       if (file.size > MALIK_CLOUD_QUOTA_BYTES) {
         const msg = `File "${file.name}" exceeds the 350 MB Private Cloud storage quota.`;
         await this.recordLog('error', 'upload', msg, file.name);
@@ -474,8 +478,8 @@ class InfCloudService {
     await idbPut(IDB_STORES.FILES_CACHE, cacheEntry).catch(() => {});
     void enforceOfflineCacheLruBudget();
 
-    // Duplicate prevention check (local cache & remote user cloudFiles when authenticated)
-    if (!options?.forceNewVersion && auth.currentUser) {
+    // Duplicate prevention check (local cache & remote user cloudFiles when registered & authenticated)
+    if (!options?.forceNewVersion && this.hasRegisteredAccount()) {
       const existingRemote = await this.findExistingCloudFileBySha(uid, sha256);
       if (existingRemote) {
         if (reservationId) {
@@ -521,9 +525,9 @@ class InfCloudService {
       mimeType,
       type: classifyUploadType(mimeType, file.name),
       sha256,
-      status: !auth.currentUser ? 'completed' : this.isOnline ? 'pending' : 'offline_queued',
-      progress: !auth.currentUser ? 100 : 0,
-      bytesTransferred: !auth.currentUser ? file.size : 0,
+      status: !this.hasRegisteredAccount() ? 'completed' : this.isOnline ? 'pending' : 'offline_queued',
+      progress: !this.hasRegisteredAccount() ? 100 : 0,
+      bytesTransferred: !this.hasRegisteredAccount() ? file.size : 0,
       speedBps: 0,
       retryCount: 0,
       reservationId,
@@ -536,7 +540,7 @@ class InfCloudService {
     this.uploadRecords.set(id, record);
     await idbPut(IDB_STORES.UPLOAD_QUEUE, record).catch(() => {});
 
-    if (!auth.currentUser) {
+    if (!this.hasRegisteredAccount()) {
       await this.recordLog('success', 'offline', `Cached "${file.name}" locally in IndexedDB (guest mode)`, file.name);
       this.notifyListeners();
       return record;
@@ -555,7 +559,7 @@ class InfCloudService {
   }
 
   private async findExistingCloudFileBySha(uid: string, sha256: string): Promise<CloudFileDoc | null> {
-    if (!auth.currentUser || !sha256) return null;
+    if (!this.hasRegisteredAccount() || !sha256) return null;
     try {
       const q = query(
         collection(db, 'cloudFiles'),
@@ -592,7 +596,7 @@ class InfCloudService {
     blob: Blob,
     folderId?: string
   ): Promise<void> {
-    if (!auth.currentUser) return;
+    if (!this.hasRegisteredAccount() || !auth.currentUser) return;
     const uid = auth.currentUser.uid;
     const safeName = sanitizeStorageFileName(record.name);
     const path = `infcloud/${uid}/${record.id}/${safeName}`;
@@ -762,7 +766,7 @@ class InfCloudService {
   }
 
   private async persistCloudFileMetadata(input: Omit<CloudFileDoc, 'updatedAt' | 'createdAt' | 'updatedAtMs'>): Promise<void> {
-    if (!auth.currentUser) return;
+    if (!this.hasRegisteredAccount() || !auth.currentUser) return;
     const docId = input.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
     const path = `cloudFiles/${docId}`;
     const payload = {
@@ -860,7 +864,7 @@ class InfCloudService {
    * Never overwrites a newer cloud file without raising an explicit conflict flag.
    */
   public async drainQueues(): Promise<{ synced: number; conflicts: number }> {
-    if (this.isDraining || !this.isOnline || !auth.currentUser) {
+    if (this.isDraining || !this.isOnline || !this.hasRegisteredAccount() || !auth.currentUser) {
       return { synced: 0, conflicts: 0 };
     }
     this.isDraining = true;
@@ -939,7 +943,7 @@ class InfCloudService {
       updatedAt: Date.now(),
     };
     await idbPut(IDB_STORES.SYNC_QUEUE, mut);
-    if (this.isOnline && auth.currentUser) {
+    if (this.isOnline && this.hasRegisteredAccount()) {
       await this.drainQueues();
     } else {
       await this.requestBackgroundSyncBestEffort();
@@ -972,7 +976,7 @@ class InfCloudService {
       });
     }
 
-    if (auth.currentUser && this.isOnline) {
+    if (this.hasRegisteredAccount() && auth.currentUser && this.isOnline) {
       try {
         const q = query(
           collection(db, 'cloudFiles'),
@@ -1023,7 +1027,7 @@ class InfCloudService {
     };
 
     await idbPut(IDB_STORES.BACKUP_MANIFESTS, record).catch(() => {});
-    if (auth.currentUser && this.isOnline) {
+    if (this.hasRegisteredAccount() && auth.currentUser && this.isOnline) {
       try {
         await setDoc(doc(db, 'cloudBackups', id), {
           ...record,
@@ -1064,7 +1068,7 @@ class InfCloudService {
       trashedAtMs: Date.now(),
     };
     await idbPut(IDB_STORES.TRASH_ITEMS, record).catch(() => {});
-    if (auth.currentUser && this.isOnline) {
+    if (this.hasRegisteredAccount() && auth.currentUser && this.isOnline) {
       try {
         await setDoc(doc(db, 'cloudTrash', trashId), {
           ...record,
@@ -1083,7 +1087,7 @@ class InfCloudService {
     const item = await idbGet<any>(IDB_STORES.TRASH_ITEMS, trashId);
     if (!item) return false;
     await idbDelete(IDB_STORES.TRASH_ITEMS, trashId).catch(() => {});
-    if (auth.currentUser && this.isOnline) {
+    if (this.hasRegisteredAccount() && auth.currentUser && this.isOnline) {
       try {
         await deleteDoc(doc(db, 'cloudTrash', trashId));
       } catch (err) {
@@ -1098,7 +1102,7 @@ class InfCloudService {
    * Restores a prior version snapshot cleanly by incrementing the version counter (non-destructive).
    */
   public async restoreFileVersion(versionSnapshot: FileVersionSnapshot): Promise<void> {
-    if (!auth.currentUser) return;
+    if (!this.hasRegisteredAccount()) return;
     const fileRef = doc(db, 'cloudFiles', versionSnapshot.fileId);
     const snap = await getDoc(fileRef);
     const currentVer = snap.exists() ? Number((snap.data() as CloudFileDoc).version || 1) : versionSnapshot.version;
@@ -1128,8 +1132,8 @@ class InfCloudService {
   public async deleteCloudFile(file: CloudFileDoc): Promise<void> {
     const uid = this.getCurrentUid();
     if (file.storagePath) {
-      if (!auth.currentUser) {
-        throw new Error('Sign in required to delete remote cloud files.');
+      if (!this.hasRegisteredAccount()) {
+        throw new Error('Sign in with a full account required to delete remote cloud files.');
       }
       try {
         await deleteObject(storageRef(storage, file.storagePath));
@@ -1140,7 +1144,7 @@ class InfCloudService {
       }
     }
 
-    if (auth.currentUser) {
+    if (this.hasRegisteredAccount()) {
       try {
         await deleteDoc(doc(db, 'cloudFiles', file.id));
       } catch (err) {
@@ -1170,7 +1174,7 @@ class InfCloudService {
    * Creates a shared folder & manages granular member roles (`viewer` | `editor` | `admin`) via subcollection.
    */
   public async createSharedFolder(name: string): Promise<string | null> {
-    if (!auth.currentUser) return null;
+    if (!this.hasRegisteredAccount() || !auth.currentUser) return null;
     const folderId = makeRecordId('fld');
     try {
       await setDoc(doc(db, 'sharedFolders', folderId), {
@@ -1199,7 +1203,7 @@ class InfCloudService {
     targetUid: string,
     role: 'viewer' | 'editor' | 'admin'
   ): Promise<void> {
-    if (!auth.currentUser) return;
+    if (!this.hasRegisteredAccount() || !auth.currentUser) return;
     const path = `sharedFolders/${folderId}/members/${targetUid}`;
     try {
       await setDoc(doc(db, 'sharedFolders', folderId, 'members', targetUid), {

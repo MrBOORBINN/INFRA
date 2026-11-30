@@ -57,7 +57,7 @@ export function extractAllUrls(text: string, max: number = 3): string[] {
 }
 
 /**
- * Cleans natural language filler around search requests so Brave/Tavily/DuckDuckGo receive crisp search keywords.
+ * Cleans natural language filler around search requests so search backends receive crisp keywords.
  */
 export function cleanSearchQuery(rawQuery: string): string {
   const withoutUrls = (rawQuery || '').replace(/https?:\/\/\S+/gi, ' ').trim();
@@ -69,15 +69,189 @@ export function cleanSearchQuery(rawQuery: string): string {
 }
 
 /**
+ * Pure TypeScript recursive-descent arithmetic & scientific math evaluator.
+ * Evaluates expressions with zero `vm` or `eval` usage.
+ */
+type MathToken =
+  | { type: 'num'; value: number }
+  | { type: 'ident'; value: string }
+  | { type: 'op'; value: string }
+  | { type: 'paren'; value: '(' | ')' };
+
+function tokenizeMath(expr: string): MathToken[] | null {
+  const tokens: MathToken[] = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (/[0-9.]/.test(ch)) {
+      let numStr = '';
+      let dotSeen = false;
+      while (i < expr.length && (/[0-9]/.test(expr[i]) || (expr[i] === '.' && !dotSeen))) {
+        if (expr[i] === '.') dotSeen = true;
+        numStr += expr[i++];
+      }
+      const n = Number(numStr);
+      if (!Number.isFinite(n)) return null;
+      tokens.push({ type: 'num', value: n });
+      continue;
+    }
+    if (/[a-zA-Z]/.test(ch)) {
+      let id = '';
+      while (i < expr.length && /[a-zA-Z0-9]/.test(expr[i])) {
+        id += expr[i++];
+      }
+      tokens.push({ type: 'ident', value: id.toLowerCase() });
+      continue;
+    }
+    if (ch === '(' || ch === ')') {
+      tokens.push({ type: 'paren', value: ch });
+      i++;
+      continue;
+    }
+    if ('+-*/^%'.includes(ch)) {
+      if (ch === '*' && expr[i + 1] === '*') {
+        tokens.push({ type: 'op', value: '^' });
+        i += 2;
+      } else {
+        tokens.push({ type: 'op', value: ch });
+        i++;
+      }
+      continue;
+    }
+    return null;
+  }
+  return tokens;
+}
+
+export function evaluateMathExpressionPureTs(expr: string): number | null {
+  const tokens = tokenizeMath(expr);
+  if (!tokens || tokens.length === 0 || tokens.length > 120) return null;
+
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const consume = () => tokens[pos++];
+
+  const applyFunc = (name: string, arg: number): number | null => {
+    switch (name) {
+      case 'sqrt': return arg >= 0 ? Math.sqrt(arg) : null;
+      case 'cbrt': return Math.cbrt(arg);
+      case 'abs': return Math.abs(arg);
+      case 'sin': return Math.sin(arg);
+      case 'cos': return Math.cos(arg);
+      case 'tan': return Math.tan(arg);
+      case 'log':
+      case 'log10': return arg > 0 ? Math.log10(arg) : null;
+      case 'ln': return arg > 0 ? Math.log(arg) : null;
+      case 'round': return Math.round(arg);
+      case 'floor': return Math.floor(arg);
+      case 'ceil': return Math.ceil(arg);
+      default: return null;
+    }
+  };
+
+  function parseExpression(): number | null {
+    let left = parseTerm();
+    if (left === null) return null;
+    while (peek()?.type === 'op' && (peek()!.value === '+' || peek()!.value === '-')) {
+      const op = (consume() as { type: 'op'; value: string }).value;
+      const right = parseTerm();
+      if (right === null) return null;
+      left = op === '+' ? left + right : left - right;
+    }
+    return left;
+  }
+
+  function parseTerm(): number | null {
+    let left = parsePower();
+    if (left === null) return null;
+    while (peek()?.type === 'op' && (peek()!.value === '*' || peek()!.value === '/' || peek()!.value === '%')) {
+      const op = (consume() as { type: 'op'; value: string }).value;
+      const right = parsePower();
+      if (right === null) return null;
+      if (op === '*') left = left * right;
+      else if (op === '/') {
+        if (right === 0) return null;
+        left = left / right;
+      } else {
+        if (right === 0) return null;
+        left = left % right;
+      }
+    }
+    return left;
+  }
+
+  function parsePower(): number | null {
+    const base = parseUnary();
+    if (base === null) return null;
+    if (peek()?.type === 'op' && peek()!.value === '^') {
+      consume();
+      const exp = parsePower();
+      if (exp === null) return null;
+      return Math.pow(base, exp);
+    }
+    return base;
+  }
+
+  function parseUnary(): number | null {
+    if (peek()?.type === 'op' && (peek()!.value === '+' || peek()!.value === '-')) {
+      const op = (consume() as { type: 'op'; value: string }).value;
+      const val = parseUnary();
+      if (val === null) return null;
+      return op === '-' ? -val : val;
+    }
+    return parsePrimary();
+  }
+
+  function parsePrimary(): number | null {
+    const tok = peek();
+    if (!tok) return null;
+    if (tok.type === 'num') {
+      consume();
+      return tok.value;
+    }
+    if (tok.type === 'ident') {
+      consume();
+      if (tok.value === 'pi') return Math.PI;
+      if (tok.value === 'e') return Math.E;
+      if (peek()?.type === 'paren' && peek()!.value === '(') {
+        consume();
+        const inner = parseExpression();
+        if (inner === null) return null;
+        const close = consume();
+        if (!close || close.type !== 'paren' || close.value !== ')') return null;
+        return applyFunc(tok.value, inner);
+      }
+      return null;
+    }
+    if (tok.type === 'paren' && tok.value === '(') {
+      consume();
+      const inner = parseExpression();
+      if (inner === null) return null;
+      const close = consume();
+      if (!close || close.type !== 'paren' || close.value !== ')') return null;
+      return inner;
+    }
+    return null;
+  }
+
+  const out = parseExpression();
+  if (out === null || pos !== tokens.length || !Number.isFinite(out)) return null;
+  return out;
+}
+
+/**
  * Evaluates deterministic math expressions, percentages, and standard unit conversions cleanly in backend code.
- * Guarantees zero arithmetic hallucinations regardless of underlying LLM size.
  */
 export function evaluateDeterministicMath(prompt: string): Array<{ label: string; expression: string; result: string }> {
   const results: Array<{ label: string; expression: string; result: string }> = [];
   const text = (prompt || '').trim();
   if (!text || text.length > 500) return results;
 
-  // 1. Unit conversions (deterministic constants only — currency stays out so live exchange rates go to web search)
+  // 1. Unit conversions
   const unitMatch = text.match(
     /\b(-?\d+(?:\.\d+)?)\s*(km|kilometers?|kilometres?|mi|miles?|m|meters?|cm|inch|inches|ft|feet|kg|kilograms?|g|grams?|lb|lbs|pounds?|c|celsius|f|fahrenheit|gb|mb|tb|kb|hours?|hrs?|minutes?|mins?|seconds?|secs?)\s+(?:to|in|into)\s+(km|kilometers?|kilometres?|mi|miles?|m|meters?|cm|inch|inches|ft|feet|kg|kilograms?|g|grams?|lb|lbs|pounds?|c|celsius|f|fahrenheit|gb|mb|tb|kb|hours?|hrs?|minutes?|mins?|seconds?|secs?)\b/i
   );
@@ -137,7 +311,7 @@ export function evaluateDeterministicMath(prompt: string): Array<{ label: string
     }
   }
 
-  // 2. Percentage queries: e.g., "18% of 4500", "25 percent of 840"
+  // 2. Percentage queries
   const pctMatch = text.match(/\b(\d+(?:\.\d+)?)\s*(?:%|percent(?:age)?)\s+of\s+(\d+(?:,\d{3})*(?:\.\d+)?)\b/i);
   if (pctMatch) {
     const pct = Number(pctMatch[1]);
@@ -153,8 +327,7 @@ export function evaluateDeterministicMath(prompt: string): Array<{ label: string
     }
   }
 
-  // 3. Direct arithmetic / scientific expressions: e.g. "234 * 567", "(12 + 8) * 5 / 2", "sqrt(144) + 2^5"
-  // Avoid triggering on URLs, dates (2026-11-19), versions (1.2.0), or IP addresses
+  // 3. Direct arithmetic / scientific expressions evaluated purely in TypeScript
   const sanitizedForExpr = text
     .replace(/https?:\/\/\S+/gi, ' ')
     .replace(/\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b/g, ' ')
@@ -164,60 +337,25 @@ export function evaluateDeterministicMath(prompt: string): Array<{ label: string
     .replace(/(\d),(?=\d{3}\b)/g, '$1');
 
   const candidateMatches = sanitizedForExpr.match(
-    /(?:(?:sqrt|cbrt|abs|sin|cos|tan|log|ln|round|floor|ceil)\s*\([^()]+\)|(?:\(?\s*-?\d+(?:\.\d+)?\s*(?:[+\-*/^%]\s*\(?\s*-?\d+(?:\.\d+)?\s*\)?)+))/gi
+    /(?:(?:sqrt|cbrt|abs|sin|cos|tan|log10|log|ln|round|floor|ceil)\s*\([^()]+\)(?:\s*[+\-*/^%]\s*(?:\(?\s*-?\d+(?:\.\d+)?\s*\)?|[a-z]+\([^()]+\)))*|(?:\(?\s*-?\d+(?:\.\d+)?\s*(?:[+\-*/^%]\s*\(?\s*-?\d+(?:\.\d+)?\s*\)?)+))/gi
   );
 
   if (candidateMatches) {
     for (const rawCandidate of candidateMatches.slice(0, 3)) {
       const expr = rawCandidate.trim();
-      if (!/[+\-*/^%]|\b(?:sqrt|cbrt|abs|sin|cos|tan|log|ln)\b/i.test(expr)) continue;
+      if (!/[+\-*/^%]|\b(?:sqrt|cbrt|abs|sin|cos|tan|log10|log|ln)\b/i.test(expr)) continue;
       if (!/\d/.test(expr)) continue;
-      // Strict whitelist of safe math characters & functions before sandboxed JS evaluation
-      const jsExpr = expr
-        .replace(/\^/g, '**')
-        .replace(/\bpi\b/gi, 'Math.PI')
-        .replace(/\bsqrt\s*\(/gi, 'Math.sqrt(')
-        .replace(/\bcbrt\s*\(/gi, 'Math.cbrt(')
-        .replace(/\babs\s*\(/gi, 'Math.abs(')
-        .replace(/\bsin\s*\(/gi, 'Math.sin(')
-        .replace(/\bcos\s*\(/gi, 'Math.cos(')
-        .replace(/\btan\s*\(/gi, 'Math.tan(')
-        .replace(/\blog10\s*\(/gi, 'Math.log10(')
-        .replace(/\blog\s*\(/gi, 'Math.log10(')
-        .replace(/\bln\s*\(/gi, 'Math.log(')
-        .replace(/\bround\s*\(/gi, 'Math.round(')
-        .replace(/\bfloor\s*\(/gi, 'Math.floor(')
-        .replace(/\bceil\s*\(/gi, 'Math.ceil(');
 
-      if (!/^[0-9+\-*/%().\sMathPIsqrtcbabsincoantlgfed_]+$/.test(jsExpr)) continue;
-      // Verify parentheses are balanced
-      let depth = 0;
-      let balanced = true;
-      for (const ch of jsExpr) {
-        if (ch === '(') depth++;
-        else if (ch === ')') {
-          depth--;
-          if (depth < 0) {
-            balanced = false;
-            break;
-          }
-        }
-      }
-      if (!balanced || depth !== 0) continue;
-
-      const evalRes = runSandboxedJavaScript(`return (${jsExpr});`, 500);
-      if (evalRes.success && evalRes.result !== undefined) {
-        const num = Number(evalRes.result);
-        if (Number.isFinite(num)) {
-          const pretty = Number.isInteger(num)
-            ? String(num)
-            : Number(num.toPrecision(12)).toString();
-          results.push({
-            label: 'Arithmetic Evaluation',
-            expression: expr,
-            result: pretty,
-          });
-        }
+      const num = evaluateMathExpressionPureTs(expr);
+      if (num !== null && Number.isFinite(num)) {
+        const pretty = Number.isInteger(num)
+          ? String(num)
+          : Number(num.toPrecision(12)).toString();
+        results.push({
+          label: 'Arithmetic Evaluation',
+          expression: expr,
+          result: pretty,
+        });
       }
     }
   }
@@ -226,7 +364,31 @@ export function evaluateDeterministicMath(prompt: string): Array<{ label: string
 }
 
 /**
- * Analyzes user message intent, language, Hinglish nuances, multi-step planning, math, and optional JS verification.
+ * Runs Worker-sandboxed JS verification asynchronously when requested on ```js code blocks.
+ */
+export async function runAgentSandboxCodeCheck(
+  prompt: string
+): Promise<AgentIntentAnalysis['sandboxCodeCheck']> {
+  const trimmed = (prompt || '').trim();
+  if (!/\b(run this|verify output|what does this output|what is the output|execute this|test this code)\b/i.test(trimmed)) {
+    return null;
+  }
+  const codeBlockMatch = /```(?:js|javascript)\s*\n([\s\S]*?)```/i.exec(trimmed);
+  if (!codeBlockMatch || !codeBlockMatch[1]) return null;
+  const code = codeBlockMatch[1].trim();
+  if (code.length === 0 || code.length > 4000) return null;
+
+  const res = await runSandboxedJavaScript(code, 1000);
+  return {
+    code,
+    stdout: res.logs.join('\n'),
+    result: res.result || '',
+    error: res.error,
+  };
+}
+
+/**
+ * Synchronous intent, language, Hinglish, and deterministic math classifier.
  */
 export function analyzeAgentIntent(
   prompt: string,
@@ -260,10 +422,7 @@ export function analyzeAgentIntent(
       '[Language Note: User wrote in Hinglish (Romanized Hindi + English). Common vocabulary cues: "muje/mujhe"=I/to me, "banana/banao/banani"=build/create/make, "karna/karo"=do, "kaise"=how, "kya"=what, "kyu/kyon"=why, "chahiye"=want/need, "batao/samjhao"=tell/explain, "nahi"=no/not, "haan"=yes, "aaj"=today. Understand the real intent naturally without misreading words literally as English.]';
   }
 
-  const isPureGreeting =
-    !options?.hasAttachments &&
-    PURE_GREETING_RE.test(trimmed);
-
+  const isPureGreeting = !options?.hasAttachments && PURE_GREETING_RE.test(trimmed);
   const urls = extractAllUrls(trimmed, 3);
   const isComparison = /\b(compare|comparison|vs\.?|versus|difference between|pros and cons|which is better)\b/i.test(trimmed);
   const isCodingOrDebug =
@@ -279,24 +438,6 @@ export function analyzeAgentIntent(
 
   const mathExpressions = evaluateDeterministicMath(trimmed);
 
-  // Run JS code verification ONLY when the user supplies a ```js / ```javascript block AND asks to run/verify/trace output
-  let sandboxCodeCheck: AgentIntentAnalysis['sandboxCodeCheck'] = null;
-  if (/\b(run this|verify output|what does this output|what is the output|execute this|test this code)\b/i.test(trimmed)) {
-    const codeBlockMatch = /```(?:js|javascript)\s*\n([\s\S]*?)```/i.exec(trimmed);
-    if (codeBlockMatch && codeBlockMatch[1]) {
-      const code = codeBlockMatch[1].trim();
-      if (code.length > 0 && code.length <= 4000) {
-        const res = runSandboxedJavaScript(code, 1000);
-        sandboxCodeCheck = {
-          code,
-          stdout: res.logs.join('\n'),
-          result: res.result || '',
-          error: res.error,
-        };
-      }
-    }
-  }
-
   return {
     normalizedPrompt: trimmed,
     language,
@@ -309,14 +450,10 @@ export function analyzeAgentIntent(
     needsDeepResearch: options?.composerMode === 'deep_research' || (isComparison && Boolean(options?.needsWebSearch)),
     urls,
     mathExpressions,
-    sandboxCodeCheck,
+    sandboxCodeCheck: null,
   };
 }
 
-/**
- * Pure-Node PDF text extraction helper using zlib FlateDecode stream inflation
- * and PDF Tj/TJ text operator parsing. Detects encrypted or scanned image PDFs cleanly.
- */
 export function extractTextFromPdfBuffer(buf: Buffer): { text: string; isLikelyScannedOrEncrypted: boolean } {
   if (!buf || buf.length < 8) {
     return { text: '', isLikelyScannedOrEncrypted: true };
@@ -332,10 +469,8 @@ export function extractTextFromPdfBuffer(buf: Buffer): { text: string; isLikelyS
   const chunks: string[] = [];
 
   const extractPdfTextOperators = (content: string) => {
-    // Match BT ... ET text blocks first if present, otherwise inspect whole stream
     const blocks = content.match(/BT[\s\S]*?ET/g) || [content];
     for (const block of blocks) {
-      // Literal strings inside (...) followed by Tj or ' or inside [...] TJ
       const litMatches = block.matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g);
       let lineBuf = '';
       for (const m of litMatches) {
@@ -347,7 +482,6 @@ export function extractTextFromPdfBuffer(buf: Buffer): { text: string; isLikelyS
           .replace(/\\\)/g, ')')
           .replace(/\\\\/g, '\\')
           .replace(/\\([0-7]{1,3})/g, (_all, oct) => String.fromCharCode(parseInt(oct, 8)));
-        // Strip non-printable binary bytes
         decoded = decoded.replace(/[^\x09\x0A\x20-\x7E\u00A0-\uFFFF]/g, '');
         if (decoded) {
           lineBuf += decoded;
@@ -359,7 +493,6 @@ export function extractTextFromPdfBuffer(buf: Buffer): { text: string; isLikelyS
     }
   };
 
-  // Decompress FlateDecode streams
   const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
   let streamMatch: RegExpExecArray | null;
   let processedStreams = 0;
@@ -373,7 +506,6 @@ export function extractTextFromPdfBuffer(buf: Buffer): { text: string; isLikelyS
         extractPdfTextOperators(decodedStr);
       }
     } catch {
-      // Uncompressed or non-FlateDecode stream — inspect plain text operators safely
       const plain = rawStream.toString('latin1');
       if (plain.includes('BT') && (plain.includes('Tj') || plain.includes('TJ'))) {
         extractPdfTextOperators(plain);
@@ -381,7 +513,6 @@ export function extractTextFromPdfBuffer(buf: Buffer): { text: string; isLikelyS
     }
   }
 
-  // Fallback for uncompressed PDFs without stream markers matched
   if (chunks.length === 0 && rawLatin.includes('BT')) {
     extractPdfTextOperators(rawLatin);
   }
@@ -392,7 +523,6 @@ export function extractTextFromPdfBuffer(buf: Buffer): { text: string; isLikelyS
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  // Heuristic: verify recovered text contains meaningful alphanumeric words, not binary garbage
   const alphaWords = combined.match(/[A-Za-z0-9\u0900-\u097F\u0A80-\u0AFF]{2,}/g) || [];
   if (combined.length < 15 || alphaWords.length < 3) {
     return { text: '', isLikelyScannedOrEncrypted: true };
@@ -400,16 +530,11 @@ export function extractTextFromPdfBuffer(buf: Buffer): { text: string; isLikelyS
   return { text: combined, isLikelyScannedOrEncrypted: false };
 }
 
-/**
- * Generates concise, accurate summary statistics for structured CSV / JSON datasets
- * so models do not miscount rows, totals, averages, or min/max values.
- */
 export function buildStructuredDataSummary(fileName: string, rawText: string): string {
   const lower = fileName.toLowerCase();
   const trimmed = rawText.trim();
   if (!trimmed) return '';
 
-  // 1. JSON inspection
   if (lower.endsWith('.json') || (trimmed.startsWith('{') || trimmed.startsWith('['))) {
     try {
       const parsed = JSON.parse(trimmed);
@@ -423,12 +548,9 @@ export function buildStructuredDataSummary(fileName: string, rawText: string): s
         const keys = Object.keys(parsed).slice(0, 25);
         return `[JSON Object Summary for ${fileName}: ${keys.length} top-level keys (${keys.join(', ')})]`;
       }
-    } catch {
-      // Fall through to raw text
-    }
+    } catch {}
   }
 
-  // 2. CSV / TSV inspection
   if (lower.endsWith('.csv') || lower.endsWith('.tsv')) {
     const sep = lower.endsWith('.tsv') ? '\t' : ',';
     const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
@@ -469,9 +591,6 @@ export function buildStructuredDataSummary(fileName: string, rawText: string): s
   return '';
 }
 
-/**
- * Selects the highest-relevance excerpts from large uploaded documents while keeping the opening intro intact.
- */
 export function selectRelevantDocChunks(text: string, query: string, maxChars: number = 9000): string {
   const clean = text.trim();
   if (clean.length <= maxChars) return clean;
@@ -516,10 +635,6 @@ export function selectRelevantDocChunks(text: string, query: string, maxChars: n
   return `${intro}\n\n[... relevant document sections ...]\n\n${middle}`.slice(0, maxChars);
 }
 
-/**
- * Processes uploaded attachments from `att.content ?? att.data`, extracts PDF & structured CSV/JSON stats,
- * sanitizes prompt-injection payloads, and retains raw PDF base64 for multimodal Gemini models when needed.
- */
 export function processDocumentAttachments(
   attList: any[],
   query: string
@@ -583,7 +698,6 @@ export function processDocumentAttachments(
           warnings.push(`Could not parse PDF "${fileName}": ${err?.message || 'Invalid PDF encoding'}`);
         }
       } else {
-        // Plain text fallback if pre-extracted
         const safeText = selectRelevantDocChunks(sanitizeUntrustedContext(rawPayload), query, 9000);
         docContexts.push(`[Uploaded PDF: ${fileName}]\n${safeText}`);
       }
@@ -630,9 +744,6 @@ export function processDocumentAttachments(
 
 export { fetchSafeWebPage, type SafeFetchedWebPage } from './webResearch';
 
-/**
- * Formats verified backend tool results into clean, compact blocks for the synthesis LLM turn.
- */
 export function buildVerifiedToolContextBlock(intent: AgentIntentAnalysis, warnings: string[]): string {
   const blocks: string[] = [];
 

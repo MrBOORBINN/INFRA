@@ -103,7 +103,7 @@ const CloudConsole: React.FC<CloudConsoleProps> = ({ isOpen, onClose }) => {
             <div>
               <h2 className="text-xl font-bold text-white tracking-tight">INFRA Cloud Console</h2>
               <p className="text-xs text-white/40 font-mono">
-                v3.2.0-stable // {isOnline ? 'ACTIVE_SESSION' : 'OFFLINE_QUEUE_ACTIVE'}
+                {isOnline ? 'ACTIVE_SESSION' : 'OFFLINE_QUEUE_ACTIVE'}
               </p>
             </div>
           </div>
@@ -192,7 +192,7 @@ const CloudConsole: React.FC<CloudConsoleProps> = ({ isOpen, onClose }) => {
         <div className="p-4 bg-black border-t border-white/5 flex items-center justify-between">
           <div className="flex items-center gap-4">
             <div className="flex items-center gap-2">
-              <div className={cn("w-2 h-2 rounded-full", isOnline ? "bg-green-500 animate-pulse" : "bg-yellow-500")} />
+              <div className={cn("w-2 h-2 rounded-full", isOnline ? "bg-green-500" : "bg-yellow-500")} />
               <span className="text-[10px] font-mono text-white/40 uppercase">
                 Cloud Sync: {snapshot?.activeUploadsCount ? 'Transferring' : isOnline ? 'Active' : 'Queued Offline'}
               </span>
@@ -200,7 +200,7 @@ const CloudConsole: React.FC<CloudConsoleProps> = ({ isOpen, onClose }) => {
             <div className="h-3 w-px bg-white/10" />
             <span className="text-[10px] font-mono text-white/40 uppercase">Uptime: {uptimeStr}</span>
           </div>
-          <span className="text-[10px] font-mono text-white/20">INFRA_OS // PRODUCTION_READY</span>
+          <span className="text-[10px] font-mono text-white/20">Private Storage</span>
         </div>
       </div>
     </motion.div>

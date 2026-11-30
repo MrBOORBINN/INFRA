@@ -1,4 +1,4 @@
-import { performLiveWebSearch } from './webResearch';
+import { performLiveWebSearch, validatePublicUrl } from './webResearch';
 
 export interface YouTubeResearchResult {
   ok: boolean;
@@ -81,9 +81,16 @@ async function fetchPublicYouTubeTranscript(videoId: string): Promise<string | n
     const preferred =
       tracks.find((t) => typeof t?.languageCode === 'string' && t.languageCode.startsWith('en') && t.baseUrl) ||
       tracks.find((t) => t?.baseUrl);
-    if (!preferred?.baseUrl) return null;
+    if (!preferred?.baseUrl || typeof preferred.baseUrl !== 'string') return null;
 
-    const capRes = await fetch(preferred.baseUrl, { signal: AbortSignal.timeout(4000) });
+    const urlCheck = validatePublicUrl(preferred.baseUrl);
+    if (urlCheck.ok === false) return null;
+    const capHost = urlCheck.url.hostname.toLowerCase();
+    if (!(capHost === 'youtube.com' || capHost.endsWith('.youtube.com') || capHost.endsWith('.googlevideo.com'))) {
+      return null;
+    }
+
+    const capRes = await fetch(urlCheck.url.toString(), { signal: AbortSignal.timeout(4000) });
     if (!capRes.ok) return null;
     const xml = await capRes.text();
     const lines = Array.from(xml.matchAll(/<text[^>]*>([\s\S]*?)<\/text>/g))

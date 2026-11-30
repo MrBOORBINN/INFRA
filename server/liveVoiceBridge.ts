@@ -38,7 +38,7 @@ export function buildLiveVoiceInstructions(
     `You are INFRA, a real-time conversational AI voice assistant speaking with ${userDisplayName || "the user"}.`,
     `Voice style: Warm, concise, natural, emotionally intelligent, and direct (typically 1-3 spoken sentences unless detailed explanation is requested). Never read markdown symbols aloud.`,
     `Language support: ${langDirective}`,
-    `Owner identity rule: If asked who created or owns you, reply "Duckeyy/Ravi created me to make users' lives easy."`,
+    `Identity rule: Represent INFRA transparently without inventing unverified attribution claims.`,
   ].join("\n");
 
   if (agePolicy.teenSafetyMode) {
@@ -111,7 +111,7 @@ export class LiveVoiceBridge {
   }
 
   public async start(): Promise<void> {
-    const geminiApiKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || "").trim();
+    const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
     const openaiApiKey = (process.env.OPENAI_API_KEY || "").trim();
 
     if (!geminiApiKey && !openaiApiKey) {
@@ -151,14 +151,21 @@ export class LiveVoiceBridge {
       this.history
     );
 
-    // @google/genai >= 3.x defaults to apiVersion 'v1', whereas BidiGenerateContent Live API
-    // requires 'v1beta' or 'v1alpha' (returning HTTP 404 on 'v1').
-    const attempts: Array<{ model: string; apiVersion: "v1beta" | "v1alpha" }> = [
-      { model: "gemini-3.8-live", apiVersion: "v1beta" },
-      { model: "gemini-3.8-live", apiVersion: "v1alpha" },
-      { model: "gemini-2.5-flash-native-audio-preview-12-2025", apiVersion: "v1beta" },
-      { model: "gemini-2.5-flash-native-audio-preview-09-2025", apiVersion: "v1alpha" },
-    ];
+    const primaryVoiceModel = (process.env.GEMINI_VOICE_MODEL || "").trim();
+    const fallbackVoiceModel = (process.env.GEMINI_VOICE_FALLBACK_MODEL || "").trim();
+    const attempts: Array<{ model: string; apiVersion: "v1beta" | "v1alpha" }> = [];
+    if (primaryVoiceModel) {
+      attempts.push({ model: primaryVoiceModel, apiVersion: "v1beta" });
+      attempts.push({ model: primaryVoiceModel, apiVersion: "v1alpha" });
+    }
+    if (fallbackVoiceModel && fallbackVoiceModel !== primaryVoiceModel) {
+      attempts.push({ model: fallbackVoiceModel, apiVersion: "v1beta" });
+      attempts.push({ model: fallbackVoiceModel, apiVersion: "v1alpha" });
+    }
+    if (attempts.length === 0) {
+      console.warn("[LiveVoice] GEMINI_VOICE_MODEL is not configured; skipping Gemini Live connection.");
+      return false;
+    }
 
     for (const attempt of attempts) {
       if (this.isClosed) return false;
@@ -343,10 +350,15 @@ export class LiveVoiceBridge {
     this.connectingFallback = true;
     this.switchedToFallback = true;
 
-    const modelsToTry = [
-      { model: "gpt-realtime", betaHeader: false },
-      { model: "gpt-4o-realtime-preview", betaHeader: true },
-    ];
+    const openaiVoicePrimary = (process.env.OPENAI_VOICE_MODEL || "").trim();
+    const openaiVoiceFallback = (process.env.OPENAI_VOICE_FALLBACK_MODEL || "").trim();
+    const modelsToTry: Array<{ model: string; betaHeader: boolean }> = [];
+    if (openaiVoicePrimary) {
+      modelsToTry.push({ model: openaiVoicePrimary, betaHeader: false });
+    }
+    if (openaiVoiceFallback && openaiVoiceFallback !== openaiVoicePrimary) {
+      modelsToTry.push({ model: openaiVoiceFallback, betaHeader: true });
+    }
 
     for (const candidate of modelsToTry) {
       if (this.isClosed) return;
@@ -420,6 +432,7 @@ export class LiveVoiceBridge {
             this.history
           );
 
+          const transcribeModel = (process.env.OPENAI_VOICE_TRANSCRIBE_MODEL || "").trim();
           const sessionPayload = useBetaHeader
             ? {
                 modalities: ["audio", "text"],
@@ -427,7 +440,7 @@ export class LiveVoiceBridge {
                 voice: "alloy",
                 input_audio_format: "pcm16",
                 output_audio_format: "pcm16",
-                input_audio_transcription: { model: "whisper-1" },
+                ...(transcribeModel ? { input_audio_transcription: { model: transcribeModel } } : {}),
                 turn_detection: {
                   type: "server_vad",
                   threshold: 0.5,
@@ -443,7 +456,7 @@ export class LiveVoiceBridge {
                 audio: {
                   input: {
                     format: { type: "audio/pcm", rate: 24000 },
-                    transcription: { model: "gpt-4o-mini-transcribe" },
+                    ...(transcribeModel ? { transcription: { model: transcribeModel } } : {}),
                     turn_detection: {
                       type: "server_vad",
                       threshold: 0.5,

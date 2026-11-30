@@ -165,7 +165,7 @@ export const CodePreviewModal: React.FC<CodePreviewModalProps> = ({
                 ref={iframeRef}
                 title="Code Runner Sandbox"
                 srcDoc={sandboxHtml}
-                sandbox="allow-scripts allow-modals allow-pointer-lock allow-same-origin"
+                sandbox="allow-scripts allow-modals allow-pointer-lock"
                 className="w-full h-full border-none"
               />
             </div>

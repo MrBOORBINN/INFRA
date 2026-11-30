@@ -44,6 +44,10 @@ export class TaskService {
       this.listeners.delete(userId);
     }
 
+    if (!userId || !auth.currentUser || auth.currentUser.isAnonymous || auth.currentUser.uid !== userId) {
+      return () => {};
+    }
+
     try {
       const tasksRef = collection(db, 'users', userId, 'tasks');
       const q = query(tasksRef, orderBy('updatedAt', 'desc'), limit(50));
@@ -186,39 +190,41 @@ export class TaskService {
     this.tasksCache.set(taskId, newTask);
     this.notifySubscribers();
 
-    // 2. Dispatch to server backend for execution with AbortController registration
-    try {
-      const idToken = await user?.getIdToken();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-      await fetch('/api/tasks', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          taskId,
-          title: params.title,
-          conversationId: params.conversationId,
-          conversationTitle: params.conversationTitle,
-          attachedFiles: params.attachedFiles,
-          taskType: params.taskType,
-          payload: params.payload
-        })
-      });
-    } catch (err) {
-      console.warn("[TaskService] Server dispatch error:", err);
-    }
-
-    // 3. Persist to Firestore if user authenticated
-    if (user && db) {
+    // 2. Dispatch to server backend for execution if registered (non-guest) user
+    if (user && !user.isAnonymous) {
       try {
-        const taskDocRef = doc(db, 'users', userId, 'tasks', taskId);
-        await setDoc(taskDocRef, {
-          ...newTask,
-          updatedAt: serverTimestamp()
-        }, { merge: true });
-      } catch (fsErr) {
-        console.warn("[TaskService] Firestore task save note:", fsErr);
+        const idToken = await user.getIdToken();
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+
+        await fetch('/api/tasks', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            taskId,
+            title: params.title,
+            conversationId: params.conversationId,
+            conversationTitle: params.conversationTitle,
+            attachedFiles: params.attachedFiles,
+            taskType: params.taskType,
+            payload: params.payload
+          })
+        });
+      } catch (err) {
+        console.warn("[TaskService] Server dispatch error:", err);
+      }
+
+      // 3. Persist to Firestore only for non-anonymous registered accounts
+      if (db) {
+        try {
+          const taskDocRef = doc(db, 'users', userId, 'tasks', taskId);
+          await setDoc(taskDocRef, {
+            ...newTask,
+            updatedAt: serverTimestamp()
+          }, { merge: true });
+        } catch (fsErr) {
+          console.warn("[TaskService] Firestore task save note:", fsErr);
+        }
       }
     }
 
@@ -251,32 +257,33 @@ export class TaskService {
     this.tasksCache.set(taskId, updatedTask);
     this.notifySubscribers();
 
-    // 2. Trigger server-side cancellation (aborts running worker)
-    try {
-      const idToken = await auth.currentUser?.getIdToken();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-      await fetch(`/api/tasks/${taskId}/cancel`, {
-        method: 'POST',
-        headers
-      });
-    } catch (err) {
-      console.warn("[TaskService] Server cancellation note:", err);
-    }
-
-    // 3. Update Firestore
+    // 2. Trigger server-side cancellation & Firestore update for registered users
     const user = auth.currentUser;
-    if (user && db) {
+    if (user && !user.isAnonymous) {
       try {
-        const taskDocRef = doc(db, 'users', user.uid, 'tasks', taskId);
-        await updateDoc(taskDocRef, {
-          status: 'cancelled',
-          updatedAt: serverTimestamp(),
-          logs: updatedTask.logs
+        const idToken = await user.getIdToken();
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+
+        await fetch(`/api/tasks/${taskId}/cancel`, {
+          method: 'POST',
+          headers
         });
-      } catch (fsErr) {
-        console.warn("[TaskService] Firestore cancel update note:", fsErr);
+      } catch (err) {
+        console.warn("[TaskService] Server cancellation note:", err);
+      }
+
+      if (db) {
+        try {
+          const taskDocRef = doc(db, 'users', user.uid, 'tasks', taskId);
+          await updateDoc(taskDocRef, {
+            status: 'cancelled',
+            updatedAt: serverTimestamp(),
+            logs: updatedTask.logs
+          });
+        } catch (fsErr) {
+          console.warn("[TaskService] Firestore cancel update note:", fsErr);
+        }
       }
     }
 

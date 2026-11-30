@@ -162,9 +162,13 @@ export async function executePlugin(
  */
 export async function inspectGitHubRepository(repoUrl: string): Promise<{ success: boolean; repo?: RepoInspectionResult; error?: string }> {
   try {
+    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
+
     const res = await fetch('/api/repo/inspect', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ repoUrl })
     });
 

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { ModelType, normalizeClientModelType } from '../services/infBrainService';
+import { sanitizeImageSrc } from '../utils/safeUrl';
 
 export const ModelSelector = ({ 
   currentModel, 
@@ -41,7 +42,7 @@ export const ModelSelector = ({
         title="Select AI Model"
         aria-label="Select AI Model"
       >
-        <div className="w-2 h-2 rounded-full bg-purple-500 animate-pulse" />
+        <Sparkles size={14} className="text-zinc-300" />
         <span className="text-[#e3e3e3] tracking-wide font-bold">INFRA</span>
         <span className="text-[#8e918f] text-xs font-normal">{activeTier === 'atom' ? 'ATOM' : 'VOLT'}</span>
         <ChevronRight size={14} className={cn("text-[#8e918f] transition-transform", isOpen && "rotate-90")} />
@@ -277,7 +278,7 @@ const Sidebar = ({
         >
           <div className="w-6 h-6 rounded-full bg-[#2C2C2C] border border-[#414141] flex items-center justify-center text-[10px] font-bold overflow-hidden shrink-0">
             {(() => {
-              const avatarSrc = user?.avatarUrl || user?.photoURL || user?.avatar_url;
+              const avatarSrc = sanitizeImageSrc(user?.avatarUrl || user?.photoURL || user?.avatar_url);
               return avatarSrc ? (
                 <img src={avatarSrc} alt="Avatar" className="w-full h-full object-cover" />
               ) : (

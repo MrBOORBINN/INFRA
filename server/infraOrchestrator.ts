@@ -11,17 +11,24 @@ import {
   ResponseLength,
   AiStyle,
 } from './infraConfig';
-import { ComposerMode, executeInfraModel, InfraExecutionResult, resolveGeminiApiKey, resolveOpenAIApiKey } from './aiProviders';
+import {
+  ComposerMode,
+  executeInfraModel,
+  hasAnyProviderKeyConfigured,
+  InfraExecutionResult,
+} from './aiProviders';
+import { isCodingWorkflowPrompt } from './modelRegistry';
 import {
   analyzeAgentIntent,
   buildVerifiedToolContextBlock,
   cleanSearchQuery,
   processDocumentAttachments,
+  runAgentSandboxCodeCheck,
 } from './agentOrchestrator';
 import { compareWebSources, fetchSafeWebPage } from './webResearch';
 import { extractYouTubeIdentifiers, researchYouTube, lookupInstagram } from './socialIntegrations';
 import { executeInfraPlugin, InfraPluginPermissions } from './infraPlugins';
-import { isOwnerEmail } from './infraUsageService';
+import { isSystemOwnerEmail } from './httpSecurity';
 import {
   acquireRequestIdempotencySlot,
   completeRequestIdempotencySlot,
@@ -39,6 +46,8 @@ import { formatMemoriesForContext, Memory, rankMemories } from '../src/services/
 export interface InfraPipelineRequest {
   uid: string;
   email?: string | null;
+  emailVerified?: boolean;
+  isAnonymous?: boolean;
   idToken?: string;
   requestId?: string;
   creditsOverride?: number;
@@ -110,9 +119,10 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
   const {
     uid,
     email,
+    emailVerified = false,
+    isAnonymous = false,
     idToken,
     requestId,
-    creditsOverride,
     isTeen,
     message,
     history,
@@ -144,15 +154,17 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
     personalization.enableEmoji
   );
 
-  // 0. Duplicate requestId protection (only when caller explicitly passes requestId)
+  // 0. Duplicate requestId protection
   if (requestId && requestId.trim()) {
     const idem = acquireRequestIdempotencySlot(uid, requestId);
     if (idem.status === 'duplicate_completed') {
       emit({
         type: 'meta',
-        provider: 'infra',
-        model: modelMode === 'atom' ? 'INFRA ATOM' : 'INFRA VOLT',
+        requestId: normalizedRequestId,
+        provider: idem.record.provider || (providerPreference === 'auto' ? 'gemini' : providerPreference),
+        model: idem.record.model || '',
         modelTier: modelMode,
+        fallbackUsed: false,
       });
       emit({ type: 'text', content: idem.record.reply });
       emit({
@@ -184,7 +196,7 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
     isTeen,
     uid,
     source: 'input',
-    provider: `infra:${modelMode}`,
+    provider: `${providerPreference}:${modelMode}`,
   });
   if (!safetyResult.allowed) {
     completeRequestIdempotencySlot(uid, requestId);
@@ -193,16 +205,18 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
     return { handledEarly: true, reply: refusal, creditsCharged: 0 };
   }
 
-  // 2. Explicit Memory Commands ("Remember this", etc.)
-  const memoryCmd = detectAndApplyMemoryCommand(uid, message);
-  if (memoryCmd.handled && memoryCmd.replyMessage) {
-    completeRequestIdempotencySlot(uid, requestId);
-    emit({ type: 'status', status: null });
-    emit({ type: 'text', content: memoryCmd.replyMessage });
-    return { handledEarly: true, reply: memoryCmd.replyMessage, creditsCharged: 0 };
+  // 2. Explicit Memory Commands (skip persistence for guest users)
+  if (!isAnonymous) {
+    const memoryCmd = detectAndApplyMemoryCommand(uid, message);
+    if (memoryCmd.handled && memoryCmd.replyMessage) {
+      completeRequestIdempotencySlot(uid, requestId);
+      emit({ type: 'status', status: null });
+      emit({ type: 'text', content: memoryCmd.replyMessage });
+      return { handledEarly: true, reply: memoryCmd.replyMessage, creditsCharged: 0 };
+    }
   }
 
-  // 3. Atomic Quota & Credit Reservation (server-authoritative, UID-locked, Firebase CAS synced)
+  // 3. Atomic Quota & Credit Reservation (server-authoritative, UID-locked)
   const imageParts: Array<{ inlineData: { mimeType: string; data: string }; name: string }> = [];
   for (const att of attachments) {
     const isImg = att?.type === 'image' || (typeof att?.mimeType === 'string' && att.mimeType.startsWith('image/'));
@@ -217,11 +231,15 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
     }
   }
   const hasImageAttachment = imageParts.length > 0;
+  const verifiedEmailForPrivileges = !isAnonymous && emailVerified === true ? email : undefined;
+  const isVerifiedOwner = Boolean(verifiedEmailForPrivileges && isSystemOwnerEmail(verifiedEmailForPrivileges));
+
   const reserveRes = await reserveWalletCreditTransaction({
     uid,
-    email,
-    idToken,
-    creditsOverride,
+    email: verifiedEmailForPrivileges,
+    isAnonymous,
+    idToken: isAnonymous ? undefined : idToken,
+    creditsOverride: undefined,
     hasVision: hasImageAttachment,
     deductCredit: true,
   });
@@ -264,14 +282,24 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
     const hasAnyAttachment =
       hasImageAttachment || hasDocumentAttachment || hasDataAttachment || docContexts.length > 0;
 
-    const mergedPermissions: InfraPluginPermissions = {
-      webGrounding: webSearchEnabled && pluginPermissions.webGrounding !== false,
-      librarySearch: librarySearchEnabled && pluginPermissions.librarySearch !== false,
-      codeSandbox: pluginPermissions.codeSandbox !== false,
-      documentVision: pluginPermissions.documentVision !== false,
-      minecraftEngine: pluginPermissions.minecraftEngine !== false,
-      memoryEnabled: pluginPermissions.memoryEnabled !== false,
-    };
+    // Guest users cannot execute sandbox/library/workspace plugins
+    const mergedPermissions: InfraPluginPermissions = isAnonymous
+      ? {
+          webGrounding: webSearchEnabled && pluginPermissions.webGrounding !== false,
+          librarySearch: false,
+          codeSandbox: false,
+          documentVision: pluginPermissions.documentVision !== false,
+          minecraftEngine: false,
+          memoryEnabled: false,
+        }
+      : {
+          webGrounding: webSearchEnabled && pluginPermissions.webGrounding !== false,
+          librarySearch: librarySearchEnabled && pluginPermissions.librarySearch !== false,
+          codeSandbox: pluginPermissions.codeSandbox !== false,
+          documentVision: pluginPermissions.documentVision !== false,
+          minecraftEngine: pluginPermissions.minecraftEngine !== false,
+          memoryEnabled: pluginPermissions.memoryEnabled !== false,
+        };
 
     const clientAlreadyGrounded = customSystemInstructions.includes('[LIVE INTERNET GROUNDING SOURCES]');
     const searchIntent = classifySearchIntent({
@@ -295,6 +323,17 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       hasAttachments: hasAnyAttachment,
       needsWebSearch: !clientAlreadyGrounded && searchIntent.shouldSearch,
     });
+    if (!isAnonymous && mergedPermissions.codeSandbox) {
+      agentIntent.sandboxCodeCheck = await runAgentSandboxCodeCheck(message);
+    }
+
+    if (isCodingWorkflowPrompt(message, composerMode) && providerPreference !== 'codex') {
+      emit({
+        type: 'suggestion',
+        suggestedProvider: 'codex',
+        reason: 'Coding or technical task detected — Codex workflow recommended.',
+      });
+    }
 
     const isSimpleCasual =
       isSimpleGreetingOrCasual(message, hasAnyAttachment) &&
@@ -453,7 +492,7 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       detectedPromptLanguage: agentIntent.language,
       codeFirst: personalization.codeFirst,
       userName,
-      userEmail: email || undefined,
+      userEmail: verifiedEmailForPrivileges || undefined,
       formattedMemories,
       customSystemInstructions,
       currentIstTime,
@@ -465,9 +504,9 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       .filter((m) => m && (m.role === 'user' || m.role === 'assistant' || m.role === 'model') && typeof m.content === 'string' && m.content.trim().length > 0)
       .slice(-24);
 
-    if (!resolveGeminiApiKey() && !resolveOpenAIApiKey()) {
+    if (!hasAnyProviderKeyConfigured(uid)) {
       throw Object.assign(
-        new Error('No AI provider API key is configured on the server (set GEMINI_API_KEY and/or OPENAI_API_KEY).'),
+        new Error('No AI provider API key is configured on the server (set GEMINI_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY).'),
         { code: 'NO_AI_PROVIDER_CONFIGURED', canRetry: false, requestId: normalizedRequestId }
       );
     }
@@ -477,7 +516,7 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       uid,
       requestId: normalizedRequestId,
       isTeen,
-      isOwner: isOwnerEmail(email),
+      isOwner: isVerifiedOwner,
       availableCredits: reserveRes.summary.creditsRemaining + reserveRes.reservation.reservedCredits,
       modelMode,
       providerPreference,
@@ -494,7 +533,7 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       enableNativeTools: !isSimpleCasual,
       abortSignal,
       onStatus: (statusText) => {
-        if ((!isSimpleCasual || statusText.includes('Refining')) && !streamedFirstToken) {
+        if ((!isSimpleCasual || statusText.includes('Switching')) && !streamedFirstToken) {
           const iconKey: StatusIconKey = statusText.includes('search') ? 'globe' : 'brain';
           emit({ type: 'status', status: { icon: iconKey, text: statusText || SUPPORTED_STATUS_MAP['brain'] } });
         }
@@ -529,12 +568,12 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
 
     const finalReply = enforceEmojiPolicy(executionResult.reply, emojiFrequency);
 
-    // Settle atomic quota & token-based credits with Firebase wallet sync
     const settled = await settleWalletCreditTransaction({
       reservationId,
       uid,
-      email,
-      idToken,
+      email: verifiedEmailForPrivileges,
+      isAnonymous,
+      idToken: isAnonymous ? undefined : idToken,
       requestId: normalizedRequestId,
       provider: executionResult.provider,
       modelId: executionResult.model,
@@ -549,27 +588,30 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       conversationId: chatId,
     });
 
-    const publicModelName = executionResult.modelTier === 'atom' ? 'INFRA ATOM' : 'INFRA VOLT';
-    const remainingCredits = isOwnerEmail(email)
+    const remainingCredits = isVerifiedOwner
       ? reserveRes.summary.creditsRemaining
       : settled.summary.creditsRemaining;
     const refillAt = settled.summary.refillAt || 0;
 
     completeRequestIdempotencySlot(uid, requestId, {
       reply: finalReply,
+      provider: executionResult.provider,
+      model: executionResult.model,
       creditsRemaining: remainingCredits,
       creditsCharged: settled.creditsCharged,
       refillAt,
     });
 
-    // Public SSE metadata masks raw underlying vendor/model IDs under unified INFRA branding
+    // Emit honest real provider, model, and fallback metadata to the UI
     emit({
       type: 'meta',
       requestId: normalizedRequestId,
-      provider: 'infra',
-      model: publicModelName,
+      provider: executionResult.provider,
+      model: executionResult.model,
       modelTier: executionResult.modelTier,
       fallbackUsed: executionResult.fallbackUsed,
+      fallbackFrom: executionResult.fallbackFrom,
+      suggestedProvider: executionResult.suggestedProvider,
       latencyMs: executionResult.latencyMs,
       ttftMs: executionResult.ttftMs,
       usage: {
@@ -601,8 +643,9 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
     const released = await releaseWalletCreditTransaction({
       reservationId,
       uid,
-      email,
-      idToken,
+      email: verifiedEmailForPrivileges,
+      isAnonymous,
+      idToken: isAnonymous ? undefined : idToken,
       hadVision: hasImageAttachment,
     });
     emit({

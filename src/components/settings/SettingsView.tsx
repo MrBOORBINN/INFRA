@@ -43,7 +43,12 @@ import {
   Cpu,
   Upload,
   FolderOpen,
-  CheckCircle2
+  CheckCircle2,
+  Link2,
+  Activity,
+  ShieldAlert,
+  LayoutGrid,
+  Wrench
 } from 'lucide-react';
 import {
   UserSettings,
@@ -53,6 +58,7 @@ import {
   UserUsageSummary
 } from '../../types';
 import { cn } from '../../lib/utils';
+import { sanitizeImageSrc } from '../../utils/safeUrl';
 import { getLocalSettings, updateRemoteSettingsCategory } from '../../services/settingsService';
 import { inspectGitHubRepository } from '../../services/pluginService';
 import { workspaceService } from '../../services/workspaceService';
@@ -60,11 +66,19 @@ import { NotificationService } from '../../services/notificationService';
 import { auth } from '../../firebase';
 import { sendPasswordResetEmail, sendEmailVerification } from 'firebase/auth';
 import { infCloudService, CloudFileDoc, MALIK_CLOUD_QUOTA_BYTES } from '../../services/infCloudService';
+import { AiConnectionsTab } from './AiConnectionsTab';
+import { PermissionCenterTab } from './PermissionCenterTab';
+import { DeveloperToolsTab } from './DeveloperToolsTab';
+import { ActivityTimelineTab } from './ActivityTimelineTab';
 
 export type SettingsPageId = 
   | 'menu'
   | 'account'
   | 'workspace'
+  | 'connections'
+  | 'permissions'
+  | 'devtools'
+  | 'activity'
   | 'premium'
   | 'personalization'
   | 'memory'
@@ -96,6 +110,9 @@ interface SettingsViewProps {
   sessions?: Session[];
   onClearAllSessions?: () => void;
   onSelectSession?: (id: string | number) => void;
+  initialPage?: SettingsPageId;
+  isGuest?: boolean;
+  onOpenWorkspace?: () => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -112,10 +129,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onClearAllMemories,
   sessions = [],
   onClearAllSessions,
+  initialPage,
+  isGuest = false,
+  onOpenWorkspace,
 }) => {
-  const [activePage, setActivePage] = useState<SettingsPageId>('menu');
+  const [activePage, setActivePage] = useState<SettingsPageId>(initialPage || 'menu');
   const [searchQuery, setSearchQuery] = useState('');
   const [settings, setSettings] = useState<UserSettings>(getLocalSettings());
+
+  useEffect(() => {
+    if (isOpen && initialPage) {
+      setActivePage(initialPage);
+    }
+  }, [isOpen, initialPage]);
   const [infoModalOpen, setInfoModalOpen] = useState(false);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [saveToast, setSaveToast] = useState<string | null>(null);
@@ -188,7 +214,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const idToken = await auth.currentUser?.getIdToken().catch(() => null);
       const headers: Record<string, string> = {};
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      else if (user?.uid) headers['X-Guest-Id'] = user.uid;
       return headers;
     };
 
@@ -303,25 +328,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  // Search items registry
+  // Search items registry (8 Customize sections + Account & System Controls)
   const searchItems = useMemo(() => {
     return [
+      { id: 'personalization', title: 'Personality', desc: 'Behavior, tone, languages, custom instructions', icon: Sliders, keywords: 'personality style instructions hinglish tone length' },
+      { id: 'memory', title: 'Memory', desc: 'Persistent preferences, project memory, controls', icon: Brain, keywords: 'memory context recall facts remember delete' },
+      { id: 'connections', title: 'AI Connections', desc: 'Claude, ChatGPT, Gemini, Codex & API routing', icon: Link2, keywords: 'ai connections openai anthropic claude gemini codex api key routing fallback' },
+      { id: 'plugins', title: 'Plugins', desc: 'Install, enable, disable & configure plugins', icon: Puzzle, keywords: 'plugins tools web search code sandbox vision library github' },
+      { id: 'workspace', title: 'Files & Workspace', desc: 'User-approved files, workspace IDE & directories', icon: FolderOpen, keywords: 'files workspace directory explorer autosave sync backup' },
+      { id: 'devtools', title: 'Developer Tools', desc: 'Terminal, package manager, project & Git tools', icon: Terminal, keywords: 'developer tools terminal git command runner npm pip build' },
+      { id: 'permissions', title: 'Permissions', desc: '15-scope access & approved folder controls', icon: ShieldAlert, keywords: 'permissions security folders revoke scope access' },
+      { id: 'activity', title: 'Activity', desc: 'Real-time actions, agent logs, tasks & errors', icon: Activity, keywords: 'activity logs agent timeline tasks progress errors' },
       { id: 'account', title: 'Account Profile', desc: 'Display name, avatar, email, UID', icon: User, keywords: 'name profile picture avatar photo email uid' },
-      { id: 'workspace', title: 'Personal Workspace', desc: 'Workspace name, autosave, sync frequency', icon: Briefcase, keywords: 'workspace autosave sync backup' },
-      { id: 'premium', title: 'INFRA Premium', desc: 'Credits, subscription status, models', icon: Sparkles, keywords: 'premium pro subscription credits billing plans' },
-      { id: 'personalization', title: 'AI Personalization', desc: 'Response style, languages, custom instructions', icon: Sliders, keywords: 'personality style instructions hinglish tone length' },
-      { id: 'memory', title: 'Memory System', desc: 'Enable/disable, saved memories, memory clear', icon: Brain, keywords: 'memory context recall facts remember delete' },
-      { id: 'plugins', title: 'Plugins & Private Library', desc: 'Web Search, Private Library, Code Sandbox, Vision', icon: Puzzle, keywords: 'plugins tools web search google code sandbox vision library' },
-      { id: 'codex', title: 'Codex & Developer', desc: 'Default language, formatting, code runner', icon: Code2, keywords: 'codex coding programming typescript python auto run' },
+      { id: 'premium', title: 'INFRA Credits & Plan', desc: 'Credits, tier status, top-up controls', icon: Sparkles, keywords: 'premium pro subscription credits billing plans' },
+      { id: 'codex', title: 'Codex Preferences', desc: 'Default coding language & editor behavior', icon: Code2, keywords: 'codex coding programming typescript python auto run' },
       { id: 'general', title: 'General & Appearance', desc: 'Fast Answers, surface style, pure black theme', icon: Monitor, keywords: 'theme pure black dark fast answers sound motion' },
-      { id: 'usage', title: 'Usage & Limits', desc: 'Message metrics, user quota, credit consumption', icon: BarChart3, keywords: 'usage limits stats metrics credits messages' },
+      { id: 'usage', title: 'Usage & Limits', desc: 'Token ledger, quota allowance, credit consumption', icon: BarChart3, keywords: 'usage limits stats metrics credits messages tokens' },
       { id: 'notifications', title: 'Notifications', desc: 'Chat alerts, security notices, permissions', icon: Bell, keywords: 'notifications alerts push sound web' },
       { id: 'voice', title: 'Voice & Speech', desc: 'Speech voice, speech rate, preview, microphone', icon: Mic, keywords: 'voice speech audio mic tts speed sound' },
       { id: 'safety', title: 'Safety Settings', desc: 'Safe Search, prompt injection shield, audit log', icon: Shield, keywords: 'safety content moderation filter guardrails prompt shield' },
       { id: 'security', title: 'Security & Login', desc: 'Password reset, email verification, active sessions', icon: Key, keywords: 'security password email verify login auth' },
-      { id: 'storage', title: 'File Storage', desc: 'Uploaded files list, storage space, delete files', icon: HardDrive, keywords: 'storage files uploads mb bytes cache' },
+      { id: 'storage', title: 'File Storage', desc: 'Uploaded files list, 350 MB quota, cache', icon: HardDrive, keywords: 'storage files uploads mb bytes cache' },
       { id: 'privacy', title: 'Privacy Center', desc: 'Export all data, account deletion request', icon: EyeOff, keywords: 'privacy export json download data delete account' },
-      { id: 'history', title: 'History & Conversations', desc: 'Chat history management, export conversations', icon: History, keywords: 'history chats export pdf markdown clear' },
+      { id: 'history', title: 'History & Conversations', desc: 'Chat history management, clear conversations', icon: History, keywords: 'history chats export clear' },
       { id: 'ads', title: 'Ads Controls', desc: '100% ad-free experience guarantee', icon: ShieldCheck, keywords: 'ads tracking privacy advertising free' },
     ];
   }, []);
@@ -385,7 +414,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const idToken = await auth.currentUser?.getIdToken().catch(() => null);
       const headers: Record<string, string> = {};
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      else if (user?.uid) headers['X-Guest-Id'] = user.uid;
       const res = await fetch('/api/privacy/export', { method: 'POST', headers });
       if (res.ok) {
         const json = await res.json();
@@ -431,7 +459,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const idToken = await auth.currentUser?.getIdToken().catch(() => null);
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      else if (user?.uid) headers['X-Guest-Id'] = user.uid;
       const res = await fetch('/api/library', {
         method: 'POST',
         headers,
@@ -458,7 +485,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const idToken = await auth.currentUser?.getIdToken().catch(() => null);
       const headers: Record<string, string> = {};
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      else if (user?.uid) headers['X-Guest-Id'] = user.uid;
       const res = await fetch(`/api/library/${encodeURIComponent(docId)}`, { method: 'DELETE', headers });
       if (res.ok) {
         setLibraryDocs(prev => prev.filter(d => d.id !== docId));
@@ -602,452 +628,470 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Main Settings Frame */}
+      {/* Main Customize & Settings Hub Frame */}
       <motion.div 
         initial={{ opacity: 0, scale: 0.98, y: 10 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.98, y: 10 }}
-        className="relative w-full max-w-2xl h-[92vh] max-h-[850px] bg-[#000000] border border-[#414141] rounded-3xl shadow-2xl flex flex-col overflow-hidden text-white"
+        className="relative w-full max-w-5xl h-[92vh] max-h-[860px] bg-[#000000] border border-[#26262a] rounded-3xl shadow-2xl flex flex-col overflow-hidden text-white"
       >
         {/* Top Header */}
-        <div className="h-16 px-6 border-b border-[#414141] flex items-center justify-between shrink-0 bg-[#000000]">
-          <div className="w-10">
+        <div className="h-14 sm:h-16 px-4 sm:px-6 border-b border-[#26262a] flex items-center justify-between shrink-0 bg-[#000000]">
+          <div className="flex items-center gap-2 min-w-0">
             {activePage !== 'menu' ? (
               <button 
                 onClick={() => setActivePage('menu')}
-                className="p-2 -ml-2 rounded-full hover:bg-[#1A1A1A] text-[#A0A0A0] hover:text-white transition-colors flex items-center gap-1 text-xs font-semibold"
+                className="md:hidden min-h-[40px] min-w-[40px] px-2 -ml-1 rounded-xl hover:bg-[#141416] text-zinc-400 hover:text-white transition-colors flex items-center justify-center cursor-pointer"
+                title="Back to Customize Hub"
               >
                 <ArrowLeft size={18} />
               </button>
-            ) : (
-              <button 
-                onClick={onClose}
-                className="p-2 -ml-2 rounded-full hover:bg-[#1A1A1A] text-[#A0A0A0] hover:text-white transition-colors"
-                title="Close"
-              >
-                <X size={18} />
-              </button>
-            )}
+            ) : null}
+            <button
+              onClick={() => setActivePage('menu')}
+              className="hidden md:flex items-center gap-2 px-2.5 py-1.5 rounded-xl hover:bg-[#141416] text-zinc-300 hover:text-white transition-colors cursor-pointer"
+              title="Customize Overview"
+            >
+              <LayoutGrid size={16} className="text-zinc-400" />
+              <span className="text-xs font-semibold tracking-tight">Customize & Integrations</span>
+            </button>
           </div>
 
-          <h1 className="text-base font-bold tracking-tight text-white capitalize text-center">
-            {activePage === 'menu' ? 'Settings' : activePage.replace('_', ' ')}
+          <h1 className="text-sm sm:text-base font-bold tracking-tight text-white capitalize text-center truncate">
+            {searchItems.find(i => i.id === activePage)?.title || 'Customize INFRA'}
           </h1>
 
-          <div className="w-10 flex justify-end">
+          <div className="flex items-center gap-1.5">
             <button 
               onClick={() => setInfoModalOpen(true)}
-              className="p-2 -mr-2 rounded-full hover:bg-[#1A1A1A] text-[#A0A0A0] hover:text-white transition-colors"
+              className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-[#141416] text-zinc-400 hover:text-white transition-colors flex items-center justify-center cursor-pointer"
               title="System Information"
             >
-              <Info size={18} />
+              <Info size={17} />
+            </button>
+            <button 
+              onClick={onClose}
+              className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-[#141416] text-zinc-400 hover:text-white transition-colors flex items-center justify-center cursor-pointer"
+              title="Close"
+            >
+              <X size={18} />
             </button>
           </div>
         </div>
 
-        {/* Content Body */}
-        <div className="flex-1 overflow-y-auto custom-scrollbar p-6 space-y-6">
-          {activePage === 'menu' ? (
-            <>
-              {/* Search Settings Bar */}
+        {/* Two-Pane Body (Left Nav on Desktop + Content Pane) */}
+        <div className="flex-1 flex min-h-0 overflow-hidden">
+          {/* Desktop Left Rail Navigation */}
+          <aside className="hidden md:flex w-64 shrink-0 border-r border-[#26262a] bg-[#060608] flex-col">
+            <div className="p-3 border-b border-[#26262a]">
               <div className="relative">
-                <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#A0A0A0]" />
-                <input 
+                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
+                <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search settings..."
-                  className="w-full h-11 pl-10 pr-9 rounded-2xl bg-[#111111] border border-[#414141] text-xs text-white placeholder-[#A0A0A0] focus:outline-none focus:border-[#4285f4] transition-colors"
+                  placeholder="Filter sections..."
+                  className="w-full h-9 pl-8 pr-7 rounded-xl bg-[#141416] border border-[#26262a] text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-500"
                 />
                 {searchQuery && (
-                  <button 
+                  <button
                     onClick={() => setSearchQuery('')}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-[#A0A0A0] hover:text-white"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-white"
                   >
-                    <X size={14} />
+                    <X size={13} />
                   </button>
                 )}
               </div>
+            </div>
 
-              {/* Filtered Search Results View */}
+            <div className="flex-1 overflow-y-auto custom-scrollbar p-2.5 space-y-4">
               {searchQuery.trim() ? (
-                <div className="space-y-3">
-                  <div className="text-[11px] font-bold text-[#A0A0A0] uppercase tracking-wider px-1">
-                    Search Results ({filteredItems.length})
-                  </div>
-                  {filteredItems.length === 0 ? (
-                    <div className="py-12 text-center text-xs text-[#A0A0A0] bg-[#111111] rounded-2xl border border-[#414141]/50">
-                      No settings matching "{searchQuery}"
-                    </div>
-                  ) : (
-                    <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl divide-y divide-[#414141] overflow-hidden">
-                      {filteredItems.map(item => {
-                        const Icon = item.icon;
-                        return (
-                          <button
-                            key={item.id}
-                            onClick={() => {
-                              setActivePage(item.id as SettingsPageId);
-                              setSearchQuery('');
-                            }}
-                            className="w-full px-4 py-3.5 flex items-center justify-between text-left hover:bg-[#383838] transition-colors"
-                          >
-                            <div className="flex items-center gap-3">
-                              <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                                <Icon size={16} />
-                              </div>
-                              <div>
-                                <div className="text-xs font-semibold text-white">{item.title}</div>
-                                <div className="text-[11px] text-[#A0A0A0]">{item.desc}</div>
-                              </div>
-                            </div>
-                            <ChevronRight size={16} className="text-[#A0A0A0]" />
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
+                <div className="space-y-1">
+                  {filteredItems.map((item) => {
+                    const Icon = item.icon;
+                    const active = activePage === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        onClick={() => setActivePage(item.id as SettingsPageId)}
+                        className={cn(
+                          'w-full min-h-[40px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs transition-colors cursor-pointer',
+                          active ? 'bg-[#1c1c20] text-white font-semibold border border-[#26262a]' : 'text-zinc-400 hover:text-white hover:bg-[#141416]'
+                        )}
+                      >
+                        <Icon size={15} className="shrink-0" />
+                        <span className="truncate">{item.title}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               ) : (
-                /* Standard Grouped Settings Panels matching Reference Screenshots */
-                <div className="space-y-6">
-                  {/* Group 1: ACCOUNT & WORKSPACE */}
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-bold text-[#A0A0A0] uppercase tracking-wider px-2">Account</div>
-                    <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl divide-y divide-[#414141] overflow-hidden">
-                      {/* Account item */}
-                      <button 
-                        onClick={() => setActivePage('account')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#ff4e00] to-[#9b72cb] flex items-center justify-center font-bold text-xs text-white overflow-hidden shrink-0">
-                            {settings.account.avatarUrl || profileData.avatarUrl ? (
-                              <img src={settings.account.avatarUrl || profileData.avatarUrl} alt="Avatar" className="w-full h-full object-cover" />
-                            ) : (
-                              (profileData.fullName || user?.displayName || 'U')[0]?.toUpperCase()
-                            )}
-                          </div>
-                          <div className="min-w-0">
-                            <div className="text-xs font-bold text-white truncate">{profileData.fullName || user?.displayName || settings.account.displayName}</div>
-                            <div className="text-[11px] text-[#A0A0A0] truncate">{user?.email || profileData.email || settings.account.email}</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0] shrink-0" />
-                      </button>
-
-                      {/* Workspace item */}
-                      <button 
-                        onClick={() => setActivePage('workspace')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <Briefcase size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Workspace</div>
-                            <div className="text-[11px] text-[#A0A0A0]">{settings.workspace.name}</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
+                <>
+                  <div className="space-y-1">
+                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Customize Hub
                     </div>
+                    {[
+                      { id: 'personalization', label: 'Personality', icon: Sliders },
+                      { id: 'memory', label: 'Memory', icon: Brain },
+                      { id: 'connections', label: 'AI Connections', icon: Link2 },
+                      { id: 'plugins', label: 'Plugins', icon: Puzzle },
+                      { id: 'workspace', label: 'Files & Workspace', icon: FolderOpen },
+                      { id: 'devtools', label: 'Developer Tools', icon: Terminal },
+                      { id: 'permissions', label: 'Permissions', icon: ShieldAlert },
+                      { id: 'activity', label: 'Activity', icon: Activity },
+                    ].map((nav) => {
+                      const Icon = nav.icon;
+                      const active = activePage === nav.id;
+                      return (
+                        <button
+                          key={nav.id}
+                          onClick={() => setActivePage(nav.id as SettingsPageId)}
+                          className={cn(
+                            'w-full min-h-[40px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs transition-colors cursor-pointer',
+                            active
+                              ? 'bg-[#1c1c20] text-white font-semibold border border-[#26262a]'
+                              : 'text-zinc-400 hover:text-white hover:bg-[#141416]'
+                          )}
+                        >
+                          <Icon size={15} className={active ? 'text-white shrink-0' : 'text-zinc-400 shrink-0'} />
+                          <span className="truncate">{nav.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
 
-                  {/* Group 2: SUBSCRIPTION */}
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-bold text-[#A0A0A0] uppercase tracking-wider px-2">Subscription</div>
-                    <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl overflow-hidden">
-                      <button 
-                        onClick={() => setActivePage('premium')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#4285f4]/15 border border-[#4285f4]/30 text-[#4285f4] flex items-center justify-center">
-                            <Sparkles size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-bold text-white flex items-center gap-2">
-                              <span>INFRA Premium</span>
-                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#4285f4]/15 text-[#4285f4] font-mono uppercase">
-                                {settings.premium.status}
-                              </span>
-                            </div>
-                            <div className="text-[11px] text-[#A0A0A0]">{userCredits} credits remaining</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
+                  <div className="space-y-1 pt-2 border-t border-[#26262a]">
+                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Account & Controls
                     </div>
+                    {[
+                      { id: 'account', label: 'Account', icon: User },
+                      { id: 'usage', label: 'Usage & Credits', icon: BarChart3 },
+                      { id: 'premium', label: 'Credits & Plan', icon: Sparkles },
+                      { id: 'codex', label: 'Codex Config', icon: Code2 },
+                      { id: 'general', label: 'General & Theme', icon: Monitor },
+                      { id: 'voice', label: 'Voice & Speech', icon: Mic },
+                      { id: 'notifications', label: 'Notifications', icon: Bell },
+                      { id: 'safety', label: 'Safety', icon: Shield },
+                      { id: 'security', label: 'Security & Login', icon: Key },
+                      { id: 'storage', label: 'File Storage', icon: HardDrive },
+                      { id: 'privacy', label: 'Privacy Center', icon: EyeOff },
+                      { id: 'history', label: 'History & Data', icon: History },
+                      { id: 'ads', label: 'Ads Controls', icon: ShieldCheck },
+                    ].map((nav) => {
+                      const Icon = nav.icon;
+                      const active = activePage === nav.id;
+                      return (
+                        <button
+                          key={nav.id}
+                          onClick={() => setActivePage(nav.id as SettingsPageId)}
+                          className={cn(
+                            'w-full min-h-[38px] px-3 py-1.5 rounded-xl flex items-center gap-2.5 text-left text-xs transition-colors cursor-pointer',
+                            active
+                              ? 'bg-[#1c1c20] text-white font-semibold border border-[#26262a]'
+                              : 'text-zinc-400 hover:text-white hover:bg-[#141416]'
+                          )}
+                        >
+                          <Icon size={14} className="shrink-0" />
+                          <span className="truncate">{nav.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
-
-                  {/* Group 3: PREFERENCES & TOOLS */}
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-bold text-[#A0A0A0] uppercase tracking-wider px-2">Preferences</div>
-                    <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl divide-y divide-[#414141] overflow-hidden">
-                      <button 
-                        onClick={() => setActivePage('personalization')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <Sliders size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Personalization</div>
-                            <div className="text-[11px] text-[#A0A0A0]">AI style, languages, custom instructions</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-
-                      <button 
-                        onClick={() => setActivePage('memory')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <Brain size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Memory</div>
-                            <div className="text-[11px] text-[#A0A0A0]">{settings.memory.enabled ? `${memories.length} memories stored` : 'Disabled'}</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-
-                      <button 
-                        onClick={() => setActivePage('plugins')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <Puzzle size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Plugins & Private Library</div>
-                            <div className="text-[11px] text-[#A0A0A0]">Web Search, Private Library, Code Sandbox, Vision</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-
-                      <button 
-                        onClick={() => setActivePage('codex')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <Code2 size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Codex & Developer</div>
-                            <div className="text-[11px] text-[#A0A0A0]">Language: {settings.codex.defaultLanguage}</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-
-                      <button 
-                        onClick={() => setActivePage('general')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <Monitor size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">General & Appearance</div>
-                            <div className="text-[11px] text-[#A0A0A0]">Fast Answers, sound, motion, pure black theme</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Group 4: METRICS & HARDWARE */}
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-bold text-[#A0A0A0] uppercase tracking-wider px-2">Metrics & Controls</div>
-                    <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl divide-y divide-[#414141] overflow-hidden">
-                      <button 
-                        onClick={() => setActivePage('usage')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <BarChart3 size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Usage and Limits</div>
-                            <div className="text-[11px] text-[#A0A0A0]">Real-time message and credit tracking</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-
-                      <button 
-                        onClick={() => setActivePage('notifications')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <Bell size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Notifications</div>
-                            <div className="text-[11px] text-[#A0A0A0]">{settings.notifications.enabled ? 'Enabled' : 'Disabled'}</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-
-                      <button 
-                        onClick={() => setActivePage('voice')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <Mic size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Voice Settings</div>
-                            <div className="text-[11px] text-[#A0A0A0]">Voice: {settings.voice.voiceName} ({settings.voice.speechRate}x)</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-
-                      <button 
-                        onClick={() => setActivePage('safety')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <Shield size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Safety Settings</div>
-                            <div className="text-[11px] text-[#A0A0A0]">Content protection & prompt shield</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Group 5: PRIVACY & SECURITY */}
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-bold text-[#A0A0A0] uppercase tracking-wider px-2">Data & Security</div>
-                    <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl divide-y divide-[#414141] overflow-hidden">
-                      <button 
-                        onClick={() => setActivePage('security')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <Key size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Security and Login</div>
-                            <div className="text-[11px] text-[#A0A0A0]">Password, verification, sessions</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-
-                      <button 
-                        onClick={() => setActivePage('storage')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <HardDrive size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Storage</div>
-                            <div className="text-[11px] text-[#A0A0A0]">Uploaded files & cache management</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-
-                      <button 
-                        onClick={() => setActivePage('privacy')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <EyeOff size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Privacy Center</div>
-                            <div className="text-[11px] text-[#A0A0A0]">Export data, privacy controls</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-
-                      <button 
-                        onClick={() => setActivePage('history')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <History size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">History and Data</div>
-                            <div className="text-[11px] text-[#A0A0A0]">{sessions.length} conversations stored</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-
-                      <button 
-                        onClick={() => setActivePage('ads')}
-                        className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-[#383838] transition-colors text-left"
-                      >
-                        <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 rounded-xl bg-[#1A1A1A] flex items-center justify-center text-white">
-                            <ShieldCheck size={16} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-semibold text-white">Ads Controls</div>
-                            <div className="text-[11px] text-[#A0A0A0]">Zero ads, zero third-party tracking</div>
-                          </div>
-                        </div>
-                        <ChevronRight size={16} className="text-[#A0A0A0]" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Group 6: LOG OUT */}
-                  <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl overflow-hidden">
-                    <button 
-                      onClick={() => setLogoutConfirmOpen(true)}
-                      className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-red-500/10 transition-colors text-left text-red-400 group"
-                    >
-                      <div className="flex items-center gap-3">
-                        <div className="w-8 h-8 rounded-xl bg-red-500/20 text-red-400 flex items-center justify-center">
-                          <LogOut size={16} />
-                        </div>
-                        <div>
-                          <div className="text-xs font-bold text-red-400 group-hover:text-red-300">Log out</div>
-                          <div className="text-[11px] text-[#A0A0A0]">Sign out from this device</div>
-                        </div>
-                      </div>
-                      <ChevronRight size={16} className="text-red-400/50 group-hover:text-red-400" />
-                    </button>
-                  </div>
-                </div>
+                </>
               )}
-            </>
-          ) : (
-            /* Sub-Pages Renderer */
-            <div className="space-y-6">
+            </div>
+
+            <div className="p-2.5 border-t border-[#26262a]">
+              <button
+                onClick={() => setLogoutConfirmOpen(true)}
+                className="w-full min-h-[40px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-xs font-medium text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer"
+              >
+                <LogOut size={15} />
+                <span>Log out</span>
+              </button>
+            </div>
+          </aside>
+
+          {/* Main Content Body */}
+          <div className="flex-1 overflow-y-auto custom-scrollbar p-4 sm:p-6 space-y-5 bg-[#000000]">
+            {/* Mobile Quick Navigation Strip when viewing a subpage */}
+            {activePage !== 'menu' && (
+              <div className="md:hidden flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+                {[
+                  { id: 'personalization', label: 'Personality' },
+                  { id: 'memory', label: 'Memory' },
+                  { id: 'connections', label: 'AI Connections' },
+                  { id: 'plugins', label: 'Plugins' },
+                  { id: 'workspace', label: 'Files' },
+                  { id: 'devtools', label: 'DevTools' },
+                  { id: 'permissions', label: 'Permissions' },
+                  { id: 'activity', label: 'Activity' },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    onClick={() => setActivePage(tab.id as SettingsPageId)}
+                    className={cn(
+                      'min-h-[36px] px-3 py-1.5 rounded-xl text-xs whitespace-nowrap transition-colors cursor-pointer border',
+                      activePage === tab.id
+                        ? 'bg-[#1c1c20] text-white border-[#3a3a40] font-semibold'
+                        : 'bg-[#141416] text-zinc-400 border-[#26262a] hover:text-white'
+                    )}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {activePage === 'menu' ? (
+              <>
+                {/* Mobile Search Bar */}
+                <div className="relative md:hidden">
+                  <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-500" />
+                  <input 
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search customize & settings..."
+                    className="w-full h-11 pl-10 pr-9 rounded-2xl bg-[#141416] border border-[#26262a] text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-500 transition-colors"
+                  />
+                  {searchQuery && (
+                    <button 
+                      onClick={() => setSearchQuery('')}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white"
+                    >
+                      <X size={14} />
+                    </button>
+                  )}
+                </div>
+
+                {/* Filtered Search Results View */}
+                {searchQuery.trim() ? (
+                  <div className="space-y-3">
+                    <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider px-1">
+                      Matching Sections ({filteredItems.length})
+                    </div>
+                    {filteredItems.length === 0 ? (
+                      <div className="py-12 text-center text-xs text-zinc-500 bg-[#141416] rounded-2xl border border-[#26262a]">
+                        No settings matching "{searchQuery}"
+                      </div>
+                    ) : (
+                      <div className="bg-[#141416] border border-[#26262a] rounded-2xl divide-y divide-[#26262a] overflow-hidden">
+                        {filteredItems.map(item => {
+                          const Icon = item.icon;
+                          return (
+                            <button
+                              key={item.id}
+                              onClick={() => {
+                                setActivePage(item.id as SettingsPageId);
+                                setSearchQuery('');
+                              }}
+                              className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between text-left hover:bg-[#1c1c20] transition-colors cursor-pointer"
+                            >
+                              <div className="flex items-center gap-3">
+                                <div className="w-9 h-9 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-white">
+                                  <Icon size={16} />
+                                </div>
+                                <div>
+                                  <div className="text-xs font-semibold text-white">{item.title}</div>
+                                  <div className="text-[11px] text-zinc-400">{item.desc}</div>
+                                </div>
+                              </div>
+                              <ChevronRight size={16} className="text-zinc-500" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-6">
+                    {/* 8 Core Customize & Integrations Cards Grid */}
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between px-1">
+                        <div>
+                          <h2 className="text-sm font-bold text-white tracking-tight">Customize & Integrations</h2>
+                          <p className="text-xs text-zinc-400">Configure AI providers, workspace access, developer tools, and assistant behavior.</p>
+                        </div>
+                        {onOpenWorkspace && (
+                          <button
+                            onClick={() => {
+                              onClose();
+                              onOpenWorkspace();
+                            }}
+                            className="hidden sm:inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl bg-[#141416] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-semibold text-white transition-colors cursor-pointer"
+                          >
+                            <FolderOpen size={14} />
+                            <span>Open Workspace IDE</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {[
+                          {
+                            id: 'personalization',
+                            title: 'Personality',
+                            desc: `${settings.personalization.aiStyle} tone · ${settings.personalization.language}`,
+                            icon: Sliders,
+                          },
+                          {
+                            id: 'memory',
+                            title: 'Memory',
+                            desc: settings.memory.enabled ? `${memories.length} memories active` : 'Memory disabled',
+                            icon: Brain,
+                          },
+                          {
+                            id: 'connections',
+                            title: 'AI Connections',
+                            desc: 'Claude, ChatGPT, Gemini & Codex routing',
+                            icon: Link2,
+                          },
+                          {
+                            id: 'plugins',
+                            title: 'Plugins',
+                            desc: 'Web search, private library & sandboxes',
+                            icon: Puzzle,
+                          },
+                          {
+                            id: 'workspace',
+                            title: 'Files & Workspace',
+                            desc: settings.workspace.name || 'Approved folders & project files',
+                            icon: FolderOpen,
+                          },
+                          {
+                            id: 'devtools',
+                            title: 'Developer Tools',
+                            desc: 'Sandboxed terminal, packages & Git status',
+                            icon: Terminal,
+                          },
+                          {
+                            id: 'permissions',
+                            title: 'Permissions',
+                            desc: 'Review 15 workspace & tool access scopes',
+                            icon: ShieldAlert,
+                          },
+                          {
+                            id: 'activity',
+                            title: 'Activity',
+                            desc: 'Real-time agent execution, logs & errors',
+                            icon: Activity,
+                          },
+                        ].map((card) => {
+                          const Icon = card.icon;
+                          return (
+                            <button
+                              key={card.id}
+                              onClick={() => setActivePage(card.id as SettingsPageId)}
+                              className="min-h-[76px] p-4 rounded-2xl bg-[#141416] hover:bg-[#1a1a1e] border border-[#26262a] hover:border-[#3a3a42] text-left flex items-center justify-between gap-3 transition-colors cursor-pointer group"
+                            >
+                              <div className="flex items-center gap-3.5 min-w-0">
+                                <div className="w-10 h-10 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-zinc-200 group-hover:text-white shrink-0">
+                                  <Icon size={18} />
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="text-xs font-semibold text-white truncate">{card.title}</div>
+                                  <div className="text-[11px] text-zinc-400 truncate mt-0.5">{card.desc}</div>
+                                </div>
+                              </div>
+                              <ChevronRight size={16} className="text-zinc-500 group-hover:text-zinc-300 shrink-0" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Account & System Settings Group */}
+                    <div className="space-y-2.5">
+                      <div className="text-[11px] font-semibold text-zinc-500 uppercase tracking-wider px-1">Account & System</div>
+                      <div className="bg-[#141416] border border-[#26262a] rounded-2xl divide-y divide-[#26262a] overflow-hidden">
+                        <button 
+                          onClick={() => setActivePage('account')}
+                          className="w-full min-h-[56px] px-4 py-3 flex items-center justify-between hover:bg-[#1c1c20] transition-colors text-left cursor-pointer"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="w-9 h-9 rounded-full bg-zinc-800 border border-[#26262a] flex items-center justify-center font-bold text-xs text-white overflow-hidden shrink-0">
+                              {settings.account.avatarUrl || profileData.avatarUrl ? (
+                                <img src={sanitizeImageSrc(settings.account.avatarUrl || profileData.avatarUrl)} alt="Avatar" className="w-full h-full object-cover" />
+                              ) : (
+                                (profileData.fullName || user?.displayName || 'U')[0]?.toUpperCase()
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-white truncate">{profileData.fullName || user?.displayName || settings.account.displayName}</div>
+                              <div className="text-[11px] text-zinc-400 truncate">{user?.email || profileData.email || (isGuest ? 'Guest session' : settings.account.email)}</div>
+                            </div>
+                          </div>
+                          <ChevronRight size={16} className="text-zinc-500 shrink-0" />
+                        </button>
+
+                        {[
+                          { id: 'usage', title: 'Usage & Credits', desc: `${userCredits} credits remaining · server-verified ledger`, icon: BarChart3 },
+                          { id: 'premium', title: 'Plan & Credit Top-Up', desc: `Current tier: ${settings.premium.status}`, icon: Sparkles },
+                          { id: 'codex', title: 'Codex Preferences', desc: `Default language: ${settings.codex.defaultLanguage}`, icon: Code2 },
+                          { id: 'general', title: 'General & Appearance', desc: 'Fast Answers, keyboard & motion', icon: Monitor },
+                          { id: 'voice', title: 'Voice & Speech', desc: `${settings.voice.voiceName} · ${settings.voice.speechRate}x`, icon: Mic },
+                          { id: 'notifications', title: 'Notifications', desc: settings.notifications.enabled ? 'Enabled' : 'Disabled', icon: Bell },
+                          { id: 'safety', title: 'Safety & Guardrails', desc: 'Content protection & audit events', icon: Shield },
+                          { id: 'security', title: 'Security & Login', desc: 'Password reset, email verification', icon: Key },
+                          { id: 'storage', title: 'File Storage', desc: '350 MB private cloud quota', icon: HardDrive },
+                          { id: 'privacy', title: 'Privacy Center', desc: 'Export JSON data & deletion controls', icon: EyeOff },
+                          { id: 'history', title: 'History & Conversations', desc: `${sessions.length} stored conversations`, icon: History },
+                          { id: 'ads', title: 'Ads Controls', desc: 'Zero ads, zero trackers', icon: ShieldCheck },
+                        ].map((row) => {
+                          const Icon = row.icon;
+                          return (
+                            <button
+                              key={row.id}
+                              onClick={() => setActivePage(row.id as SettingsPageId)}
+                              className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between hover:bg-[#1c1c20] transition-colors text-left cursor-pointer"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div className="w-8 h-8 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-zinc-300 shrink-0">
+                                  <Icon size={15} />
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="text-xs font-semibold text-white truncate">{row.title}</div>
+                                  <div className="text-[11px] text-zinc-400 truncate">{row.desc}</div>
+                                </div>
+                              </div>
+                              <ChevronRight size={16} className="text-zinc-500 shrink-0" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Log out button (mobile view / quick access) */}
+                    <div className="md:hidden bg-[#141416] border border-[#26262a] rounded-2xl overflow-hidden">
+                      <button 
+                        onClick={() => setLogoutConfirmOpen(true)}
+                        className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between hover:bg-red-500/10 transition-colors text-left text-red-400 cursor-pointer"
+                      >
+                        <div className="flex items-center gap-3">
+                          <div className="w-8 h-8 rounded-xl bg-red-500/15 text-red-400 flex items-center justify-center">
+                            <LogOut size={16} />
+                          </div>
+                          <div>
+                            <div className="text-xs font-bold text-red-400">Log out</div>
+                            <div className="text-[11px] text-zinc-400">Sign out from this device</div>
+                          </div>
+                        </div>
+                        <ChevronRight size={16} className="text-red-400/60" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              /* Sub-Pages Renderer */
+              <div className="space-y-6">
+                {activePage === 'connections' && <AiConnectionsTab isGuest={isGuest} />}
+                {activePage === 'permissions' && <PermissionCenterTab isGuest={isGuest} />}
+                {activePage === 'devtools' && <DeveloperToolsTab isGuest={isGuest} />}
+                {activePage === 'activity' && <ActivityTimelineTab isGuest={isGuest} />}
               {/* ACCOUNT SUB-PAGE */}
               {activePage === 'account' && (
                 <div className="space-y-6">
@@ -1055,11 +1099,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="flex items-center gap-4">
                       <div className="relative">
                         <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#ff4e00] to-[#9b72cb] flex items-center justify-center font-bold text-xl text-white overflow-hidden shadow-lg">
-                          {settings.account.avatarUrl || profileData.avatarUrl ? (
-                            <img src={settings.account.avatarUrl || profileData.avatarUrl} alt="Avatar" className="w-full h-full object-cover" />
-                          ) : (
-                            (profileData.fullName || user?.displayName || 'U')[0]?.toUpperCase()
-                          )}
+                          {(() => {
+                            const safeAvatar = sanitizeImageSrc(settings.account.avatarUrl || profileData.avatarUrl);
+                            return safeAvatar ? (
+                              <img src={safeAvatar} alt="Avatar" className="w-full h-full object-cover" />
+                            ) : (
+                              (profileData.fullName || user?.displayName || 'U')[0]?.toUpperCase()
+                            );
+                          })()}
                         </div>
                         <input 
                           type="file" 
@@ -1113,24 +1160,57 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
 
-              {/* WORKSPACE SUB-PAGE */}
+              {/* WORKSPACE & FILES SUB-PAGE */}
               {activePage === 'workspace' && (
                 <div className="space-y-4">
-                  <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl p-5 space-y-4">
+                  <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="space-y-1">
+                      <div className="text-xs font-bold text-white flex items-center gap-2">
+                        <FolderOpen size={16} className="text-blue-400" />
+                        <span>AI Workspace File Explorer & IDE</span>
+                      </div>
+                      <p className="text-[11px] text-zinc-400">
+                        Edit project files, view version diffs, search workspace contents, import/export ZIP archives, and run autonomous agent tasks.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setActivePage('permissions')}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#0c0c0e] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-semibold text-zinc-200 transition-colors cursor-pointer"
+                      >
+                        Folder Permissions
+                      </button>
+                      {onOpenWorkspace && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenWorkspace();
+                          }}
+                          className="min-h-[40px] px-4 py-2 rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-xs font-bold text-white transition-colors cursor-pointer"
+                        >
+                          Open Workspace IDE
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
                     <div className="space-y-1">
                       <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Workspace Title</label>
                       <input 
                         type="text" 
                         value={settings.workspace.name} 
                         onChange={(e) => handleUpdate('workspace', { name: e.target.value })}
-                        className="w-full px-3 py-2 bg-[#1A1A1A] border border-[#414141] rounded-xl text-xs text-white focus:outline-none focus:border-[#4285f4]"
+                        className="w-full px-3 py-2 bg-[#0c0c0e] border border-[#26262a] rounded-xl text-xs text-white focus:outline-none focus:border-[#4285f4]"
                       />
                     </div>
 
                     <div className="flex items-center justify-between pt-2">
                       <div>
                         <div className="text-xs font-bold text-white">Autosave Conversations</div>
-                        <div className="text-[11px] text-[#A0A0A0]">Automatically commit turns to Firestore</div>
+                        <div className="text-[11px] text-[#A0A0A0]">Automatically commit turns to cloud history</div>
                       </div>
                       <input 
                         type="checkbox" 
@@ -1145,7 +1225,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <select 
                         value={settings.workspace.defaultExportFormat}
                         onChange={(e) => handleUpdate('workspace', { defaultExportFormat: e.target.value as any }, "Export format set")}
-                        className="w-full px-3 py-2 bg-[#1A1A1A] border border-[#414141] rounded-xl text-xs text-white focus:outline-none"
+                        className="w-full px-3 py-2 bg-[#0c0c0e] border border-[#26262a] rounded-xl text-xs text-white focus:outline-none"
                       >
                         <option value="markdown">Markdown (.md)</option>
                         <option value="json">JSON Structured Data (.json)</option>
@@ -1232,15 +1312,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div className="space-y-1.5">
-                        <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">INFRA Routing Profile</label>
+                        <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Default AI Provider Routing</label>
                         <select
                           value={settings.personalization.provider || 'auto'}
                           onChange={(e) => handleUpdate('personalization', { provider: e.target.value as any }, "Routing profile updated")}
-                          className="w-full px-3 py-2 bg-[#1A1A1A] border border-[#414141] rounded-xl text-xs text-white focus:outline-none"
+                          className="w-full px-3 py-2 bg-[#0c0c0e] border border-[#26262a] rounded-xl text-xs text-white focus:outline-none"
                         >
-                          <option value="auto">Auto (Intelligent Routing)</option>
-                          <option value="gemini">INFRA Engine Core</option>
-                          <option value="openai">INFRA Engine Secondary</option>
+                          <option value="auto">Auto (Intelligent Task Routing)</option>
+                          <option value="claude">Claude (Anthropic)</option>
+                          <option value="chatgpt">ChatGPT (OpenAI)</option>
+                          <option value="gemini">Gemini (Google)</option>
+                          <option value="codex">Codex (OpenAI Coding)</option>
                         </select>
                       </div>
 
@@ -2186,7 +2268,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 const idToken = await auth.currentUser?.getIdToken().catch(() => null);
                                 const headers: Record<string, string> = {};
                                 if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-                                else if (user?.uid) headers['X-Guest-Id'] = user.uid;
                                 await fetch('/api/privacy/account', { method: 'DELETE', headers });
                               } catch {}
                               localStorage.clear();
@@ -2255,6 +2336,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
             </div>
           )}
+          </div>
         </div>
       </motion.div>
 
@@ -2266,7 +2348,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="w-full max-w-sm bg-[#1A1A1A] border border-[#414141] rounded-2xl p-6 space-y-4 shadow-2xl"
+              className="w-full max-w-sm bg-[#141416] border border-[#26262a] rounded-2xl p-6 space-y-4 shadow-2xl"
             >
               <div className="w-12 h-12 rounded-full bg-red-500/20 text-red-400 flex items-center justify-center mx-auto">
                 <AlertTriangle size={22} />
@@ -2279,7 +2361,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setConfirmModal(null)}
-                  className="flex-1 py-2.5 rounded-xl border border-[#414141] bg-[#2C2C2C] hover:bg-[#383838] text-xs font-semibold text-white transition-colors"
+                  className="flex-1 min-h-[40px] py-2.5 rounded-xl border border-[#26262a] bg-[#0c0c0e] hover:bg-[#1c1c20] text-xs font-semibold text-white transition-colors"
                 >
                   Cancel
                 </button>
@@ -2290,7 +2372,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     setConfirmModal(null);
                     await action();
                   }}
-                  className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-xs font-bold text-white transition-colors"
+                  className="flex-1 min-h-[40px] py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-xs font-bold text-white transition-colors"
                 >
                   {confirmModal.confirmLabel}
                 </button>
@@ -2308,21 +2390,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="w-full max-w-sm bg-[#1A1A1A] border border-[#414141] rounded-2xl p-6 space-y-4 shadow-2xl text-center"
+              className="w-full max-w-sm bg-[#141416] border border-[#26262a] rounded-2xl p-6 space-y-4 shadow-2xl text-center"
             >
               <div className="w-12 h-12 rounded-full bg-[#4285f4]/15 border border-[#4285f4]/30 text-[#4285f4] flex items-center justify-center mx-auto">
                 <Sparkles size={24} />
               </div>
               <div>
                 <h3 className="text-base font-bold text-white">INFRA AI</h3>
-                <p className="text-xs text-[#A0A0A0] mt-1 font-mono">Pure Black Edition</p>
+                <p className="text-xs text-[#A0A0A0] mt-1 font-mono">Pure Black Workspace Edition</p>
               </div>
               <p className="text-xs text-[#A0A0A0] leading-relaxed">
-                Created by Duckeyy / Ravi to make users' lives easy. Built with multi-provider routing, Gemini Live voice, strict teen safeguards, and interactive sandboxes.
+                Multi-provider AI orchestration across Claude, ChatGPT, Gemini, and Codex with encrypted credentials, isolated workspaces, permission controls, and live voice.
               </p>
               <button 
                 onClick={() => setInfoModalOpen(false)}
-                className="w-full py-2.5 bg-[#2C2C2C] hover:bg-[#383838] border border-[#414141] rounded-xl text-xs font-bold text-white transition-colors"
+                className="w-full min-h-[40px] py-2.5 bg-[#0c0c0e] hover:bg-[#1c1c20] border border-[#26262a] rounded-xl text-xs font-bold text-white transition-colors"
               >
                 Close
               </button>

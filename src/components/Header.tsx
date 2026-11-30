@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Menu, FileText, Cloud, CheckCircle2, Download, Highlighter, Zap, Mic } from 'lucide-react';
+import { Menu, RefreshCw, CheckCircle2, FolderCode, Shield, Highlighter, Zap } from 'lucide-react';
 import { ModelSelector } from './Sidebar';
 import { ModelType } from '../services/infBrainService';
+import { sanitizeImageSrc } from '../utils/safeUrl';
 import { cn } from '../lib/utils';
 import { Message, AgentState } from '../types';
 import { exportConversationToPDF } from '../utils/pdfExport';
@@ -86,37 +87,93 @@ const Header: React.FC<HeaderProps> = ({
           onToggle={() => setIsModelMenuOpen(!isModelMenuOpen)}
         />
 
-        <div className="hidden lg:flex items-center gap-2 px-3 py-1 rounded-full bg-[#111111] border border-[#414141]">
+        <div className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#141416] border border-[#26262a]">
           {syncStatus === 'syncing' ? (
-            <Cloud size={12} className="text-[#4285f4] animate-pulse" />
+            <RefreshCw size={12} className="text-[#4285f4] animate-spin" />
           ) : (
             <CheckCircle2 size={12} className="text-[#34a853]" />
           )}
-          <span className="text-[10px] font-mono text-[#A0A0A0] uppercase tracking-wider">
-            {syncStatus === 'syncing' ? 'Syncing...' : 'Encrypted & Synced'}
+          <span className="text-[11px] font-mono text-[#A0A0A0]">
+            {syncStatus === 'syncing' ? 'Syncing' : 'Encrypted'}
           </span>
         </div>
       </div>
 
-      <div className="flex items-center gap-2 sm:gap-3">
+      <div className="flex items-center gap-2 sm:gap-2.5">
         {/* Global Persistent Task Indicator */}
         <GlobalTaskIndicator />
 
-        {/* Profile & Settings Button */}
+        {onOpenWorkspace && (
+          <button
+            type="button"
+            onClick={onOpenWorkspace}
+            className="hidden sm:flex items-center gap-1.5 px-3 min-h-[40px] rounded-xl bg-[#141416] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-medium text-zinc-200 transition-colors cursor-pointer"
+            title="Open AI Workspace IDE"
+          >
+            <FolderCode size={15} className="text-zinc-300" />
+            <span>Workspace</span>
+          </button>
+        )}
+
+        {onOpenNotebook && (
+          <button
+            type="button"
+            onClick={onOpenNotebook}
+            className="hidden md:flex items-center gap-1.5 px-3 min-h-[40px] rounded-xl bg-[#141416] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-medium text-zinc-200 transition-colors cursor-pointer tabular-nums"
+            title="Personal Notebook"
+          >
+            <Highlighter size={14} className="text-amber-400" />
+            <span>{notebookCount}</span>
+          </button>
+        )}
+
+        {onOpenTopUp && (
+          <button
+            type="button"
+            onClick={onOpenTopUp}
+            className={cn(
+              'hidden sm:flex items-center gap-1.5 px-3 min-h-[40px] rounded-xl border text-xs font-medium tabular-nums transition-colors cursor-pointer',
+              isLowCredits
+                ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                : 'bg-[#141416] hover:bg-[#1c1c20] border-[#26262a] text-zinc-200'
+            )}
+            title="INFRA Credits"
+          >
+            <Zap size={13} className={isLowCredits ? 'text-amber-400' : 'text-zinc-300'} />
+            <span>{userCredits}</span>
+          </button>
+        )}
+
+        {isOwner && onOpenMasterControl && (
+          <button
+            type="button"
+            onClick={onOpenMasterControl}
+            className="flex items-center gap-1.5 px-3 min-h-[40px] rounded-xl bg-[#141416] hover:bg-[#1c1c20] border border-emerald-500/30 text-xs font-medium text-emerald-300 transition-colors cursor-pointer"
+            title="System Owner Console"
+          >
+            <Shield size={14} />
+            <span className="hidden sm:inline">Owner</span>
+          </button>
+        )}
+
+        {/* Profile & Customize Hub Button */}
         <button 
           onClick={() => setIsProfileModalOpen(true)}
-          className="flex items-center gap-2 p-1.5 pl-2 pr-3 rounded-full bg-[#111111] hover:bg-[#1A1A1A] border border-[#414141] transition-all cursor-pointer min-h-[44px]"
-          title="Settings & Profile"
-          aria-label="Open Settings and Profile"
+          className="flex items-center gap-2 p-1.5 pl-2 pr-3 rounded-xl bg-[#141416] hover:bg-[#1c1c20] border border-[#26262a] transition-colors cursor-pointer min-h-[40px]"
+          title="Customize, Integrations & Settings"
+          aria-label="Open Customize and Settings"
         >
-          <div className="w-8 h-8 rounded-full bg-[#2C2C2C] border border-[#414141] flex items-center justify-center text-xs sm:text-sm font-bold overflow-hidden shrink-0">
-            {profileData?.avatarUrl ? (
-              <img src={profileData.avatarUrl} alt="Avatar" className="w-full h-full object-cover" />
-            ) : (
-              profileData?.avatar || 'U'
-            )}
+          <div className="w-7 h-7 rounded-lg bg-[#26262a] flex items-center justify-center text-xs font-bold overflow-hidden shrink-0">
+            {(() => {
+              const safeAvatar = sanitizeImageSrc(profileData?.avatarUrl);
+              return safeAvatar ? (
+                <img src={safeAvatar} alt="Avatar" className="w-full h-full object-cover" />
+              ) : (
+                profileData?.avatar || 'U'
+              );
+            })()}
           </div>
-          <span className="text-xs sm:text-sm font-semibold text-white hidden sm:inline">Settings</span>
+          <span className="text-xs font-medium text-white hidden sm:inline">Customize</span>
         </button>
       </div>
     </header>

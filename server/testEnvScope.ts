@@ -1,27 +1,47 @@
 export interface ServerTestEnvOverrides {
   infraOpenAiBaseUrl?: string | null;
   openAiApiKey?: string | null;
+  anthropicApiKey?: string | null;
+  infraAnthropicBaseUrl?: string | null;
   geminiApiKey?: string | null;
   apiKey?: string | null;
   infraGeminiBaseUrl?: string | null;
+  claudeModel?: string | null;
+  chatgptModel?: string | null;
+  geminiModel?: string | null;
+  geminiVoltModel?: string | null;
+  codexModel?: string | null;
   instagramAccessToken?: string | null;
   infraRetryBaseMs?: string | null;
   infraProviderMaxRetries?: string | null;
   infraAllowDevTopup?: string | null;
   infraVoltTimeoutMs?: string | null;
+  accountAgePolicyOverrides?: string | null;
+  ownerEmails?: string | null;
+  adminToken?: string | null;
 }
 
 const ENV_KEY_MAP: Record<keyof ServerTestEnvOverrides, string> = {
   infraOpenAiBaseUrl: 'INFRA_OPENAI_BASE_URL',
   openAiApiKey: 'OPENAI_API_KEY',
+  anthropicApiKey: 'ANTHROPIC_API_KEY',
+  infraAnthropicBaseUrl: 'INFRA_ANTHROPIC_BASE_URL',
   geminiApiKey: 'GEMINI_API_KEY',
   apiKey: 'API_KEY',
   infraGeminiBaseUrl: 'INFRA_GEMINI_BASE_URL',
+  claudeModel: 'CLAUDE_MODEL',
+  chatgptModel: 'CHATGPT_MODEL',
+  geminiModel: 'GEMINI_MODEL',
+  geminiVoltModel: 'INFRA_VOLT_GEMINI_MODEL',
+  codexModel: 'CODEX_MODEL',
   instagramAccessToken: 'INSTAGRAM_ACCESS_TOKEN',
   infraRetryBaseMs: 'INFRA_RETRY_BASE_MS',
   infraProviderMaxRetries: 'INFRA_PROVIDER_MAX_RETRIES',
   infraAllowDevTopup: 'INFRA_ALLOW_DEV_TOPUP',
   infraVoltTimeoutMs: 'INFRA_VOLT_TIMEOUT_MS',
+  accountAgePolicyOverrides: 'ACCOUNT_AGE_POLICY_OVERRIDES',
+  ownerEmails: 'OWNER_EMAILS',
+  adminToken: 'ADMIN_TOKEN',
 };
 
 export async function withServerTestEnv<T>(

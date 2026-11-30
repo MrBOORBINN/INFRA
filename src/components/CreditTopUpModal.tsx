@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, Zap, Sparkles, Check, ShieldCheck, CreditCard, ArrowRight, AlertTriangle } from 'lucide-react';
 
+import { auth } from '../firebase';
+
 interface CreditTopUpModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -33,15 +35,16 @@ export const CreditTopUpModal: React.FC<CreditTopUpModalProps> = ({
     setErrorMessage(null);
     setSuccessMessage(null);
     try {
-      const idToken = user?.getIdToken ? await user.getIdToken().catch(() => null) : null;
+      const idToken =
+        (await auth.currentUser?.getIdToken().catch(() => null)) ||
+        (user?.getIdToken ? await user.getIdToken().catch(() => null) : null);
+      if (!idToken) {
+        throw new Error('Authentication required. Please sign in to continue.');
+      }
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
+        'Authorization': `Bearer ${idToken}`,
       };
-      if (idToken) {
-        headers['Authorization'] = `Bearer ${idToken}`;
-      } else if (user?.uid) {
-        headers['X-Guest-Id'] = user.uid;
-      }
 
       const res = await fetch('/api/credits/topup', {
         method: 'POST',
@@ -99,7 +102,7 @@ export const CreditTopUpModal: React.FC<CreditTopUpModalProps> = ({
             {/* Header */}
             <div className="flex items-center gap-3 mb-5">
               <div className="w-10 h-10 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400">
-                <Zap size={20} className="animate-pulse" />
+                <Zap size={20} />
               </div>
               <div>
                 <h3 className="text-lg font-bold text-white flex items-center gap-2">

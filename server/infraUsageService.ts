@@ -1,11 +1,13 @@
 import fs from 'fs';
 import path from 'path';
 import { UserUsageSummary } from '../src/types';
+import { ProviderId } from './infraConfig';
+import { isSystemOwnerEmail } from './httpSecurity';
 
 export interface InfraUsageLedgerRecord {
   id: string;
   uid: string;
-  provider: 'gemini' | 'openai';
+  provider: ProviderId;
   modelId: string;
   modelTier: 'atom' | 'volt';
   inputTokens: number;
@@ -24,7 +26,7 @@ export interface InfraUsageLedgerRecord {
 
 export interface PersistedUsageBucket {
   userId: string;
-  tier: 'free' | 'pro' | 'owner';
+  tier: 'guest' | 'free' | 'pro' | 'owner';
   creditsRemaining: number;
   creditsAllocated: number;
   creditsRefillAt: number;
@@ -35,7 +37,6 @@ export interface PersistedUsageBucket {
   dailyQuotaLimit: number;
   dailyQuotaUsed: number;
   refillTimestamp: number;
-  // Real INFRA token & capability counters
   dailyRequestsUsed: number;
   dailyRequestLimit: number;
   dailyTokensUsed: number;
@@ -76,11 +77,14 @@ if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 const USAGE_FILE = path.join(DATA_DIR, 'infra_usage_ledger.json');
-const OWNER_EMAIL = 'ravimakwana2079@gmail.com';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MONTH_MS = 30 * DAY_MS;
 
-export function getDefaultInitialCredits(): number {
+export function getDefaultInitialCredits(isAnonymous: boolean = false): number {
+  if (isAnonymous) {
+    const rawGuest = Number(process.env.INFRA_GUEST_INITIAL_CREDITS ?? 10);
+    return Number.isFinite(rawGuest) ? Math.max(1, Math.round(rawGuest)) : 10;
+  }
   const raw = Number(process.env.INFRA_DEFAULT_USER_CREDITS ?? 70);
   return Number.isFinite(raw) ? Math.max(1, Math.round(raw)) : 70;
 }
@@ -123,47 +127,84 @@ const DEFAULT_MONTHLY_TOKEN_LIMIT = safeIntQuota(process.env.INFRA_MONTHLY_TOKEN
 const DEFAULT_DAILY_VISION_LIMIT = safeIntQuota(process.env.INFRA_DAILY_VISION_LIMIT, 50, 5);
 const DEFAULT_DAILY_TOOL_LIMIT = safeIntQuota(process.env.INFRA_DAILY_TOOL_LIMIT, 200, 10);
 
-const MODEL_PRICING_PER_1M_USD: Record<string, { input: number; output: number }> = {
-  'gemini-4-hydrogen': { input: 0.15, output: 0.60 },
-  'gemini-3.1-flash-lite': { input: 0.075, output: 0.30 },
-  'gemini-4-neon': { input: 1.25, output: 5.00 },
-  'gpt-4o': { input: 2.50, output: 10.00 },
-  'gpt-4o-mini': { input: 0.15, output: 0.60 },
-};
+function getGuestDailyRequestLimit(): number {
+  return safeIntQuota(process.env.INFRA_GUEST_DAILY_REQUEST_LIMIT, 10, 1);
+}
+
+function getGuestDailyTokenLimit(): number {
+  return safeIntQuota(process.env.INFRA_GUEST_DAILY_TOKEN_LIMIT, 25_000, 1000);
+}
 
 const userBuckets = new Map<string, PersistedUsageBucket>();
 const ledgerEntries: InfraUsageLedgerRecord[] = [];
 const activeReservations = new Map<string, QuotaReservation>();
 
-function normalizeBucketDefaults(uid: string, raw: Partial<PersistedUsageBucket>, owner: boolean): PersistedUsageBucket {
+function normalizeBucketDefaults(
+  uid: string,
+  raw: Partial<PersistedUsageBucket>,
+  owner: boolean,
+  isAnonymous: boolean = false
+): PersistedUsageBucket {
   const now = Date.now();
-  const initialCredits = getDefaultInitialCredits();
-  const refillAmt = getCreditRefillAmount();
+  const initialCredits = getDefaultInitialCredits(isAnonymous);
+  const refillAmt = isAnonymous ? initialCredits : getCreditRefillAmount();
   const cooldownMs = getCreditRefillCooldownMs();
+  const tier: PersistedUsageBucket['tier'] = owner
+    ? 'owner'
+    : isAnonymous
+    ? 'guest'
+    : raw.tier && raw.tier !== 'owner' && raw.tier !== 'guest'
+    ? raw.tier
+    : 'free';
+
+  const guestReqLimit = getGuestDailyRequestLimit();
+  const guestTokLimit = getGuestDailyTokenLimit();
+
   return {
     userId: uid,
-    tier: owner ? 'owner' : (raw.tier || 'free'),
-    creditsRemaining: typeof raw.creditsRemaining === 'number' && Number.isFinite(raw.creditsRemaining) ? Math.max(0, Math.round(raw.creditsRemaining)) : initialCredits,
-    creditsAllocated: typeof raw.creditsAllocated === 'number' && raw.creditsAllocated > 0 ? Math.round(raw.creditsAllocated) : initialCredits,
-    creditsRefillAt: typeof raw.creditsRefillAt === 'number' && Number.isFinite(raw.creditsRefillAt) ? Math.max(0, Math.round(raw.creditsRefillAt)) : 0,
-    lastRefillAt: typeof raw.lastRefillAt === 'number' && Number.isFinite(raw.lastRefillAt) ? Math.max(0, Math.round(raw.lastRefillAt)) : 0,
-    refillCooldownMs: typeof raw.refillCooldownMs === 'number' && raw.refillCooldownMs > 0 ? Math.round(raw.refillCooldownMs) : cooldownMs,
-    refillAmount: typeof raw.refillAmount === 'number' && raw.refillAmount > 0 ? Math.round(raw.refillAmount) : refillAmt,
-    totalCreditsSpent: typeof raw.totalCreditsSpent === 'number' && Number.isFinite(raw.totalCreditsSpent) ? Math.max(0, Math.round(raw.totalCreditsSpent)) : 0,
-    dailyQuotaLimit: owner ? 1_000_000 : (raw.dailyQuotaLimit || DEFAULT_DAILY_UNITS),
+    tier,
+    creditsRemaining:
+      typeof raw.creditsRemaining === 'number' && Number.isFinite(raw.creditsRemaining)
+        ? Math.max(0, Math.round(raw.creditsRemaining))
+        : initialCredits,
+    creditsAllocated:
+      typeof raw.creditsAllocated === 'number' && raw.creditsAllocated > 0
+        ? Math.round(raw.creditsAllocated)
+        : initialCredits,
+    creditsRefillAt:
+      typeof raw.creditsRefillAt === 'number' && Number.isFinite(raw.creditsRefillAt)
+        ? Math.max(0, Math.round(raw.creditsRefillAt))
+        : 0,
+    lastRefillAt:
+      typeof raw.lastRefillAt === 'number' && Number.isFinite(raw.lastRefillAt)
+        ? Math.max(0, Math.round(raw.lastRefillAt))
+        : 0,
+    refillCooldownMs:
+      typeof raw.refillCooldownMs === 'number' && raw.refillCooldownMs > 0
+        ? Math.round(raw.refillCooldownMs)
+        : cooldownMs,
+    refillAmount:
+      typeof raw.refillAmount === 'number' && raw.refillAmount > 0
+        ? Math.round(raw.refillAmount)
+        : refillAmt,
+    totalCreditsSpent:
+      typeof raw.totalCreditsSpent === 'number' && Number.isFinite(raw.totalCreditsSpent)
+        ? Math.max(0, Math.round(raw.totalCreditsSpent))
+        : 0,
+    dailyQuotaLimit: owner ? 1_000_000 : isAnonymous ? guestReqLimit : raw.dailyQuotaLimit || DEFAULT_DAILY_UNITS,
     dailyQuotaUsed: raw.dailyQuotaUsed || 0,
     refillTimestamp: raw.refillTimestamp || now + DAY_MS,
     dailyRequestsUsed: raw.dailyRequestsUsed || 0,
-    dailyRequestLimit: owner ? 1_000_000 : (raw.dailyRequestLimit || DEFAULT_DAILY_REQUEST_LIMIT),
+    dailyRequestLimit: owner ? 1_000_000 : isAnonymous ? guestReqLimit : raw.dailyRequestLimit || DEFAULT_DAILY_REQUEST_LIMIT,
     dailyTokensUsed: raw.dailyTokensUsed || 0,
-    dailyTokenLimit: owner ? 100_000_000 : (raw.dailyTokenLimit || DEFAULT_DAILY_TOKEN_LIMIT),
+    dailyTokenLimit: owner ? 100_000_000 : isAnonymous ? guestTokLimit : raw.dailyTokenLimit || DEFAULT_DAILY_TOKEN_LIMIT,
     monthlyTokensUsed: raw.monthlyTokensUsed || 0,
-    monthlyTokenLimit: owner ? 1_000_000_000 : (raw.monthlyTokenLimit || DEFAULT_MONTHLY_TOKEN_LIMIT),
+    monthlyTokenLimit: owner ? 1_000_000_000 : isAnonymous ? guestTokLimit * 5 : raw.monthlyTokenLimit || DEFAULT_MONTHLY_TOKEN_LIMIT,
     monthResetAt: raw.monthResetAt || now + MONTH_MS,
     visionRequestsUsed: raw.visionRequestsUsed || 0,
-    visionDailyLimit: owner ? 100_000 : (raw.visionDailyLimit || DEFAULT_DAILY_VISION_LIMIT),
+    visionDailyLimit: owner ? 100_000 : isAnonymous ? 3 : raw.visionDailyLimit || DEFAULT_DAILY_VISION_LIMIT,
     toolCallsUsed: raw.toolCallsUsed || 0,
-    toolDailyLimit: owner ? 100_000 : (raw.toolDailyLimit || DEFAULT_DAILY_TOOL_LIMIT),
+    toolDailyLimit: owner ? 100_000 : isAnonymous ? 5 : raw.toolDailyLimit || DEFAULT_DAILY_TOOL_LIMIT,
     totalRequests: raw.totalRequests || 0,
     totalInputTokens: raw.totalInputTokens || 0,
     totalOutputTokens: raw.totalOutputTokens || 0,
@@ -185,7 +226,11 @@ function loadPersistedState() {
         if (parsed.buckets && typeof parsed.buckets === 'object') {
           for (const [uid, b] of Object.entries(parsed.buckets)) {
             if (b && typeof b === 'object') {
-              userBuckets.set(uid, normalizeBucketDefaults(uid, b as Partial<PersistedUsageBucket>, (b as any).tier === 'owner'));
+              const bucketObj = b as Partial<PersistedUsageBucket>;
+              userBuckets.set(
+                uid,
+                normalizeBucketDefaults(uid, bucketObj, bucketObj.tier === 'owner', bucketObj.tier === 'guest')
+              );
             }
           }
         }
@@ -221,38 +266,43 @@ function persistState() {
 }
 
 export function isOwnerEmail(email?: string | null): boolean {
-  return Boolean(email && email.toLowerCase().trim() === OWNER_EMAIL);
-}
-
-export function estimateTokenCostUsd(modelId: string, inputTokens: number, outputTokens: number): number {
-  const lower = (modelId || '').toLowerCase();
-  const matched =
-    Object.entries(MODEL_PRICING_PER_1M_USD).find(([prefix]) => lower.startsWith(prefix))?.[1] ||
-    (lower.includes('gpt-4o-mini')
-      ? MODEL_PRICING_PER_1M_USD['gpt-4o-mini']
-      : lower.includes('gpt')
-      ? MODEL_PRICING_PER_1M_USD['gpt-4o']
-      : lower.includes('lite')
-      ? MODEL_PRICING_PER_1M_USD['gemini-3.1-flash-lite']
-      : MODEL_PRICING_PER_1M_USD['gemini-4-hydrogen']);
-
-  const cost =
-    (Math.max(0, inputTokens) / 1_000_000) * matched.input +
-    (Math.max(0, outputTokens) / 1_000_000) * matched.output;
-  return Number(cost.toFixed(6));
+  return isSystemOwnerEmail(email);
 }
 
 /**
- * Applies cooldown-based credit refill atomically if due and not already claimed.
- * Returns true if a refill was executed.
+ * Estimates API token cost in USD using model-tier rate heuristics (zero hardcoded vendor model strings).
  */
+export function estimateTokenCostUsd(modelId: string, inputTokens: number, outputTokens: number): number {
+  const lower = (modelId || '').toLowerCase();
+  let inputRate = 0.25;
+  let outputRate = 1.0;
+
+  if (/lite|mini|haiku|nano/.test(lower)) {
+    inputRate = 0.10;
+    outputRate = 0.40;
+  } else if (/opus/.test(lower)) {
+    inputRate = 15.0;
+    outputRate = 75.0;
+  } else if (/sonnet/.test(lower)) {
+    inputRate = 3.0;
+    outputRate = 15.0;
+  } else if (/codex|pro/.test(lower)) {
+    inputRate = 2.0;
+    outputRate = 8.0;
+  }
+
+  const cost =
+    (Math.max(0, inputTokens) / 1_000_000) * inputRate +
+    (Math.max(0, outputTokens) / 1_000_000) * outputRate;
+  return Number(cost.toFixed(6));
+}
+
 export function applyCooldownRefillIfDue(rec: PersistedUsageBucket, now: number = Date.now()): boolean {
   const refillAmount = Math.max(1, rec.refillAmount || getCreditRefillAmount());
   const cooldownMs = Math.max(100, rec.refillCooldownMs || getCreditRefillCooldownMs());
 
   if (rec.creditsRemaining <= 0) {
     if (rec.creditsRefillAt > 0 && now >= rec.creditsRefillAt) {
-      // Duplicate refill claim protection
       if (rec.lastRefillAt >= rec.creditsRefillAt) {
         return false;
       }
@@ -272,26 +322,28 @@ export function applyCooldownRefillIfDue(rec: PersistedUsageBucket, now: number 
 
 function ensureBucket(
   uid: string,
-  options?: { email?: string | null; creditsOverride?: number }
+  options?: { email?: string | null; creditsOverride?: number; isAnonymous?: boolean }
 ): PersistedUsageBucket {
   const safeUid = (uid || 'anonymous').trim() || 'anonymous';
   const now = Date.now();
-  const owner = isOwnerEmail(options?.email);
+  const isAnonymous = Boolean(options?.isAnonymous);
+  const owner = !isAnonymous && isOwnerEmail(options?.email);
   let rec = userBuckets.get(safeUid);
 
   if (!rec) {
     const initialCredits =
       typeof options?.creditsOverride === 'number'
         ? Math.max(0, Math.round(options.creditsOverride))
-        : getDefaultInitialCredits();
+        : getDefaultInitialCredits(isAnonymous);
     rec = normalizeBucketDefaults(
       safeUid,
       {
         creditsRemaining: initialCredits,
-        creditsAllocated: Math.max(getDefaultInitialCredits(), initialCredits),
+        creditsAllocated: Math.max(getDefaultInitialCredits(isAnonymous), initialCredits),
         creditsRefillAt: initialCredits === 0 ? now + getCreditRefillCooldownMs() : 0,
       },
-      owner
+      owner,
+      isAnonymous
     );
     userBuckets.set(safeUid, rec);
     persistState();
@@ -308,14 +360,32 @@ function ensureBucket(
     rec.visionDailyLimit = 100_000;
     rec.toolDailyLimit = 100_000;
     dirty = true;
+  } else if (!owner && rec.tier === 'owner') {
+    // Demote stale owner tier if OWNER_EMAILS changed
+    rec.tier = isAnonymous ? 'guest' : 'free';
+    rec.dailyQuotaLimit = isAnonymous ? getGuestDailyRequestLimit() : DEFAULT_DAILY_UNITS;
+    rec.dailyRequestLimit = isAnonymous ? getGuestDailyRequestLimit() : DEFAULT_DAILY_REQUEST_LIMIT;
+    rec.dailyTokenLimit = isAnonymous ? getGuestDailyTokenLimit() : DEFAULT_DAILY_TOKEN_LIMIT;
+    rec.monthlyTokenLimit = isAnonymous ? getGuestDailyTokenLimit() * 5 : DEFAULT_MONTHLY_TOKEN_LIMIT;
+    rec.visionDailyLimit = isAnonymous ? 3 : DEFAULT_DAILY_VISION_LIMIT;
+    rec.toolDailyLimit = isAnonymous ? 5 : DEFAULT_DAILY_TOOL_LIMIT;
+    dirty = true;
+  } else if (isAnonymous && rec.tier !== 'guest') {
+    rec.tier = 'guest';
+    rec.dailyRequestLimit = getGuestDailyRequestLimit();
+    rec.dailyTokenLimit = getGuestDailyTokenLimit();
+    rec.dailyQuotaLimit = getGuestDailyRequestLimit();
+    dirty = true;
   }
+
   if (typeof options?.creditsOverride === 'number' && options.creditsOverride !== rec.creditsRemaining) {
     rec.creditsRemaining = Math.max(0, Math.round(options.creditsOverride));
-    rec.creditsRefillAt = rec.creditsRemaining === 0 && rec.creditsRefillAt === 0
-      ? now + getCreditRefillCooldownMs()
-      : rec.creditsRemaining > 0
-      ? 0
-      : rec.creditsRefillAt;
+    rec.creditsRefillAt =
+      rec.creditsRemaining === 0 && rec.creditsRefillAt === 0
+        ? now + getCreditRefillCooldownMs()
+        : rec.creditsRemaining > 0
+        ? 0
+        : rec.creditsRefillAt;
     dirty = true;
   }
 
@@ -356,10 +426,11 @@ export function applyBucketSnapshotFromRemote(
     totalTokensUsed?: number;
     totalCreditsSpent?: number;
     email?: string | null;
+    isAnonymous?: boolean;
   }
 ): PersistedUsageBucket {
   const safeUid = (uid || 'anonymous').trim() || 'anonymous';
-  const rec = ensureBucket(safeUid, { email: remote.email });
+  const rec = ensureBucket(safeUid, { email: remote.email, isAnonymous: remote.isAnonymous });
   const now = Date.now();
   let inFlightReserved = 0;
   for (const resv of activeReservations.values()) {
@@ -395,8 +466,8 @@ export function applyBucketSnapshotFromRemote(
   return rec;
 }
 
-export function getCreditWalletState(uid: string, email?: string | null) {
-  const rec = ensureBucket(uid, { email });
+export function getCreditWalletState(uid: string, email?: string | null, isAnonymous: boolean = false) {
+  const rec = ensureBucket(uid, { email, isAnonymous });
   const now = Date.now();
   const refillAt = rec.creditsRemaining <= 0 ? rec.creditsRefillAt || now + getCreditRefillCooldownMs() : 0;
   const refillInMs = refillAt > 0 ? Math.max(0, refillAt - now) : 0;
@@ -419,7 +490,7 @@ export function getCreditWalletState(uid: string, email?: string | null) {
 
 export function getInfraUsageSummary(
   uid: string,
-  options?: { email?: string | null; creditsOverride?: number }
+  options?: { email?: string | null; creditsOverride?: number; isAnonymous?: boolean }
 ): UserUsageSummary {
   const rec = ensureBucket(uid, options);
   const now = Date.now();
@@ -458,13 +529,10 @@ export function getInfraUsageSummary(
   };
 }
 
-/**
- * Atomically checks and reserves a quota slot before launching model inference.
- * Protects against parallel bursts draining credits/limits below zero.
- */
 export function reserveInferenceQuota(params: {
   uid: string;
   email?: string | null;
+  isAnonymous?: boolean;
   creditsOverride?: number;
   hasVision?: boolean;
   deductCredit?: boolean;
@@ -480,7 +548,11 @@ export function reserveInferenceQuota(params: {
       summary: UserUsageSummary;
     } {
   const now = Date.now();
-  const rec = ensureBucket(params.uid, { email: params.email, creditsOverride: params.creditsOverride });
+  const rec = ensureBucket(params.uid, {
+    email: params.email,
+    creditsOverride: params.creditsOverride,
+    isAnonymous: params.isAnonymous,
+  });
   const owner = rec.tier === 'owner';
   const reserveAmount = Math.max(1, Math.round(params.reserveCredits ?? 1));
 
@@ -500,23 +572,29 @@ export function reserveInferenceQuota(params: {
         reason: buildCreditsExhaustedMessage(refillAt, now),
         refillAt,
         refillInMs: Math.max(0, refillAt - now),
-        summary: getInfraUsageSummary(rec.userId, { email: params.email }),
+        summary: getInfraUsageSummary(rec.userId, { email: params.email, isAnonymous: params.isAnonymous }),
       };
     }
     if (rec.dailyRequestsUsed >= rec.dailyRequestLimit) {
       return {
         allowed: false,
         code: 'DAILY_REQUEST_LIMIT_REACHED',
-        reason: `Daily INFRA request limit reached (${rec.dailyRequestLimit} requests/day).`,
-        summary: getInfraUsageSummary(rec.userId, { email: params.email }),
+        reason:
+          rec.tier === 'guest'
+            ? `Guest chat limit reached (${rec.dailyRequestLimit} requests/day). Sign in for full access.`
+            : `Daily INFRA request limit reached (${rec.dailyRequestLimit} requests/day).`,
+        summary: getInfraUsageSummary(rec.userId, { email: params.email, isAnonymous: params.isAnonymous }),
       };
     }
     if (rec.dailyTokensUsed >= rec.dailyTokenLimit) {
       return {
         allowed: false,
         code: 'DAILY_TOKEN_LIMIT_REACHED',
-        reason: `Daily INFRA token limit reached (${rec.dailyTokenLimit.toLocaleString()} tokens).`,
-        summary: getInfraUsageSummary(rec.userId, { email: params.email }),
+        reason:
+          rec.tier === 'guest'
+            ? `Guest daily token limit reached (${rec.dailyTokenLimit.toLocaleString()} tokens). Sign in to continue.`
+            : `Daily INFRA token limit reached (${rec.dailyTokenLimit.toLocaleString()} tokens).`,
+        summary: getInfraUsageSummary(rec.userId, { email: params.email, isAnonymous: params.isAnonymous }),
       };
     }
     if (rec.monthlyTokensUsed >= rec.monthlyTokenLimit) {
@@ -524,7 +602,7 @@ export function reserveInferenceQuota(params: {
         allowed: false,
         code: 'MONTHLY_TOKEN_LIMIT_REACHED',
         reason: `Monthly INFRA token limit reached (${rec.monthlyTokenLimit.toLocaleString()} tokens).`,
-        summary: getInfraUsageSummary(rec.userId, { email: params.email }),
+        summary: getInfraUsageSummary(rec.userId, { email: params.email, isAnonymous: params.isAnonymous }),
       };
     }
     if (params.hasVision && rec.visionRequestsUsed >= rec.visionDailyLimit) {
@@ -532,12 +610,11 @@ export function reserveInferenceQuota(params: {
         allowed: false,
         code: 'VISION_LIMIT_REACHED',
         reason: `Daily vision analysis limit reached (${rec.visionDailyLimit} requests/day).`,
-        summary: getInfraUsageSummary(rec.userId, { email: params.email }),
+        summary: getInfraUsageSummary(rec.userId, { email: params.email, isAnonymous: params.isAnonymous }),
       };
     }
   }
 
-  // Reserve atomically in memory immediately
   const deductCredit = !owner && params.deductCredit !== false;
   let actualReservedCredits = 0;
   if (deductCredit && rec.creditsRemaining > 0) {
@@ -572,17 +649,15 @@ export function reserveInferenceQuota(params: {
   return {
     allowed: true,
     reservation,
-    summary: getInfraUsageSummary(rec.userId, { email: params.email }),
+    summary: getInfraUsageSummary(rec.userId, { email: params.email, isAnonymous: params.isAnonymous }),
   };
 }
 
-/**
- * Finalizes usage with genuine provider-reported token counts, credit adjustment, and latency metrics.
- */
 export function settleInferenceQuota(params: {
   reservationId: string;
   email?: string | null;
-  provider: 'gemini' | 'openai';
+  isAnonymous?: boolean;
+  provider: ProviderId;
   modelId: string;
   modelTier: 'atom' | 'volt';
   inputTokens: number;
@@ -599,7 +674,7 @@ export function settleInferenceQuota(params: {
   const now = Date.now();
   const resv = activeReservations.get(params.reservationId);
   const uid = resv?.uid || 'anonymous';
-  const rec = ensureBucket(uid, { email: params.email });
+  const rec = ensureBucket(uid, { email: params.email, isAnonymous: params.isAnonymous });
 
   const alreadySettledOrMissing = !resv || resv.settled || resv.released;
   const reservedCredits = resv?.reservedCredits ?? 0;
@@ -632,7 +707,6 @@ export function settleInferenceQuota(params: {
   const totTok = Math.max(inTok + outTok, Math.round(params.totalTokens));
   const cost = estimateTokenCostUsd(params.modelId, inTok, outTok);
 
-  // Convert real tokens into proportional unit delta (beyond the 1 reserved unit)
   const additionalUnits = Math.max(0, Math.ceil(totTok / 500) - 1);
   rec.dailyQuotaUsed = Math.min(rec.dailyQuotaLimit, rec.dailyQuotaUsed + additionalUnits);
   rec.dailyTokensUsed += totTok;
@@ -644,7 +718,7 @@ export function settleInferenceQuota(params: {
   rec.toolCallsUsed += Math.max(0, Math.round(params.toolCallCount));
   rec.estimatedCostUsdTotal = Number((rec.estimatedCostUsdTotal + cost).toFixed(6));
   rec.lastProvider = params.provider;
-  rec.lastModel = params.modelTier === 'atom' ? 'INFRA ATOM' : 'INFRA VOLT';
+  rec.lastModel = params.modelId;
   rec.lastLatencyMs = Math.round(params.latencyMs);
   rec.updatedAt = new Date().toISOString();
 
@@ -679,15 +753,12 @@ export function settleInferenceQuota(params: {
   persistState();
 
   return {
-    summary: getInfraUsageSummary(rec.userId, { email: params.email }),
+    summary: getInfraUsageSummary(rec.userId, { email: params.email, isAnonymous: params.isAnonymous }),
     record,
     creditsCharged,
   };
 }
 
-/**
- * Releases reserved credit & request unit cleanly if inference aborted/failed before producing output.
- */
 export function releaseInferenceQuota(reservationId: string, options?: { refundCredit?: boolean; hadVision?: boolean }): void {
   const resv = activeReservations.get(reservationId);
   if (!resv || resv.settled || resv.released) return;
@@ -722,10 +793,10 @@ export function getUserUsageLedger(uid: string, limit: number = 30): InfraUsageL
 
 export function applyDirectUsageUnits(
   uid: string,
-  params: { email?: string | null; conversationId?: string; unitsUsed?: number; deductCredit?: boolean }
+  params: { email?: string | null; isAnonymous?: boolean; conversationId?: string; unitsUsed?: number; deductCredit?: boolean }
 ): UserUsageSummary {
   const now = Date.now();
-  const rec = ensureBucket(uid, { email: params.email });
+  const rec = ensureBucket(uid, { email: params.email, isAnonymous: params.isAnonymous });
   const units = Math.max(1, Math.round(params.unitsUsed || 1));
   if (rec.tier !== 'owner') {
     rec.dailyQuotaUsed = Math.min(rec.dailyQuotaLimit, rec.dailyQuotaUsed + units);
@@ -744,7 +815,7 @@ export function applyDirectUsageUnits(
   }
   rec.updatedAt = new Date().toISOString();
   persistState();
-  return getInfraUsageSummary(rec.userId, { email: params.email });
+  return getInfraUsageSummary(rec.userId, { email: params.email, isAnonymous: params.isAnonymous });
 }
 
 export function topupInfraUserCredits(
@@ -777,7 +848,7 @@ export function configureInfraUserQuota(
     lastRefillAt?: number;
     refillCooldownMs?: number;
     refillAmount?: number;
-    tier?: 'free' | 'pro' | 'owner';
+    tier?: 'guest' | 'free' | 'pro' | 'owner';
   }
 ): UserUsageSummary {
   const now = Date.now();
@@ -813,4 +884,66 @@ export function clearInfraUserUsage(uid: string): void {
     if (ledgerEntries[i].uid === safeUid) ledgerEntries.splice(i, 1);
   }
   persistState();
+}
+
+export function getAdminUsageOverview() {
+  const users = Array.from(userBuckets.values())
+    .map((b) => ({
+      uid: b.userId,
+      tier: b.tier,
+      creditsRemaining: b.creditsRemaining,
+      creditsAllocated: b.creditsAllocated,
+      dailyRequestsUsed: b.dailyRequestsUsed,
+      dailyRequestLimit: b.dailyRequestLimit,
+      dailyTokensUsed: b.dailyTokensUsed,
+      dailyTokenLimit: b.dailyTokenLimit,
+      totalRequests: b.totalRequests,
+      totalTokens: b.totalTokens,
+      estimatedCostUsdTotal: Number(b.estimatedCostUsdTotal.toFixed(6)),
+      lastProvider: b.lastProvider || null,
+      lastModel: b.lastModel || null,
+      updatedAt: b.updatedAt,
+    }))
+    .sort((a, b) => b.totalTokens - a.totalTokens);
+
+  const totals = users.reduce(
+    (acc, u) => {
+      acc.totalUsers += 1;
+      acc.totalRequests += u.totalRequests;
+      acc.totalTokens += u.totalTokens;
+      acc.totalEstimatedCostUsd = Number((acc.totalEstimatedCostUsd + u.estimatedCostUsdTotal).toFixed(6));
+      return acc;
+    },
+    { totalUsers: 0, totalRequests: 0, totalTokens: 0, totalEstimatedCostUsd: 0 }
+  );
+
+  return {
+    totals,
+    users: users.slice(0, 100),
+    recentLedger: ledgerEntries.slice(-50).reverse(),
+  };
+}
+
+export function resetUserQuotaByAdmin(targetUid: string): UserUsageSummary {
+  const safeUid = (targetUid || '').trim();
+  if (!safeUid) throw new Error('targetUid is required.');
+  const existing = userBuckets.get(safeUid);
+  const isGuest = existing?.tier === 'guest';
+  const refillAmt = isGuest ? getDefaultInitialCredits(true) : getCreditRefillAmount();
+  const updated = configureInfraUserQuota(safeUid, {
+    creditsRemaining: refillAmt,
+    creditsRefillAt: 0,
+    dailyQuotaLimit: existing?.dailyQuotaLimit,
+  });
+  const rec = userBuckets.get(safeUid);
+  if (rec) {
+    rec.dailyQuotaUsed = 0;
+    rec.dailyRequestsUsed = 0;
+    rec.dailyTokensUsed = 0;
+    rec.visionRequestsUsed = 0;
+    rec.toolCallsUsed = 0;
+    rec.updatedAt = new Date().toISOString();
+    persistState();
+  }
+  return updated;
 }

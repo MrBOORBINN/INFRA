@@ -252,6 +252,36 @@
         "updatedAt": { "type": "timestamp" }
       },
       "required": ["uid", "credits", "creditsAllocated", "creditsRefillAt", "lastRefillAt", "refillCooldownMs", "refillAmount", "totalTokensUsed", "totalCreditsSpent", "updatedAt"]
+    },
+    "AgentTask": {
+      "title": "AgentTask",
+      "description": "Persistent cross-chat background agent task record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "conversationTitle": { "type": "string", "maxLength": 200 },
+        "title": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["queued", "running", "completed", "failed", "cancelled"] },
+        "progress": { "type": "number" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["id", "userId", "title", "status", "updatedAt"]
+    },
+    "Feedback": {
+      "title": "Feedback",
+      "description": "Immutable user reaction feedback log entry",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "messageId": { "type": "string", "maxLength": 128 },
+        "reaction": { "type": "string", "enum": ["thumbs_up", "thumbs_down", "heart"] },
+        "contentPreview": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "timestamp" }
+      },
+      "required": ["userId", "sessionId", "messageId", "createdAt"]
     }
   },
   "firestore": {
@@ -267,6 +297,10 @@
       "schema": "KnowledgeNode",
       "description": "User personal knowledge graph nodes"
     },
+    "users/{userId}/tasks/{taskId}": {
+      "schema": "AgentTask",
+      "description": "User background agent tasks"
+    },
     "users/{userId}/privateVault/{itemId}": {
       "schema": "PrivateVaultItem",
       "description": "User client-encrypted Private Vault items"
@@ -274,6 +308,10 @@
     "users/{userId}/billing/wallet": {
       "schema": "BillingWallet",
       "description": "Per-UID credit balance, cooldown refill schedule, and total usage metrics"
+    },
+    "feedback/{feedbackId}": {
+      "schema": "Feedback",
+      "description": "User message reaction feedback entries"
     },
     "sessions/{sessionId}": {
       "schema": "Session",

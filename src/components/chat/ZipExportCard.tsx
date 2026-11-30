@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Archive, Download, ShieldCheck, FileCode2 } from 'lucide-react';
 import { ZipExportMetadata } from '../../types';
+import { auth } from '../../firebase';
 
 interface ZipExportCardProps {
   metadata: ZipExportMetadata;
@@ -8,10 +9,41 @@ interface ZipExportCardProps {
 }
 
 export const ZipExportCard: React.FC<ZipExportCardProps> = ({ metadata, downloadUrl }) => {
+  const [downloading, setDownloading] = useState(false);
+
   const formatBytes = (bytes: number) => {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const handleAuthenticatedDownload = async () => {
+    if (downloading || !downloadUrl) return;
+    setDownloading(true);
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+      const headers: Record<string, string> = {};
+      if (idToken) {
+        headers['Authorization'] = `Bearer ${idToken}`;
+      }
+      const res = await fetch(downloadUrl, { headers });
+      if (!res.ok) {
+        throw new Error(`Export download failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = metadata.fileName || 'infra-export.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+      console.warn('[ZipExportCard] Download failed:', err);
+    } finally {
+      setDownloading(false);
+    }
   };
 
   return (
@@ -29,14 +61,15 @@ export const ZipExportCard: React.FC<ZipExportCardProps> = ({ metadata, download
           </div>
         </div>
 
-        <a
-          href={downloadUrl}
-          download={metadata.fileName}
-          className="px-3.5 py-2 rounded-xl bg-[#4285f4] hover:bg-[#3367d6] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors"
+        <button
+          type="button"
+          onClick={handleAuthenticatedDownload}
+          disabled={downloading}
+          className="px-3.5 py-2 rounded-xl bg-[#4285f4] hover:bg-[#3367d6] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer disabled:opacity-50"
         >
           <Download size={14} />
-          <span>Download ZIP</span>
-        </a>
+          <span>{downloading ? 'Downloading...' : 'Download ZIP'}</span>
+        </button>
       </div>
 
       <div className="flex items-center gap-2 text-[11px] text-emerald-400 font-mono">

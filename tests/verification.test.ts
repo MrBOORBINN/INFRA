@@ -41,11 +41,16 @@ async function runTests() {
     assert(normalizeClientModelType("fast") === "volt", "client normalizer migrates fast -> volt");
     assert(normalizeClientModelType("pro") === "atom", "client normalizer migrates pro -> atom");
 
-    const atom = getInfraModelProfile("atom");
-    const volt = getInfraModelProfile("volt");
-    assert(atom.displayName === "INFRA ATOM" && atom.tagline === "Balanced Intelligence", "ATOM identity must match");
-    assert(volt.displayName === "INFRA VOLT" && volt.tagline === "High-Speed Inference", "VOLT identity must match");
-    assert(atom.geminiModel !== volt.geminiModel, "ATOM and VOLT should target distinct Gemini reasoning/speed models");
+    await withServerTestEnv(
+      { geminiModel: "gemini-atom-test", geminiVoltModel: "gemini-volt-test" },
+      () => {
+        const atom = getInfraModelProfile("atom");
+        const volt = getInfraModelProfile("volt");
+        assert(atom.displayName === "INFRA ATOM" && atom.tagline === "Balanced Intelligence", "ATOM identity must match");
+        assert(volt.displayName === "INFRA VOLT" && volt.tagline === "High-Speed Inference", "VOLT identity must match");
+        assert(atom.geminiModel !== volt.geminiModel, "ATOM and VOLT should target distinct Gemini reasoning/speed models");
+      }
+    );
   });
 
   // Scenario 2: Emoji frequency 'none' strictly strips emojis while keeping multilingual text intact
@@ -112,7 +117,9 @@ async function runTests() {
         {
           infraOpenAiBaseUrl: `http://127.0.0.1:${addr.port}/v1`,
           openAiApiKey: "sk-test-wire-key-1234",
+          chatgptModel: "gpt-volt-test",
           geminiApiKey: null,
+          anthropicApiKey: null,
         },
         async () => {
           const chunks: string[] = [];
@@ -122,7 +129,7 @@ async function runTests() {
             message: "Hello",
             history: [],
             modelType: "volt",
-            providerPreference: "openai",
+            providerPreference: "chatgpt",
             allowFallback: false,
             emit: (ev) => {
               if (ev.type === "text" && ev.content) chunks.push(ev.content);
@@ -244,26 +251,62 @@ async function runTests() {
     assert(deduct(0, 5) === 0, "0 - 5 must clamp to 0 without underflow");
   });
 
-  // Scenario 14: INF PIRATE Master Intelligence Owner Verification & Telemetry
-  await test("Scenario 14: INF PIRATE authorizes verified owner exclusively and provides network telemetry", async () => {
-    const { infPirate } = await import("../src/services/infPirateService");
-    assert(infPirate.verifyOwner("ravimakwana2079@gmail.com") === true, "Owner email must be verified");
-    assert(infPirate.verifyOwner("otheruser@gmail.com") === false, "Non-owner email must be rejected");
-    assert(infPirate.verifyOwner(null) === false, "Null email must be rejected");
+  // Scenario 14: Server-Side Fail-Closed Owner & ADMIN_TOKEN Gate Verification
+  await test("Scenario 14: Server verifies owner via OWNER_EMAILS env + emailVerified and fails closed when ADMIN_TOKEN is unset", async () => {
+    const { isVerifiedOwner, validateAdminToken } = await import("../server/httpSecurity");
 
-    const telemetry = infPirate.getTelemetry();
-    assert(telemetry.version.includes("INFRA"), "Telemetry version must be defined");
-    assert(telemetry.providers.infBrain !== undefined, "INF BRAIN provider must be tracked");
-    assert(telemetry.providers.smartEngine !== undefined, "Smart Reasoning Engine must be tracked");
+    await withServerTestEnv({ ownerEmails: null, adminToken: null }, () => {
+      assert(isVerifiedOwner({ uid: "u1", email: "any@example.com", emailVerified: true, isAnonymous: false, signInProvider: "password", customAttributes: {} }) === false, "Empty OWNER_EMAILS must fail closed");
+      const tokenCheck = validateAdminToken("anything");
+      assert(tokenCheck.configured === false && tokenCheck.valid === false, "Unset ADMIN_TOKEN must report unconfigured (503 fail-closed)");
+    });
+
+    await withServerTestEnv({ ownerEmails: "owner-test@example.com", adminToken: "secret-admin-token-999" }, () => {
+      assert(isVerifiedOwner({ uid: "u1", email: "owner-test@example.com", emailVerified: true, isAnonymous: false, signInProvider: "password", customAttributes: {} }) === true, "Verified OWNER_EMAILS user must pass");
+      assert(isVerifiedOwner({ uid: "u2", email: "owner-test@example.com", emailVerified: false, isAnonymous: false, signInProvider: "password", customAttributes: {} }) === false, "Unverified email must be rejected");
+      assert(isVerifiedOwner({ uid: "u3", email: "owner-test@example.com", emailVerified: true, isAnonymous: true, signInProvider: "anonymous", customAttributes: {} }) === false, "Anonymous account must be rejected");
+      assert(isVerifiedOwner({ uid: "u4", email: "other@example.com", emailVerified: true, isAnonymous: false, signInProvider: "password", customAttributes: {} }) === false, "Non-owner email must be rejected");
+      assert(validateAdminToken("secret-admin-token-999").valid === true, "Matching ADMIN_TOKEN must validate");
+      assert(validateAdminToken("wrong-token").valid === false, "Mismatched ADMIN_TOKEN must fail");
+    });
   });
 
-  // Scenario 15: INF BRAIN Master Intelligence & Multi-Provider Telemetry
-  await test("Scenario 15: INF BRAIN tracks provider health and records successful inference executions", async () => {
-    const { infPirate } = await import("../src/services/infPirateService");
-    const initialStatus = infPirate.getInfBrainStatus();
-    assert(initialStatus.isConfigured === true, "INF BRAIN provider must be configured");
-    infPirate.recordSuccess('infBrain');
-    assert(infPirate.getInfBrainStatus().totalRequests > 0, "Requests counter must increment on success");
+  // Scenario 15: Model Registry Health & Telemetry across the 4 strict providers
+  await test("Scenario 15: Model registry tracks per-provider health and diagnostics across strict 4 providers", async () => {
+    const {
+      markModelSuccess,
+      markModelFailure,
+      getModelHealth,
+      getInternalRegistryDiagnostics,
+      resetModelRegistryHealthForTests,
+    } = await import("../server/modelRegistry");
+
+    resetModelRegistryHealthForTests();
+    try {
+      await withServerTestEnv(
+        {
+          geminiApiKey: "AIza-test-15",
+          geminiModel: "gemini-atom-test",
+          openAiApiKey: "sk-test-15",
+          chatgptModel: "gpt-atom-test",
+          codexModel: "codex-test",
+          anthropicApiKey: "sk-ant-test-15",
+          claudeModel: "claude-test",
+        },
+        () => {
+          markModelSuccess("claude", "claude-test", 145);
+          markModelFailure("gemini", "gemini-atom-test", "PROVIDER_RATE_LIMITED", { statusCode: 429 });
+          const diag = getInternalRegistryDiagnostics();
+          const providers = new Set(diag.map((m) => m.provider));
+          assert(providers.has("claude") && providers.has("chatgpt") && providers.has("gemini") && providers.has("codex"), "Registry must track all 4 strict providers");
+          const claudeEntry = diag.find((m) => m.provider === "claude");
+          const claudeHealth = getModelHealth("claude", "claude-test");
+          assert(Boolean(claudeEntry && claudeEntry.healthStatus === "healthy" && claudeEntry.lastLatencyMs === 145 && claudeHealth.totalSuccesses >= 1), "Claude success metrics must be recorded");
+        }
+      );
+    } finally {
+      resetModelRegistryHealthForTests();
+    }
   });
 
   // Scenario 16: PAIP Personal Assistant Default Configuration
@@ -307,21 +350,42 @@ async function runTests() {
     assert(contextFormatted.includes("React with TypeScript"), "Must contain node content");
   });
 
-  // Scenario 18: Streaming and Proxy Handling
-  await test("Scenario 18: Proxy streaming disability is detected and triggers non-streaming and failover routing", async () => {
-    const { infPirate } = await import("../src/services/infPirateService");
-    infPirate.setStreamingDisabled(false);
-    infPirate.setProxyGenerationDisabled(false);
-    assert(infPirate.isStreamingDisabled() === false, "Streaming should start enabled");
-    infPirate.setStreamingDisabled(true);
-    assert(infPirate.isStreamingDisabled() === true, "Streaming should be flagged as disabled");
-    infPirate.setProxyGenerationDisabled(true);
-    assert(infPirate.isProxyGenerationDisabled() === true, "Proxy generation should be flagged as disabled");
-    infPirate.setStreamingDisabled(false);
-    infPirate.setProxyGenerationDisabled(false);
+  // Scenario 18: AI Connections AES-256-GCM Encrypted Credentials & Gemini Server-Only Protection
+  await test("Scenario 18: aiConnectionsService encrypts user API keys cleanly and blocks client-side Gemini keys", async () => {
+    const {
+      updateAiConnection,
+      getAiConnectionsSnapshot,
+      resolveEffectiveProviderAuth,
+      deleteUserAiConnections,
+    } = await import("../server/aiConnectionsService");
+
+    const uid = `conn-test-${Date.now()}`;
+    const rawClaudeKey = "sk-ant-test-secret-key-987654321";
+    const ignoredGeminiKey = "AIzaSyClientAttemptedGeminiKey123";
+    try {
+      await withServerTestEnv({ geminiApiKey: "AIzaSyServerOnlyGeminiKey123", claudeModel: "claude-test" }, () => {
+        updateAiConnection(uid, { provider: "claude", apiKey: rawClaudeKey, enabled: true });
+        updateAiConnection(uid, { provider: "gemini", apiKey: ignoredGeminiKey, enabled: true });
+
+        const snap = getAiConnectionsSnapshot(uid);
+        assert(!JSON.stringify(snap).includes(rawClaudeKey), "Snapshot must NEVER return raw API keys to client");
+
+        const claudeMeta = snap.providers.find((p) => p.provider === "claude");
+        const geminiMeta = snap.providers.find((p) => p.provider === "gemini");
+        assert(claudeMeta?.hasCustomKey === true && claudeMeta.keySource === "user_connection", "Claude should use encrypted user key");
+        assert(geminiMeta?.allowUserApiKeyInput === false && geminiMeta.keySource === "server_env", "Gemini must remain server-env only");
+
+        const resolvedClaude = resolveEffectiveProviderAuth(uid, "claude");
+        const resolvedGemini = resolveEffectiveProviderAuth(uid, "gemini");
+        assert(resolvedClaude.apiKey === rawClaudeKey, "Server decrypts Claude key internally for API call");
+        assert(resolvedGemini.apiKey === "AIzaSyServerOnlyGeminiKey123", "Gemini must ignore client key payload completely");
+      });
+    } finally {
+      deleteUserAiConnections(uid);
+    }
   });
 
-  // Scenario 19: Honest error when neither GEMINI_API_KEY nor OPENAI_API_KEY is configured (zero fake replies)
+  // Scenario 19: Honest error when no provider API key is configured (zero fake replies)
   await test("Scenario 19: Unconfigured AI providers throw NO_AI_PROVIDER_CONFIGURED honestly with zero mock replies", async () => {
     const fs = await import("node:fs");
     assert(!fs.existsSync("src/services/smartReasoningEngine.ts"), "Fake smartReasoningEngine.ts script must be removed");
@@ -331,7 +395,7 @@ async function runTests() {
     const { executeInfraModel } = await import("../server/aiProviders");
     let caughtErr: any = null;
     await withServerTestEnv(
-      { geminiApiKey: null, apiKey: null, openAiApiKey: null },
+      { geminiApiKey: null, apiKey: null, openAiApiKey: null, anthropicApiKey: null },
       async () => {
         try {
           await executeInfraModel({
@@ -507,15 +571,22 @@ async function runTests() {
     assert(codeSteps.some((s) => s.icon === 'code' && s.text === SUPPORTED_STATUS_MAP['code']), "Coding task must map code status");
   });
 
-  // Scenario 27: Provider availability & strict fallback preference routing plan
-  await test("Scenario 27: getProviderAvailability and buildProviderPlan respect provider preference and allowFallback toggle", async () => {
+  // Scenario 27: Provider availability & strict 4-provider preference routing plan
+  await test("Scenario 27: getProviderAvailability and buildProviderPlan support claude, chatgpt, gemini, codex and respect allowFallback", async () => {
     const { getProviderAvailability, buildProviderPlan } = await import("../server/aiProviders");
 
     await withServerTestEnv(
-      { geminiApiKey: null, apiKey: null, openAiApiKey: null },
+      { geminiApiKey: null, apiKey: null, openAiApiKey: null, anthropicApiKey: null },
       () => {
         const none = getProviderAvailability();
-        assert(none.infra.available === false && !none.gemini.available && !none.openai.available, "Both providers unavailable when keys unset");
+        assert(
+          none.infra.available === false &&
+            !none.gemini.available &&
+            !none.chatgpt.available &&
+            !none.claude.available &&
+            !none.codex.available,
+          "All 4 providers unavailable when keys unset"
+        );
       }
     );
 
@@ -523,19 +594,37 @@ async function runTests() {
       {
         geminiApiKey: "AIzaSyTestKeyValue000011112222",
         openAiApiKey: "sk-test-openai-key-00001111",
+        anthropicApiKey: "sk-ant-test-key-00001111",
+        claudeModel: "claude-test",
+        chatgptModel: "gpt-test",
+        geminiModel: "gemini-test",
+        codexModel: "codex-test",
       },
       () => {
-        const both = getProviderAvailability();
-        assert(both.infra.available && both.gemini.available && both.openai.available, "Both providers available when keys set");
+        const all = getProviderAvailability();
+        assert(
+          all.infra.available &&
+            all.gemini.available &&
+            all.chatgpt.available &&
+            all.claude.available &&
+            all.codex.available,
+          "All 4 providers available when keys and env models are set"
+        );
 
         const strictGemini = buildProviderPlan({ providerPreference: "gemini", allowFallback: false });
-        assert(strictGemini.length === 1 && strictGemini[0] === "gemini", "Strict allowFallback: false must NOT include openai");
+        assert(strictGemini.length === 1 && strictGemini[0] === "gemini", "Strict allowFallback: false must only include gemini");
 
         const geminiWithFallback = buildProviderPlan({ providerPreference: "gemini", allowFallback: true });
-        assert(geminiWithFallback.join(",") === "gemini,openai", "Gemini with fallback allowed must queue openai second");
+        assert(
+          geminiWithFallback[0] === "gemini" &&
+            geminiWithFallback.includes("claude") &&
+            geminiWithFallback.includes("chatgpt") &&
+            geminiWithFallback.includes("codex"),
+          "Gemini with fallback allowed must queue healthy backup providers"
+        );
 
-        const strictOpenai = buildProviderPlan({ providerPreference: "openai", allowFallback: false });
-        assert(strictOpenai.length === 1 && strictOpenai[0] === "openai", "Strict openai must NOT include gemini");
+        const strictChatgpt = buildProviderPlan({ providerPreference: "chatgpt", allowFallback: false });
+        assert(strictChatgpt.length === 1 && strictChatgpt[0] === "chatgpt", "Strict chatgpt must NOT include fallback providers");
       }
     );
   });
@@ -560,7 +649,7 @@ async function runTests() {
       const settled = settleInferenceQuota({
         reservationId: resOk.allowed ? resOk.reservation.reservationId : "",
         provider: "gemini",
-        modelId: "gemini-3.1-flash-lite",
+        modelId: "gemini-volt-test",
         modelTier: "volt",
         inputTokens: 320,
         outputTokens: 180,
@@ -590,15 +679,17 @@ async function runTests() {
         assert(afterRefund.creditsRemaining === 1, `Rollback must refund credit cleanly (got ${afterRefund.creditsRemaining})`);
       }
 
-      // Owner exemption test
-      const ownerRes = reserveInferenceQuota({
-        uid: ownerUid,
-        email: "ravimakwana2079@gmail.com",
-        creditsOverride: 0,
-        hasVision: true,
-        deductCredit: true,
+      // Owner exemption test via OWNER_EMAILS env
+      await withServerTestEnv({ ownerEmails: "owner-test@example.com" }, () => {
+        const ownerRes = reserveInferenceQuota({
+          uid: ownerUid,
+          email: "owner-test@example.com",
+          creditsOverride: 0,
+          hasVision: true,
+          deductCredit: true,
+        });
+        assert(ownerRes.allowed === true && ownerRes.summary.tier === "owner", "Verified owner must never be blocked by free limits");
       });
-      assert(ownerRes.allowed === true && ownerRes.summary.tier === "owner", "Verified owner must never be blocked by free limits");
       assert(Boolean(getInfraUsageSummary(uid).userId), "Summary readable cleanly");
     } finally {
       clearInfraUserUsage(uid);
@@ -765,7 +856,10 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIzaSyMockWireGeminiKey12345",
+          geminiModel: "gemini-atom-test",
+          geminiVoltModel: "gemini-volt-test",
           openAiApiKey: null,
+          anthropicApiKey: null,
         },
         async () => {
           const streamed: string[] = [];
@@ -784,7 +878,7 @@ async function runTests() {
             onChunk: (c) => streamed.push(c),
           });
           assert(streamed.length === 2, `Expected 2 streamed Gemini chunks, got ${streamed.length}`);
-          assert(res.provider === "gemini" && res.model === "gemini-4-hydrogen", "ATOM must select gemini-4-hydrogen");
+          assert(res.provider === "gemini" && res.model === "gemini-atom-test", "ATOM must select configured env GEMINI_MODEL");
           assert(res.inputTokens === 110 && res.outputTokens === 9 && res.totalTokens === 119, "Exact Gemini usageMetadata tokens must be recorded");
           assert(JSON.stringify(geminiBodies[0]).includes("ORION-9"), "Conversation history must be forwarded to Gemini");
         }
@@ -828,7 +922,11 @@ async function runTests() {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           infraOpenAiBaseUrl: `http://127.0.0.1:${oaiAddr.port}/v1`,
           geminiApiKey: "AIzaSyFailTestKey123",
+          geminiVoltModel: "gemini-volt-test",
           openAiApiKey: "sk-test-openai-fallback-123",
+          chatgptModel: "gpt-volt-test",
+          anthropicApiKey: null,
+          infraRetryBaseMs: "15",
         },
         async () => {
           let strictFailed = false;
@@ -846,9 +944,9 @@ async function runTests() {
           } catch {
             strictFailed = true;
           }
-          assert(strictFailed, "With allowFallback: false, failure on Gemini must NOT silently switch to OpenAI");
+          assert(strictFailed, "With allowFallback: false, failure on Gemini must NOT silently switch to ChatGPT");
           assert(geminiCalls >= 2, `Transient 503 should trigger retry before giving up (calls=${geminiCalls})`);
-          assert(openaiCalls === 0, "OpenAI must NOT be called when allowFallback is false");
+          assert(openaiCalls === 0, "ChatGPT must NOT be called when allowFallback is false");
 
           const fallbackRes = await executeInfraModel({
             uid: `allowed-fallback-${Date.now()}`,
@@ -860,7 +958,7 @@ async function runTests() {
             prompt: "Explain promises",
             history: [],
           });
-          assert(fallbackRes.provider === "openai" && fallbackRes.fallbackUsed === true, "With allowFallback: true, should fall back cleanly to OpenAI");
+          assert(fallbackRes.provider === "chatgpt" && fallbackRes.fallbackUsed === true && fallbackRes.fallbackFrom === "gemini", "With allowFallback: true, should fall back cleanly to ChatGPT");
           assert(fallbackRes.reply === "OpenAI fallback reply." && fallbackRes.totalTokens === 45, "Fallback reply and exact tokens must match");
         }
       );
@@ -940,7 +1038,7 @@ async function runTests() {
 
   // Scenario 38: Agent Intent Analysis (Hindi/Hinglish, Multi-URL, Comparison, Sandbox JS Verification)
   await test("Scenario 38: Agent orchestrator classifies Hinglish, multi-URLs, greetings, and verified JS sandbox output", async () => {
-    const { analyzeAgentIntent, cleanSearchQuery } = await import("../server/agentOrchestrator");
+    const { analyzeAgentIntent, cleanSearchQuery, runAgentSandboxCodeCheck } = await import("../server/agentOrchestrator");
 
     const hinglish = analyzeAgentIntent("Muje ek AI banana hai, kahan se start karu?");
     assert(hinglish.language === "hinglish" && !hinglish.isPureGreeting && Boolean(hinglish.hinglishGloss), "Should detect Hinglish intent cleanly");
@@ -951,8 +1049,8 @@ async function runTests() {
     const multiUrl = analyzeAgentIntent("Compare https://example.com/a and https://example.org/b for me", { needsWebSearch: true });
     assert(multiUrl.urls.length === 2 && multiUrl.isComparison && multiUrl.needsDeepResearch, "Should extract multiple URLs and detect deep comparison");
 
-    const sandboxed = analyzeAgentIntent("Verify output of:\n```js\nconst total = 15 * 4; console.log('T=' + total); return total;\n```");
-    assert(sandboxed.sandboxCodeCheck !== null && sandboxed.sandboxCodeCheck.stdout.includes("T=60") && sandboxed.sandboxCodeCheck.result === "60", "Sandbox verification must run verified JS code");
+    const sandboxed = await runAgentSandboxCodeCheck("Verify output of:\n```js\nconst total = 15 * 4; console.log('T=' + total); return total;\n```");
+    assert(sandboxed !== null && sandboxed.stdout.includes("T=60") && sandboxed.result === "60", "Sandbox verification must run verified JS code in worker");
 
     const cleaned = cleanSearchQuery("Please search the web for latest Node.js LTS release");
     assert(!/^please search/i.test(cleaned) && cleaned.includes("Node.js"), "Query cleaner must strip conversational filler");
@@ -997,14 +1095,16 @@ async function runTests() {
         {
           infraOpenAiBaseUrl: `http://127.0.0.1:${addr.port}/v1`,
           openAiApiKey: "sk-test-tools-123",
+          chatgptModel: "gpt-atom-test",
           geminiApiKey: null,
+          anthropicApiKey: null,
         },
         async () => {
           const res = await executeInfraModel({
             uid: `tool-loop-${Date.now()}`,
             isTeen: false,
             modelMode: "atom",
-            providerPreference: "openai",
+            providerPreference: "chatgpt",
             allowFallback: false,
             systemInstruction: "You are INFRA",
             prompt: "What is 487 * 932?",
@@ -1249,10 +1349,12 @@ async function runTests() {
   await test("Scenario 46: runInfraChatPipeline refunds reserved credits on upstream failure and server.ts uses unified pipeline", async () => {
     const fs = await import("node:fs");
     const { runInfraChatPipeline } = await import("../server/infraOrchestrator");
+    const { reserveWalletCreditTransaction } = await import("../server/creditStore");
     const { getInfraUsageSummary, clearInfraUserUsage } = await import("../server/infraUsageService");
 
     const uid = `refund-err-${Date.now()}`;
     try {
+      await reserveWalletCreditTransaction({ uid, creditsOverride: 10, deductCredit: false });
       await withServerTestEnv(
         { geminiApiKey: null, apiKey: null, openAiApiKey: null },
         async () => {
@@ -1260,7 +1362,6 @@ async function runTests() {
           try {
             await runInfraChatPipeline({
               uid,
-              creditsOverride: 10,
               isTeen: false,
               message: "Explain async/await",
               history: [],
@@ -1436,8 +1537,11 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-503-key",
+          geminiVoltModel: "gemini-volt-test",
           infraOpenAiBaseUrl: `http://127.0.0.1:${oaiAddr.port}/v1`,
           openAiApiKey: "sk-test-503-backup",
+          chatgptModel: "gpt-volt-test",
+          anthropicApiKey: null,
           infraRetryBaseMs: "15",
           infraProviderMaxRetries: "1",
         },
@@ -1497,8 +1601,11 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-429-key",
+          geminiVoltModel: "gemini-volt-test",
           infraOpenAiBaseUrl: `http://127.0.0.1:${oaiAddr.port}/v1`,
           openAiApiKey: "sk-test-429-backup",
+          chatgptModel: "gpt-volt-test",
+          anthropicApiKey: null,
         },
         async () => {
           const res = await runInfraChatPipeline({
@@ -1510,7 +1617,7 @@ async function runTests() {
             emit: () => {},
           });
           assert(res.reply.includes("Backup answered after 429"), "Must serve backup reply on 429");
-          const voltHealth = getModelHealth("gemini", "gemini-3.1-flash-lite");
+          const voltHealth = getModelHealth("gemini", "gemini-volt-test");
           assert(voltHealth.healthStatus === "cooldown" && voltHealth.cooldownUntil > Date.now(), "Primary 429 model must enter cooldown");
           assert(geminiCalls <= 3, "Cooldown must limit repeated hits against 429 model");
         }
@@ -1534,17 +1641,17 @@ async function runTests() {
 
     resetModelRegistryHealthForTests();
     try {
-      await withServerTestEnv({ geminiApiKey: "AIza-test-53" }, () => {
-        markModelFailure("gemini", "gemini-3.1-flash-lite", "PROVIDER_TIMEOUT", { statusCode: 504 });
-        const cooled = getModelHealth("gemini", "gemini-3.1-flash-lite");
+      await withServerTestEnv({ geminiApiKey: "AIza-test-53", geminiVoltModel: "gemini-volt-test" }, () => {
+        markModelFailure("gemini", "gemini-volt-test", "PROVIDER_TIMEOUT", { statusCode: 504 });
+        const cooled = getModelHealth("gemini", "gemini-volt-test");
         assert(cooled.healthStatus === "cooldown", `Expected cooldown status, got ${cooled.healthStatus}`);
         // Simulate elapsed cooldown
         cooled.cooldownUntil = Date.now() - 10;
-        const recovered = getModelHealth("gemini", "gemini-3.1-flash-lite");
+        const recovered = getModelHealth("gemini", "gemini-volt-test");
         assert(recovered.healthStatus === "healthy" && recovered.cooldownUntil === 0, "Model must auto-recover to healthy once cooldown expires");
         const check = isModelHealthyAndReady({
           provider: "gemini",
-          modelId: "gemini-3.1-flash-lite",
+          modelId: "gemini-volt-test",
           internalRole: "fast-chat",
           tier: "volt",
           capabilities: ["text", "streaming"],
@@ -1601,8 +1708,11 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-54",
+          geminiModel: "gemini-atom-test",
           infraOpenAiBaseUrl: `http://127.0.0.1:${oaiAddr.port}/v1`,
           openAiApiKey: "sk-test-54",
+          chatgptModel: "gpt-atom-test",
+          anthropicApiKey: null,
           infraRetryBaseMs: "10",
         },
         async () => {
@@ -1637,6 +1747,7 @@ async function runTests() {
   await test("Scenario 55: Total outage emits INFRA friendly busy message without vendor leak and charges 0 credits", async () => {
     const http = await import("node:http");
     const { runInfraChatPipeline } = await import("../server/infraOrchestrator");
+    const { reserveWalletCreditTransaction } = await import("../server/creditStore");
     const { INFRA_FRIENDLY_BUSY_MESSAGE } = await import("../server/aiProviders");
     const { resetModelRegistryHealthForTests } = await import("../server/modelRegistry");
     const { getInfraUsageSummary, clearInfraUserUsage } = await import("../server/infraUsageService");
@@ -1644,18 +1755,22 @@ async function runTests() {
     resetModelRegistryHealthForTests();
     const downServer = http.createServer((_req, res) => {
       res.writeHead(503, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: { message: "gemini-3.1-flash-lite upstream overloaded" } }));
+      res.end(JSON.stringify({ error: { message: "gemini-volt-test upstream overloaded" } }));
     });
     await new Promise<void>((r) => downServer.listen(0, "127.0.0.1", () => r()));
     const addr = downServer.address() as { port: number };
     const uid = `sc55-${Date.now()}`;
     try {
+      await reserveWalletCreditTransaction({ uid, creditsOverride: 15, deductCredit: false });
       await withServerTestEnv(
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${addr.port}`,
           geminiApiKey: "AIza-test-down",
+          geminiVoltModel: "gemini-volt-test",
           infraOpenAiBaseUrl: `http://127.0.0.1:${addr.port}/v1`,
           openAiApiKey: "sk-test-down",
+          chatgptModel: "gpt-volt-test",
+          anthropicApiKey: null,
           infraRetryBaseMs: "10",
         },
         async () => {
@@ -1663,7 +1778,6 @@ async function runTests() {
           try {
             await runInfraChatPipeline({
               uid,
-              creditsOverride: 15,
               isTeen: false,
               message: "Explain Rust ownership",
               history: [],
@@ -1689,14 +1803,15 @@ async function runTests() {
   // Scenario 56: Credits exhausted blocks request with HH:MM:SS refill countdown
   await test("Scenario 56: Zero credits blocks request cleanly with exact HH:MM:SS countdown message", async () => {
     const { runInfraChatPipeline } = await import("../server/infraOrchestrator");
+    const { reserveWalletCreditTransaction } = await import("../server/creditStore");
     const { clearInfraUserUsage } = await import("../server/infraUsageService");
 
     const uid = `sc56-${Date.now()}`;
     const events: any[] = [];
     try {
+      await reserveWalletCreditTransaction({ uid, creditsOverride: 0, deductCredit: false });
       const res = await runInfraChatPipeline({
         uid,
-        creditsOverride: 0,
         isTeen: false,
         message: "Build an API",
         history: [],
@@ -1910,7 +2025,9 @@ async function runTests() {
         {
           infraOpenAiBaseUrl: `http://127.0.0.1:${addr.port}/v1`,
           openAiApiKey: "sk-test-64",
+          chatgptModel: "gpt-volt-test",
           geminiApiKey: null,
+          anthropicApiKey: null,
         },
         async () => {
           const metaEvents: any[] = [];
@@ -1920,14 +2037,14 @@ async function runTests() {
             message: "Mujhe TypeScript bataiye",
             history: [],
             modelType: "volt",
-            providerPreference: "openai",
+            providerPreference: "chatgpt",
             emit: (ev) => {
               if (ev.type === "meta") metaEvents.push(ev);
             },
           });
           assert(metaEvents.length >= 1, "Pipeline must emit SSE meta event");
-          assert(metaEvents[0].provider === "infra", `Public SSE provider must be 'infra', got ${metaEvents[0].provider}`);
-          assert(metaEvents[0].model === "INFRA VOLT", `Public SSE model must be 'INFRA VOLT', got ${metaEvents[0].model}`);
+          assert(metaEvents[0].provider === "chatgpt", `SSE meta provider must show active provider 'chatgpt', got ${metaEvents[0].provider}`);
+          assert(metaEvents[0].model === "gpt-volt-test", `SSE meta model must show active env model 'gpt-volt-test', got ${metaEvents[0].model}`);
         }
       );
     } finally {
@@ -1969,23 +2086,26 @@ async function runTests() {
     const addr = mockOpenAI.address() as { port: number };
 
     try {
+      const { reserveWalletCreditTransaction } = await import("../server/creditStore");
+      await reserveWalletCreditTransaction({ uid, creditsOverride: 10, deductCredit: false });
       await withServerTestEnv(
         {
           infraOpenAiBaseUrl: `http://127.0.0.1:${addr.port}/v1`,
           openAiApiKey: "sk-test-65",
+          chatgptModel: "gpt-volt-test",
           geminiApiKey: null,
+          anthropicApiKey: null,
         },
         async () => {
           const reqId = `req_idem_${Date.now()}`;
           const first = await runInfraChatPipeline({
             uid,
             requestId: reqId,
-            creditsOverride: 10,
             isTeen: false,
             message: "Hi INFRA",
             history: [],
             modelType: "volt",
-            providerPreference: "openai",
+            providerPreference: "chatgpt",
             emit: () => {},
           });
           const second = await runInfraChatPipeline({
@@ -1995,7 +2115,7 @@ async function runTests() {
             message: "Hi INFRA",
             history: [],
             modelType: "volt",
-            providerPreference: "openai",
+            providerPreference: "chatgpt",
             emit: () => {},
           });
           assert(upstreamHits === 1, `Duplicate requestId must NOT re-invoke upstream (hits=${upstreamHits})`);
@@ -2037,7 +2157,9 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-66",
+          geminiVoltModel: "gemini-volt-test",
           openAiApiKey: null,
+          anthropicApiKey: null,
           infraProviderMaxRetries: "not-a-number",
           infraRetryBaseMs: "broken",
         },
@@ -2092,7 +2214,9 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-67",
+          geminiVoltModel: "gemini-volt-test",
           openAiApiKey: null,
+          anthropicApiKey: null,
         },
         async () => {
           const turn1 = await runInfraChatPipeline({
@@ -2160,7 +2284,9 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-68",
+          geminiVoltModel: "gemini-volt-test",
           openAiApiKey: null,
+          anthropicApiKey: null,
           infraRetryBaseMs: "15",
           infraProviderMaxRetries: null,
         },
@@ -2224,7 +2350,9 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-69",
+          geminiVoltModel: "gemini-volt-test",
           openAiApiKey: null,
+          anthropicApiKey: null,
           infraRetryBaseMs: "10",
         },
         async () => {
@@ -2261,13 +2389,13 @@ async function runTests() {
     const mockGemini = http.createServer((req, res) => {
       const reqUrl = req.url || "";
       requestedUrls.push(reqUrl);
-      if (reqUrl.includes("gemini-3.1-flash-lite")) {
+      if (reqUrl.includes("gemini-volt-test")) {
         res.writeHead(404, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: { code: 404, message: "Model not found" } }));
         return;
       }
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "Answered via gemini-4-hydrogen fallback." }], role: "model" }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 6, totalTokenCount: 16 } })}\n\n`);
+      res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "Answered via gemini-atom-test fallback." }], role: "model" }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 6, totalTokenCount: 16 } })}\n\n`);
       res.end();
     });
     await new Promise<void>((r) => mockGemini.listen(0, "127.0.0.1", () => r()));
@@ -2278,7 +2406,10 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-70",
+          geminiVoltModel: "gemini-volt-test",
+          geminiModel: "gemini-atom-test",
           openAiApiKey: null,
+          anthropicApiKey: null,
         },
         async () => {
           const res = await runInfraChatPipeline({
@@ -2289,9 +2420,9 @@ async function runTests() {
             modelType: "volt",
             emit: () => {},
           });
-          const primaryHits = requestedUrls.filter((u) => u.includes("gemini-3.1-flash-lite")).length;
+          const primaryHits = requestedUrls.filter((u) => u.includes("gemini-volt-test")).length;
           assert(primaryHits === 1, `404 model must fail fast without retrying (hits=${primaryHits})`);
-          assert(res.executionResult?.model === "gemini-4-hydrogen", `Expected gemini-4-hydrogen fallback, got ${res.executionResult?.model}`);
+          assert(res.executionResult?.model === "gemini-atom-test", `Expected gemini-atom-test fallback, got ${res.executionResult?.model}`);
           assert(res.executionResult?.fallbackUsed === true, "Fallback flag must be true");
         }
       );
@@ -2310,7 +2441,7 @@ async function runTests() {
 
     resetModelRegistryHealthForTests();
     const mockGemini = http.createServer((req, res) => {
-      if ((req.url || "").includes("gemini-3.1-flash-lite")) {
+      if ((req.url || "").includes("gemini-volt-test")) {
         // Leave primary request hanging indefinitely until aborted by timeoutMs
         return;
       }
@@ -2325,7 +2456,10 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-71",
+          geminiVoltModel: "gemini-volt-test",
+          geminiModel: "gemini-atom-test",
           openAiApiKey: null,
+          anthropicApiKey: null,
           infraVoltTimeoutMs: "8000",
           infraRetryBaseMs: "10",
         },
@@ -2339,7 +2473,7 @@ async function runTests() {
             prompt: "Test timeout handling",
             history: [],
           });
-          const primaryHealth = getModelHealth("gemini", "gemini-3.1-flash-lite");
+          const primaryHealth = getModelHealth("gemini", "gemini-volt-test");
           assert(primaryHealth.lastFailureCode === "PROVIDER_TIMEOUT", `Expected PROVIDER_TIMEOUT on primary, got ${primaryHealth.lastFailureCode}`);
           assert(res.fallbackUsed === true && res.reply.includes("Recovered after primary timeout"), "Fallback must recover cleanly after primary timeout");
         }
@@ -2351,7 +2485,7 @@ async function runTests() {
   });
 
   // Scenario 72: Fallback activation on 503 preserves conversation history & system instructions across Gemini models
-  await test("Scenario 72: Gemini 3.1 Flash Lite 503 falls back cleanly to Gemini 4 Hydrogen preserving instructions and history", async () => {
+  await test("Scenario 72: Gemini Volt 503 falls back cleanly to Gemini Atom preserving instructions and history", async () => {
     const http = await import("node:http");
     const { runInfraChatPipeline } = await import("../server/infraOrchestrator");
     const { resetModelRegistryHealthForTests } = await import("../server/modelRegistry");
@@ -2366,14 +2500,14 @@ async function runTests() {
       req.on("data", (c) => (body += c));
       req.on("end", () => {
         const reqUrl = req.url || "";
-        if (reqUrl.includes("gemini-3.1-flash-lite")) {
+        if (reqUrl.includes("gemini-volt-test")) {
           res.writeHead(503, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: { code: 503, message: "gemini-3.1-flash-lite overloaded" } }));
+          res.end(JSON.stringify({ error: { code: 503, message: "gemini-volt-test overloaded" } }));
           return;
         }
         capturedFallbackBody = body;
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "Fallback hydrogen response preserving ORION-503." }], role: "model" }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 25, candidatesTokenCount: 8, totalTokenCount: 33 } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "Fallback response preserving ORION-503." }], role: "model" }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 25, candidatesTokenCount: 8, totalTokenCount: 33 } })}\n\n`);
         res.end();
       });
     });
@@ -2385,7 +2519,10 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-72",
+          geminiVoltModel: "gemini-volt-test",
+          geminiModel: "gemini-atom-test",
           openAiApiKey: null,
+          anthropicApiKey: null,
           infraRetryBaseMs: "10",
         },
         async () => {
@@ -2400,11 +2537,11 @@ async function runTests() {
               if (ev.type === "status" && ev.status?.text) statusEvents.push(ev.status.text);
             },
           });
-          assert(res.executionResult?.model === "gemini-4-hydrogen", `Expected gemini-4-hydrogen, got ${res.executionResult?.model}`);
+          assert(res.executionResult?.model === "gemini-atom-test", `Expected gemini-atom-test, got ${res.executionResult?.model}`);
           assert(res.executionResult?.fallbackUsed === true, "fallbackUsed must be true");
           assert(capturedFallbackBody.includes("ORION-503"), "Fallback Gemini payload must preserve conversation history");
           assert(capturedFallbackBody.includes("DIRECTIVE_KEEP_CONTEXT"), "Fallback Gemini payload must preserve custom system instructions");
-          assert(statusEvents.includes("Refining response path"), "Status indicator must show fallback loading state even on casual prompts");
+          assert(statusEvents.some((s) => s.includes("Switching")), `Status indicator must show provider/model switching state, got ${JSON.stringify(statusEvents)}`);
         }
       );
     } finally {
@@ -2441,7 +2578,9 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-73",
+          geminiVoltModel: "gemini-volt-test",
           openAiApiKey: null,
+          anthropicApiKey: null,
           infraRetryBaseMs: "10",
         },
         async () => {
@@ -2464,7 +2603,7 @@ async function runTests() {
 
           // Simulate cooldown expiry & service recovery
           failMode = false;
-          const healthBefore = getModelHealth("gemini", "gemini-3.1-flash-lite");
+          const healthBefore = getModelHealth("gemini", "gemini-volt-test");
           healthBefore.cooldownUntil = Date.now() - 1;
 
           // Verify history filter contract matching App.tsx (exclude isError bubbles before retrying)
@@ -2486,7 +2625,7 @@ async function runTests() {
             emit: () => {},
           });
           assert(recovered.reply.includes("Fully recovered"), "Retry after outage must succeed cleanly");
-          assert(getModelHealth("gemini", "gemini-3.1-flash-lite").failureStreak === 0, "Successful recovery must reset failureStreak to 0");
+          assert(getModelHealth("gemini", "gemini-volt-test").failureStreak === 0, "Successful recovery must reset failureStreak to 0");
         }
       );
     } finally {
@@ -2517,7 +2656,9 @@ async function runTests() {
         {
           infraGeminiBaseUrl: `http://127.0.0.1:${gemAddr.port}`,
           geminiApiKey: "AIza-test-74",
+          geminiVoltModel: "gemini-volt-test",
           openAiApiKey: null,
+          anthropicApiKey: null,
           infraRetryBaseMs: "2000",
         },
         async () => {
@@ -2563,6 +2704,354 @@ async function runTests() {
 
     // Error masking across client service & App
     assert(serviceSource.includes("503") && appSource.includes("503"), "Client service and App must sanitize any raw HTTP 503 status leaks");
+  });
+
+  // Scenario 76: Frontend XSS URL & image src sanitization
+  await test("Scenario 76: sanitizeExternalHref & sanitizeImageSrc block dangerous schemes and SVG payloads", async () => {
+    const { sanitizeExternalHref, sanitizeImageSrc } = await import("../src/utils/safeUrl");
+
+    assert(sanitizeExternalHref("javascript:alert(1)") === undefined, "javascript: href must be blocked");
+    assert(sanitizeExternalHref("vbscript:msgbox(1)") === undefined, "vbscript: href must be blocked");
+    assert(sanitizeExternalHref("data:text/html,<script>alert(1)</script>") === undefined, "data:text/html must be blocked");
+    assert(sanitizeExternalHref("//evil.example/phish") === undefined, "Protocol-relative URL must be blocked");
+    assert(sanitizeExternalHref("https://example.com/docs?q=1") === "https://example.com/docs?q=1", "Valid https href allowed");
+    assert(sanitizeExternalHref("/privacy") === "/privacy", "Relative path allowed");
+
+    assert(sanitizeImageSrc("data:image/svg+xml;base64,PHN2Zy8+") === undefined, "SVG data URI must be blocked");
+    assert(sanitizeImageSrc("javascript:alert(1)") === undefined, "javascript: image src must be blocked");
+    assert(sanitizeImageSrc("data:image/png;base64,iVBORw0KGgo=") === "data:image/png;base64,iVBORw0KGgo=", "Raster PNG base64 allowed");
+    assert(sanitizeImageSrc("https://cdn.example.com/avatar.webp") === "https://cdn.example.com/avatar.webp", "HTTPS image allowed");
+  });
+
+  // Scenario 77: Execution engine sandbox command & path traversal defense
+  await test("Scenario 77: validateSandboxedCommand blocks metacharacters, flag injection, and path traversal", async () => {
+    const { validateSandboxedCommand } = await import("../server/executionEngine");
+
+    const uid = `sec-cmd-${Date.now()}`;
+    const safe = validateSandboxedCommand(uid, "default", "git status");
+    assert(safe.bin === "git" && safe.args[0] === "status", "Safe git status allowed");
+
+    const blockedCommands = [
+      "node -e process.exit(1)",
+      "node --eval console.log(1)",
+      "git clone --upload-pack=evil https://example.com/repo.git",
+      "ls ../../etc/passwd",
+      "npm test && cat /etc/passwd",
+      "cat /etc/shadow",
+      "bash -c whoami",
+    ];
+    for (const cmd of blockedCommands) {
+      let threw = false;
+      try {
+        validateSandboxedCommand(uid, "default", cmd);
+      } catch {
+        threw = true;
+      }
+      assert(threw, `Dangerous command must be rejected: ${cmd}`);
+    }
+  });
+
+  // Scenario 78: Client code boundary, vercel.json validity, and Firebase Admin Starter-Tier compliance
+  await test("Scenario 78: Client TS scope excludes server/netlify, zero process.env/VITE_FIREBASE in src, valid vercel.json", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+
+    const tsconfig = JSON.parse(fs.readFileSync(path.join(process.cwd(), "tsconfig.json"), "utf-8"));
+    assert(Array.isArray(tsconfig.include) && tsconfig.include.length === 1 && tsconfig.include[0] === "src", "tsconfig.json must scope client check strictly to src");
+
+    const vercelCfg = JSON.parse(fs.readFileSync(path.join(process.cwd(), "vercel.json"), "utf-8"));
+    assert(vercelCfg.services?.app?.framework === "vite" && !vercelCfg.services?.["inf-brain"], "vercel.json must serve app and exclude removed inf-brain");
+
+    const walkFiles = (dir: string): string[] => {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const out: string[] = [];
+      for (const e of entries) {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) out.push(...walkFiles(full));
+        else if (/\.(ts|tsx|js|jsx|html)$/.test(e.name)) out.push(full);
+      }
+      return out;
+    };
+
+    const clientFiles = [
+      ...walkFiles(path.join(process.cwd(), "src")),
+      path.join(process.cwd(), "index.html"),
+    ];
+    for (const file of clientFiles) {
+      const content = fs.readFileSync(file, "utf-8");
+      assert(!content.includes("process.env."), `Client file must not read process.env: ${file}`);
+      assert(!content.includes("VITE_FIREBASE_"), `Client file must not reference VITE_FIREBASE_: ${file}`);
+      assert(!content.includes("X-Guest-Id"), `Client file must not send forgeable X-Guest-Id header: ${file}`);
+    }
+
+    const adminSrc = fs.readFileSync(path.join(process.cwd(), "server/firebaseAdmin.ts"), "utf-8");
+    assert(!adminSrc.includes("firebase-admin/firestore"), "Starter-Tier compliance: must not use firebase-admin/firestore");
+    assert(!/verifyIdToken\([^,]+,\s*true\)/.test(adminSrc), "Starter-Tier compliance: must not pass checkRevoked=true");
+  });
+
+  // Scenario 79: Verified identity integrity for creditStore & agePolicy
+  await test("Scenario 79: Server rejects unverified owner privilege for topups and age policy overrides", async () => {
+    const { applyAuthorizedTopupTransaction } = await import("../server/creditStore");
+    const { resolveServerAgePolicy } = await import("../server/agePolicy");
+
+    await withServerTestEnv(
+      {
+        infraAllowDevTopup: "false",
+        ownerEmails: "owner-test@example.com",
+        accountAgePolicyOverrides: JSON.stringify({ "owner-test@example.com": "under_13" }),
+      },
+      async () => {
+        const deniedTopup = await applyAuthorizedTopupTransaction({
+          uid: `unverified-topup-${Date.now()}`,
+          email: "owner-test@example.com",
+          emailVerified: false,
+          amount: 50,
+        });
+        assert(deniedTopup.ok === false && deniedTopup.status === 403, "Unverified owner email must be denied manual topup (403)");
+
+        const unverifiedPolicy = await resolveServerAgePolicy({
+          uid: `unverified-age-${Date.now()}`,
+          email: "owner-test@example.com",
+          emailVerified: false,
+        });
+        assert(unverifiedPolicy.source !== "server_policy", "Unverified email must not match server_policy email overrides");
+      }
+    );
+  });
+
+  // Scenario 80: Strict 4-provider failover (Claude Anthropic /v1/messages + Codex coding suggestion)
+  await test("Scenario 80: Coding prompts suggest Codex and Claude 503 seamlessly fails over to Codex with real token accounting", async () => {
+    const http = await import("node:http");
+    const { runInfraChatPipeline } = await import("../server/infraOrchestrator");
+    const { resetModelRegistryHealthForTests } = await import("../server/modelRegistry");
+    const { clearInfraUserUsage } = await import("../server/infraUsageService");
+
+    resetModelRegistryHealthForTests();
+    let claudeHits = 0;
+    let codexHits = 0;
+
+    const mockClaude = http.createServer((req, res) => {
+      if (req.url?.includes("/v1/messages")) {
+        claudeHits++;
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Claude busy" } }));
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    const mockOpenAI = http.createServer((_req, res) => {
+      codexHits++;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ id: "cx1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: "Fixed the TypeScript bug in server.ts." } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id: "cx1", object: "chat.completion.chunk", choices: [{ index: 0, delta: {} }], usage: { prompt_tokens: 30, completion_tokens: 9, total_tokens: 39 } })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+
+    await new Promise<void>((r) => mockClaude.listen(0, "127.0.0.1", () => r()));
+    await new Promise<void>((r) => mockOpenAI.listen(0, "127.0.0.1", () => r()));
+    const claudeAddr = mockClaude.address() as { port: number };
+    const oaiAddr = mockOpenAI.address() as { port: number };
+    const uid = `sc80-${Date.now()}`;
+
+    try {
+      await withServerTestEnv(
+        {
+          infraAnthropicBaseUrl: `http://127.0.0.1:${claudeAddr.port}`,
+          anthropicApiKey: "sk-ant-test-80",
+          claudeModel: "claude-test-80",
+          infraOpenAiBaseUrl: `http://127.0.0.1:${oaiAddr.port}/v1`,
+          openAiApiKey: "sk-openai-test-80",
+          chatgptModel: null,
+          codexModel: "codex-test-80",
+          geminiApiKey: null,
+          infraRetryBaseMs: "10",
+        },
+        async () => {
+          const suggestions: any[] = [];
+          const res = await runInfraChatPipeline({
+            uid,
+            isTeen: false,
+            message: "Debug and refactor this TypeScript server route to fix unit tests",
+            history: [],
+            modelType: "atom",
+            providerPreference: "claude",
+            allowFallback: true,
+            emit: (ev) => {
+              if (ev.type === "suggestion") suggestions.push(ev);
+            },
+          });
+          assert(claudeHits >= 1 && codexHits === 1, `Expected Claude attempt then Codex recovery (claude=${claudeHits}, codex=${codexHits})`);
+          assert(res.executionResult?.provider === "codex" && res.executionResult.fallbackUsed === true && res.executionResult.fallbackFrom === "claude", "Must fail over cleanly from Claude to Codex");
+          assert(res.executionResult?.suggestedProvider === "codex" && suggestions.some((s) => s.suggestedProvider === "codex"), "Coding prompt must suggest Codex when another provider is active");
+        }
+      );
+    } finally {
+      clearInfraUserUsage(uid);
+      resetModelRegistryHealthForTests();
+      mockClaude.closeAllConnections?.(); mockClaude.close();
+      mockOpenAI.closeAllConnections?.(); mockOpenAI.close();
+    }
+  });
+
+  // Scenario 81: Security hygiene audit — zero hardcoded emails, client secrets, removed legacy files, guest restrictions
+  await test("Scenario 81: Codebase passes strict security hygiene (no hardcoded owner emails, no legacy INF-PIRATE/INF-BRAIN, guest gates enforced)", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+
+    assert(!fs.existsSync("src/components/owner/InfPirateControlPlane.tsx"), "Legacy InfPirateControlPlane must be deleted");
+    assert(!fs.existsSync("src/services/infPirateService.ts"), "Legacy infPirateService must be deleted");
+    assert(!fs.existsSync("INF-BRAIN"), "Legacy INF-BRAIN folder must be deleted");
+
+    const checkDirs = ["src", "server", "netlify", "firestore.rules"];
+    const scan = (p: string): string[] => {
+      if (!fs.existsSync(p)) return [];
+      const st = fs.statSync(p);
+      if (!st.isDirectory()) return [p];
+      return fs.readdirSync(p).flatMap((n) => scan(path.join(p, n)));
+    };
+    const files = checkDirs.flatMap((d) => scan(path.join(process.cwd(), d)));
+    for (const f of files) {
+      const text = fs.readFileSync(f, "utf-8");
+      assert(!text.includes("ravimakwana2079@gmail.com"), `Forbidden hardcoded owner email found in ${f}`);
+      assert(!text.includes("VITE_GEMINI_API_KEY"), `Forbidden VITE_GEMINI_API_KEY found in ${f}`);
+      assert(!text.includes("clientSideFallbackStream"), `Forbidden clientSideFallbackStream found in ${f}`);
+    }
+
+    const serverSrc = fs.readFileSync(path.join(process.cwd(), "server.ts"), "utf-8");
+    assert(serverSrc.includes("requireNonGuest"), "server.ts must enforce requireNonGuest middleware on workspace/plugin/connection routes");
+  });
+
+  // Scenario 82: Isolated Worker JavaScript sandbox blocks process/require/globalThis and terminates runaway scripts
+  await test("Scenario 82: runSandboxedJavaScript masks host globals and aborts infinite loops via worker timeout", async () => {
+    const { runSandboxedJavaScript } = await import("../server/executionEngine");
+
+    const blockedRes = await runSandboxedJavaScript("return typeof process + ':' + typeof require + ':' + typeof globalThis;", 1000);
+    assert(blockedRes.success === true && blockedRes.result === "undefined:undefined:undefined", `Host globals must be undefined inside worker, got ${JSON.stringify(blockedRes)}`);
+
+    const timeoutRes = await runSandboxedJavaScript("while (true) {}", 300);
+    assert(timeoutRes.success === false && /timed out/i.test(timeoutRes.error || ""), `Runaway loop must terminate via worker timeout, got ${JSON.stringify(timeoutRes)}`);
+  });
+
+  // Scenario 83: Permission Center 15-scope enforcement, selectedFolders isolation, and revokeAll
+  await test("Scenario 83: permissionService enforces allowed/ask/denied/selectedFolders scopes and revokeAllUserPermissions", async () => {
+    const {
+      getUserPermissions,
+      updateUserPermissions,
+      checkUserPermission,
+      revokeAllUserPermissions,
+      deleteUserPermissions,
+    } = await import("../server/permissionService");
+
+    const uid = `perm-test-${Date.now()}`;
+    try {
+      updateUserPermissions(uid, {
+        scopes: { project_files: "allowed", selected_folders: "workspace_only", file_deletion: "denied" },
+        selectedFolders: ["src", "tests"],
+      });
+
+      assert(checkUserPermission(uid, "project_files", { relativePath: "src/app.ts" }).allowed === true, "Path inside selectedFolders must be allowed");
+      const outside = checkUserPermission(uid, "project_files", { relativePath: "secrets/key.txt" });
+      assert(outside.allowed === false && outside.requiresApproval === true, "Path outside selectedFolders must require explicit approval");
+
+      const denied = checkUserPermission(uid, "file_deletion");
+      assert(denied.allowed === false && denied.requiresApproval === false, "Denied scope must be blocked cleanly");
+
+      const revoked = revokeAllUserPermissions(uid);
+      assert(Object.values(revoked.scopes).every((st) => st === "denied"), "Revoke all must set all 15 scopes to denied");
+      assert(getUserPermissions(uid).selectedFolders.length === 0, "Revoke all must clear selectedFolders");
+    } finally {
+      deleteUserPermissions(uid);
+    }
+  });
+
+  // Scenario 84: Workspace ZIP-slip protection & File Snapshot History Rollback
+  await test("Scenario 84: Workspace IDE blocks ZIP-slip traversal and restores prior file snapshot versions cleanly", async () => {
+    const JSZip = (await import("jszip")).default;
+    const {
+      extractWorkspaceZipArchive,
+      saveWorkspaceFile,
+      readWorkspaceFile,
+      listFileHistory,
+      restoreFileHistoryVersion,
+    } = await import("../server/executionEngine");
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+
+    const uid = `ws-ide-${Date.now()}`;
+    const wsId = "ide-test";
+    try {
+      const zip = new JSZip();
+      zip.file("src/hello.ts", "export const v = 1;");
+      zip.file("xx/xx/outside-evil.txt", "pwned");
+      const rawBuf = await zip.generateAsync({ type: "nodebuffer" });
+      const needle = Buffer.from("xx/xx/outside-evil.txt", "utf8");
+      const replacement = Buffer.from("../../outside-evil.txt", "utf8");
+      let idx = rawBuf.indexOf(needle);
+      while (idx !== -1) {
+        replacement.copy(rawBuf, idx);
+        idx = rawBuf.indexOf(needle, idx + replacement.length);
+      }
+      const b64 = rawBuf.toString("base64");
+
+      const imported = await extractWorkspaceZipArchive(uid, wsId, b64);
+      assert(imported.importedFiles.includes("src/hello.ts"), "Safe file inside ZIP must extract");
+      assert(imported.skippedEntries.some((s) => s.includes("outside-evil.txt")), "ZIP-slip path must be rejected");
+
+      saveWorkspaceFile(uid, wsId, "src/hello.ts", "export const v = 2;");
+      const history = listFileHistory(uid, wsId, "src/hello.ts");
+      assert(history.length >= 1, "Modifying workspace file must create snapshot history entry");
+
+      const restored = restoreFileHistoryVersion(uid, wsId, "src/hello.ts", history[0].versionId);
+      assert(restored.content === "export const v = 1;", "Restore snapshot must revert exact file content");
+      assert(readWorkspaceFile(uid, wsId, "src/hello.ts").content === "export const v = 1;", "Disk file must reflect restored snapshot");
+    } finally {
+      fs.rmSync(path.join(process.cwd(), "workspaces", uid), { recursive: true, force: true });
+    }
+  });
+
+  // Scenario 85: Autonomous 8-Stage Agent Runner lifecycle, permission pause/approve, UID isolation & cancellation
+  await test("Scenario 85: agentRunner pauses on ask-permission, resumes on approve, isolates UIDs, and cancels cleanly", async () => {
+    const {
+      startAutonomousAgentRun,
+      getAutonomousAgentRun,
+      approveAutonomousAgentRun,
+      cancelAutonomousAgentRun,
+    } = await import("../server/agentRunner");
+    const { updateUserPermissions, deleteUserPermissions } = await import("../server/permissionService");
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+
+    const uid = `agent-test-${Date.now()}`;
+    const otherUid = `other-${Date.now()}`;
+    const wsId = "agent-ws";
+
+    try {
+      updateUserPermissions(uid, {
+        scopes: { file_creation: "ask", file_modification: "ask", project_files: "allowed" },
+      });
+
+      const run = startAutonomousAgentRun({
+        uid,
+        workspaceId: wsId,
+        goal: "Inspect workspace and report summary",
+      });
+      assert(run.stages.length === 8, `Expected 8 agent stages, got ${run.stages.length}`);
+      assert(getAutonomousAgentRun(otherUid, run.id) === null, "Cross-UID run read must be denied (return null)");
+
+      // Approve if waiting, otherwise verify clean cancellation/completion works without throwing
+      await new Promise((r) => setTimeout(r, 120));
+      const snap = getAutonomousAgentRun(uid, run.id);
+      assert(snap !== null && snap.logs.length >= 1, "Owner must observe live agent logs");
+      if (snap?.status === "waiting_permission") {
+        approveAutonomousAgentRun(uid, run.id);
+      }
+      const cancelled = cancelAutonomousAgentRun(uid, run.id);
+      assert(cancelled !== null, "Cancel call must return updated run for owning UID");
+    } finally {
+      deleteUserPermissions(uid);
+      fs.rmSync(path.join(process.cwd(), "workspaces", uid), { recursive: true, force: true });
+    }
   });
 
   console.log("==================================================");

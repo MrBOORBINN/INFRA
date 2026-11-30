@@ -1,12 +1,12 @@
 import os from 'os';
 import { AgentState, UserUsageSummary } from '../src/types';
+import { isSystemOwnerEmail as isEnvOwnerEmail } from './httpSecurity';
 import {
   applyDirectUsageUnits,
   buildCreditsExhaustedMessage,
   clearInfraUserUsage,
   configureInfraUserQuota,
   getInfraUsageSummary,
-  isOwnerEmail,
   reserveInferenceQuota,
   topupInfraUserCredits,
 } from './infraUsageService';
@@ -30,7 +30,7 @@ export interface InternalComputeGovernance {
 let activeComputeWorkers = 0;
 
 export function isSystemOwnerEmail(email?: string | null): boolean {
-  return isOwnerEmail(email);
+  return isEnvOwnerEmail(email);
 }
 
 export function beginInternalComputeSlot(): () => void {
@@ -71,14 +71,14 @@ export function getInternalComputeGovernance(): InternalComputeGovernance {
 
 export function getUserQuotaSummary(
   uid: string,
-  options?: { email?: string | null; creditsOverride?: number }
+  options?: { email?: string | null; creditsOverride?: number; isAnonymous?: boolean }
 ): UserUsageSummary {
   return getInfraUsageSummary(uid, options);
 }
 
 export function checkUserAllowance(
   uid: string,
-  options?: { email?: string | null; creditsOverride?: number }
+  options?: { email?: string | null; creditsOverride?: number; isAnonymous?: boolean }
 ): { allowed: boolean; reason?: string; summary: UserUsageSummary } {
   const summary = getInfraUsageSummary(uid, options);
   if (summary.tier === 'owner') {
@@ -127,6 +127,7 @@ export function consumeUserAllowance(
   uid: string,
   params: {
     email?: string | null;
+    isAnonymous?: boolean;
     conversationId?: string;
     unitsUsed?: number;
     deductCredit?: boolean;
@@ -145,7 +146,7 @@ export function topupUserCredits(
 
 export function updateUserQuotaConfig(
   uid: string,
-  config: { dailyQuotaLimit?: number; creditsRemaining?: number; tier?: 'free' | 'pro' | 'owner' }
+  config: { dailyQuotaLimit?: number; creditsRemaining?: number; tier?: 'guest' | 'free' | 'pro' | 'owner' }
 ): UserUsageSummary {
   return configureInfraUserQuota(uid, config);
 }

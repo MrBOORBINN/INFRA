@@ -15,7 +15,8 @@ import {
   settleInferenceQuota,
   topupInfraUserCredits,
 } from './infraUsageService';
-import { calculateCreditsForTurn, ProviderId } from './modelRegistry';
+import { ProviderId } from './infraConfig';
+import { calculateCreditsForTurn } from './modelRegistry';
 import { UserUsageSummary } from '../src/types';
 
 export interface FirebaseBillingWallet {
@@ -46,7 +47,6 @@ export interface AuthoritativeCreditStatus {
   summary: UserUsageSummary;
 }
 
-// Per-UID async mutex queues to serialize concurrent credit operations safely
 const uidMutexTails = new Map<string, Promise<void>>();
 
 export async function withUidLock<T>(uid: string, fn: () => Promise<T>): Promise<T> {
@@ -70,10 +70,11 @@ export async function withUidLock<T>(uid: string, fn: () => Promise<T>): Promise
   }
 }
 
-// Request-idempotency guard against accidental duplicate clicks / double charging
 interface CompletedRequestRecord {
   uid: string;
   reply: string;
+  provider?: ProviderId;
+  model?: string;
   creditsRemaining: number;
   creditsCharged: number;
   refillAt: number;
@@ -282,7 +283,6 @@ export async function fetchOrInitializeFirebaseWallet(
         return newWallet;
       }
       if (created.conflict) {
-        // Concurrent creation race: re-read
         return fetchOrInitializeFirebaseWallet(uid, idToken);
       }
       return newWallet;
@@ -323,16 +323,14 @@ async function runFirebaseWalletCasUpdate(
   return null;
 }
 
-/**
- * Authoritative read + automatic cooldown refill check for /api/credits and /api/usage.
- */
 export async function getAuthoritativeCreditStatus(
   uid: string,
   email?: string | null,
-  idToken?: string
+  idToken?: string,
+  isAnonymous: boolean = false
 ): Promise<AuthoritativeCreditStatus> {
   return withUidLock(uid, async () => {
-    if (idToken && uid && uid !== 'anonymous' && !uid.startsWith('guest_')) {
+    if (!isAnonymous && idToken && uid && uid !== 'anonymous' && !uid.startsWith('guest_')) {
       const remote = await runFirebaseWalletCasUpdate(uid, idToken, (wallet, now) => {
         if (wallet.credits <= 0 && wallet.creditsRefillAt > 0 && now >= wallet.creditsRefillAt) {
           if (wallet.lastRefillAt < wallet.creditsRefillAt) {
@@ -348,12 +346,12 @@ export async function getAuthoritativeCreditStatus(
         return null;
       });
       if (remote) {
-        applyBucketSnapshotFromRemote(uid, { ...remote, email });
+        applyBucketSnapshotFromRemote(uid, { ...remote, email, isAnonymous });
       }
     }
 
-    const wallet = getCreditWalletState(uid, email);
-    const summary = getInfraUsageSummary(uid, { email });
+    const wallet = getCreditWalletState(uid, email, isAnonymous);
+    const summary = getInfraUsageSummary(uid, { email, isAnonymous });
     return {
       uid: wallet.uid,
       credits: wallet.credits,
@@ -373,6 +371,7 @@ export async function getAuthoritativeCreditStatus(
 export async function reserveWalletCreditTransaction(params: {
   uid: string;
   email?: string | null;
+  isAnonymous?: boolean;
   idToken?: string;
   hasVision?: boolean;
   deductCredit?: boolean;
@@ -391,7 +390,7 @@ export async function reserveWalletCreditTransaction(params: {
   return withUidLock(params.uid, async () => {
     let resolvedOverride = params.creditsOverride;
 
-    if (params.idToken && params.uid && params.uid !== 'anonymous' && !params.uid.startsWith('guest_')) {
+    if (!params.isAnonymous && params.idToken && params.uid && params.uid !== 'anonymous' && !params.uid.startsWith('guest_')) {
       const remote = await runFirebaseWalletCasUpdate(params.uid, params.idToken, (wallet, now) => {
         if (wallet.credits <= 0 && wallet.creditsRefillAt > 0 && now >= wallet.creditsRefillAt) {
           if (wallet.lastRefillAt < wallet.creditsRefillAt) {
@@ -407,20 +406,19 @@ export async function reserveWalletCreditTransaction(params: {
         return null;
       });
       if (remote) {
-        applyBucketSnapshotFromRemote(params.uid, { ...remote, email: params.email });
+        applyBucketSnapshotFromRemote(params.uid, { ...remote, email: params.email, isAnonymous: false });
         resolvedOverride = undefined;
       }
     }
 
-    const reserved = reserveInferenceQuota({
+    return reserveInferenceQuota({
       uid: params.uid,
       email: params.email,
+      isAnonymous: params.isAnonymous,
       creditsOverride: resolvedOverride,
       hasVision: params.hasVision,
       deductCredit: params.deductCredit,
     });
-
-    return reserved;
   });
 }
 
@@ -428,6 +426,7 @@ export async function settleWalletCreditTransaction(params: {
   reservationId: string;
   uid: string;
   email?: string | null;
+  isAnonymous?: boolean;
   idToken?: string;
   requestId?: string;
   provider: ProviderId;
@@ -455,6 +454,7 @@ export async function settleWalletCreditTransaction(params: {
     const settled = settleInferenceQuota({
       reservationId: params.reservationId,
       email: params.email,
+      isAnonymous: params.isAnonymous,
       provider: params.provider,
       modelId: params.modelId,
       modelTier: params.modelTier,
@@ -471,6 +471,7 @@ export async function settleWalletCreditTransaction(params: {
     });
 
     if (
+      !params.isAnonymous &&
       params.idToken &&
       !isOwnerEmail(params.email) &&
       params.uid !== 'anonymous' &&
@@ -492,8 +493,8 @@ export async function settleWalletCreditTransaction(params: {
         };
       });
       if (committedWallet) {
-        applyBucketSnapshotFromRemote(params.uid, { ...committedWallet, email: params.email });
-        settled.summary = getInfraUsageSummary(params.uid, { email: params.email });
+        applyBucketSnapshotFromRemote(params.uid, { ...committedWallet, email: params.email, isAnonymous: false });
+        settled.summary = getInfraUsageSummary(params.uid, { email: params.email, isAnonymous: false });
       }
     }
 
@@ -505,6 +506,7 @@ export async function releaseWalletCreditTransaction(params: {
   reservationId: string;
   uid: string;
   email?: string | null;
+  isAnonymous?: boolean;
   idToken?: string;
   hadVision?: boolean;
 }): Promise<AuthoritativeCreditStatus> {
@@ -514,8 +516,8 @@ export async function releaseWalletCreditTransaction(params: {
       hadVision: params.hadVision,
     });
 
-    const wallet = getCreditWalletState(params.uid, params.email);
-    const summary = getInfraUsageSummary(params.uid, { email: params.email });
+    const wallet = getCreditWalletState(params.uid, params.email, params.isAnonymous);
+    const summary = getInfraUsageSummary(params.uid, { email: params.email, isAnonymous: params.isAnonymous });
     return {
       uid: wallet.uid,
       credits: wallet.credits,
@@ -535,13 +537,23 @@ export async function releaseWalletCreditTransaction(params: {
 export async function applyAuthorizedTopupTransaction(params: {
   uid: string;
   email?: string | null;
+  emailVerified?: boolean;
+  isAnonymous?: boolean;
   idToken?: string;
   amount: number;
 }): Promise<
   | { ok: true; credits: number; added: number; refillAt: number; summary: UserUsageSummary }
   | { ok: false; code: string; status: number; message: string }
 > {
-  const isOwner = isOwnerEmail(params.email);
+  if (params.isAnonymous) {
+    return {
+      ok: false,
+      code: 'GUEST_FORBIDDEN',
+      status: 403,
+      message: 'Guest accounts cannot top up credits. Sign in with an account.',
+    };
+  }
+  const isOwner = params.emailVerified === true && isOwnerEmail(params.email);
   const devTopupAllowed = process.env.INFRA_ALLOW_DEV_TOPUP === 'true';
 
   if (!isOwner && !devTopupAllowed) {

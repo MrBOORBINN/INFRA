@@ -151,7 +151,8 @@ async function persistMinimalAccountPolicy(uid: string, policy: ServerAgePolicy)
 export interface AuthenticatedIdentityRecord {
   uid: string;
   email?: string;
-  customAttributes?: string;
+  emailVerified?: boolean;
+  customAttributes?: string | Record<string, any>;
 }
 
 /**
@@ -168,7 +169,10 @@ export async function resolveServerAgePolicy(
   // 1. Check server-side environment policy overrides (matched by UID or verified email)
   const overrides = parseEnvOverrides();
   const uidOverride = overrides[authUser.uid.toLowerCase()];
-  const emailOverride = authUser.email ? overrides[authUser.email.toLowerCase().trim()] : undefined;
+  const emailOverride =
+    authUser.email && authUser.emailVerified === true
+      ? overrides[authUser.email.toLowerCase().trim()]
+      : undefined;
   if (uidOverride || emailOverride) {
     const resolved = buildPolicyFromTier((uidOverride || emailOverride)!, "server_policy");
     policyCache.set(authUser.uid, { policy: resolved, resolvedAt: Date.now() });
@@ -178,14 +182,17 @@ export async function resolveServerAgePolicy(
   // 2. Check Firebase Auth verified custom claims (set server-side via Admin SDK / Identity Platform)
   if (authUser.customAttributes) {
     try {
-      const claims = JSON.parse(authUser.customAttributes);
-      if (claims.ageTier === "under_13" || claims.ageTier === "teen" || claims.ageTier === "adult") {
+      const claims =
+        typeof authUser.customAttributes === "string"
+          ? JSON.parse(authUser.customAttributes)
+          : authUser.customAttributes;
+      if (claims && (claims.ageTier === "under_13" || claims.ageTier === "teen" || claims.ageTier === "adult")) {
         const resolved = buildPolicyFromTier(claims.ageTier, "claims");
         policyCache.set(authUser.uid, { policy: resolved, resolvedAt: Date.now() });
         void persistMinimalAccountPolicy(authUser.uid, resolved);
         return resolved;
       }
-      if (typeof claims.birthYear === "number" || typeof claims.birthdate === "string") {
+      if (claims && (typeof claims.birthYear === "number" || typeof claims.birthdate === "string")) {
         // Compute tier in memory and immediately discard raw birthdate
         const tier = classifyAgeTierFromBirthDate(claims.birthdate ?? claims.birthYear);
         const resolved = buildPolicyFromTier(tier, "identity_metadata");

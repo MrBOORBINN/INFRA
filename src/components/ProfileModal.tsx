@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, User, Cloud, LogOut, Check, Sparkles, Brain, Trash2, ShieldCheck, ChevronDown, ChevronUp, Zap } from 'lucide-react';
 import { Memory, UserProfileData } from '../types';
+import { sanitizeImageSrc } from '../utils/safeUrl';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -115,11 +116,14 @@ const ProfileModal: React.FC<ProfileModalProps> = ({
             <div className="space-y-6">
               <div className="flex flex-col items-center gap-3">
                 <div className="w-20 h-20 rounded-full bg-gradient-to-br from-[#ff4e00] to-[#ff0080] flex items-center justify-center text-2xl font-bold shadow-xl overflow-hidden text-white border border-white/20">
-                  {profileData.avatarUrl ? (
-                    <img src={profileData.avatarUrl ? profileData.avatarUrl : undefined} alt="Avatar" className="w-full h-full object-cover" />
-                  ) : (
-                    profileData.avatar || 'I'
-                  )}
+                  {(() => {
+                    const safeAvatar = sanitizeImageSrc(profileData.avatarUrl);
+                    return safeAvatar ? (
+                      <img src={safeAvatar} alt="Avatar" className="w-full h-full object-cover" />
+                    ) : (
+                      profileData.avatar || 'I'
+                    );
+                  })()}
                 </div>
                 <input 
                   type="file" 

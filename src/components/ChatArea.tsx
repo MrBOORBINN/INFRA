@@ -7,6 +7,7 @@ import { cn } from '../lib/utils';
 import { calculateReadingTime } from '../utils/readingTime';
 import { DynamicWidget } from './chat/DynamicWidget';
 import { DynamicWidgetData } from '../types';
+import { sanitizeExternalHref, sanitizeImageSrc } from '../utils/safeUrl';
 
 // Helper function to handle downloading Minecraft schematic/NBT data
 const handleDownloadMinecraftExport = (content: string, type: 'zip' | 'schematic' | 'schem' | 'nbt' | string) => {
@@ -125,25 +126,31 @@ const ChatArea = ({
                 )}>
                   {msg.attachments && msg.attachments.length > 0 && (
                     <div className="flex gap-2 mb-2 overflow-x-auto">
-                      {msg.attachments.map((att: any, idx: number) => (
-                        att.data ? (
-                          <img key={`chat-att-${msg.id || mIdx}-${att.id || idx}`} src={att.data} alt="attachment" className="w-20 h-20 object-cover rounded-lg border border-[#414141]" />
-                        ) : null
-                      ))}
+                      {msg.attachments.map((att: any, idx: number) => {
+                        const safeAttSrc = sanitizeImageSrc(att.downloadUrl || att.data);
+                        return safeAttSrc ? (
+                          <img key={`chat-att-${msg.id || mIdx}-${att.id || idx}`} src={safeAttSrc} alt="attachment" className="w-20 h-20 object-cover rounded-lg border border-[#414141]" />
+                        ) : null;
+                      })}
                     </div>
                   )}
                   <div className="prose prose-invert prose-sm max-w-none leading-relaxed text-white">
                     <Markdown 
                       remarkPlugins={[remarkGfm]}
-                      urlTransform={(url) => url}
+                      urlTransform={(url) => sanitizeExternalHref(url) || sanitizeImageSrc(url) || ''}
                       components={{
                         p: ({ children }: any) => {
                           return <div className="mb-3 leading-relaxed last:mb-0">{children}</div>;
                         },
-                        img: ({ node, ...props }: any) => props.src ? <img src={props.src} alt={props.alt || "Attachment"} className="max-w-full rounded-xl border border-[#414141] my-2" /> : null,
+                        img: ({ node, ...props }: any) => {
+                          const safeSrc = sanitizeImageSrc(props.src);
+                          return safeSrc ? <img src={safeSrc} alt={props.alt || "Attachment"} className="max-w-full rounded-xl border border-[#414141] my-2" /> : null;
+                        },
                         a: ({ href, children }: any) => {
+                          const safeHref = sanitizeExternalHref(href);
+                          if (!safeHref) return <span className="text-[#c4c7c5]">{children}</span>;
                           return (
-                            <a href={href} target="_blank" rel="noopener noreferrer" className="text-[#c4c7c5] underline hover:text-white">
+                            <a href={safeHref} target="_blank" rel="noopener noreferrer" className="text-[#c4c7c5] underline hover:text-white">
                               {children}
                             </a>
                           );

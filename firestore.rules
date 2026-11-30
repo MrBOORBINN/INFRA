@@ -30,12 +30,117 @@ service cloud.firestore {
       return incoming().keys().hasAll(fields);
     }
 
-    // --- Core Domain Validators (Strict Tenant Ownership) ---
-    function isValidUser() {
+    // --- Core Domain Validators (Strict Tenant Ownership + Eight Pillars) ---
+    function isValidUserCreate() {
+      let data = incoming();
       return hasRequiredFields(['uid', 'email']) &&
-             incoming().uid == request.auth.uid &&
-             incoming().email is string &&
-             incoming().email.size() <= 320;
+             data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'settings', 'createdAt']) &&
+             data.uid == request.auth.uid &&
+             data.email is string &&
+             data.email.size() <= 320 &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 160)) &&
+             (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 2048)) &&
+             (!('settings' in data) || data.settings is map) &&
+             !('role' in data) &&
+             !('tier' in data) &&
+             !('plan' in data) &&
+             !('quota' in data) &&
+             !('isAdmin' in data) &&
+             !('isPro' in data) &&
+             !('credits' in data) &&
+             !('ageTier' in data) &&
+             !('teenSafetyLocked' in data) &&
+             !('accountStatus' in data) &&
+             !('dob' in data) &&
+             !('birthDate' in data) &&
+             !('storageQuotaBytes' in data) &&
+             !('storageUsedBytes' in data) &&
+             !('storageReservedBytes' in data);
+    }
+
+    function isValidUserUpdate() {
+      let data = incoming();
+      return (!('uid' in data) || data.uid == request.auth.uid) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 320)) &&
+             (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 160)) &&
+             (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 2048)) &&
+             (!('settings' in data) || data.settings is map) &&
+             (!('role' in data) || (('role' in existing()) && data.role == existing().role)) &&
+             (!('tier' in data) || (('tier' in existing()) && data.tier == existing().tier)) &&
+             (!('plan' in data) || (('plan' in existing()) && data.plan == existing().plan)) &&
+             (!('quota' in data) || (('quota' in existing()) && data.quota == existing().quota)) &&
+             (!('isAdmin' in data) || (('isAdmin' in existing()) && data.isAdmin == existing().isAdmin)) &&
+             (!('isPro' in data) || (('isPro' in existing()) && data.isPro == existing().isPro)) &&
+             (!('credits' in data) || data.credits == existing().get('credits', 70)) &&
+             (!('ageTier' in data) || data.ageTier == existing().get('ageTier', null)) &&
+             (!('teenSafetyLocked' in data) || data.teenSafetyLocked == existing().get('teenSafetyLocked', null)) &&
+             (!('accountStatus' in data) || data.accountStatus == existing().get('accountStatus', null)) &&
+             (!('storageQuotaBytes' in data) || data.storageQuotaBytes == existing().get('storageQuotaBytes', null)) &&
+             (!('storageUsedBytes' in data) || data.storageUsedBytes == existing().get('storageUsedBytes', null)) &&
+             (!('storageReservedBytes' in data) || data.storageReservedBytes == existing().get('storageReservedBytes', null)) &&
+             !('dob' in data) &&
+             !('birthDate' in data) &&
+             data.diff(existing()).affectedKeys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'settings']);
+    }
+
+    function isValidAssistantDoc(userId) {
+      let data = incoming();
+      return data.keys().hasAll(['assistantId', 'userId', 'name']) &&
+             data.keys().hasOnly(['assistantId', 'userId', 'name', 'avatar', 'personality', 'language', 'learningProfile', 'customInstructions', 'workspacePreferences', 'createdAt', 'updatedAt']) &&
+             data.userId == userId &&
+             data.assistantId is string && data.assistantId.size() > 0 && data.assistantId.size() <= 128 &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 160 &&
+             (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 512)) &&
+             (!('personality' in data) || (data.personality is string && data.personality.size() <= 64)) &&
+             (!('language' in data) || (data.language is string && data.language.size() <= 64)) &&
+             (!('customInstructions' in data) || (data.customInstructions is string && data.customInstructions.size() <= 10000)) &&
+             (!('learningProfile' in data) || data.learningProfile is map) &&
+             (!('workspacePreferences' in data) || data.workspacePreferences is map);
+    }
+
+    function isValidKnowledgeNode(userId, nodeId) {
+      let data = incoming();
+      return isValidId(nodeId) &&
+             data.keys().hasAll(['nodeId', 'userId', 'title', 'content', 'category']) &&
+             data.keys().hasOnly(['nodeId', 'userId', 'title', 'content', 'category', 'confidence', 'lastReinforced']) &&
+             data.nodeId == nodeId &&
+             data.userId == userId &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+             data.content is string && data.content.size() > 0 && data.content.size() <= 10000 &&
+             data.category is string && data.category.size() > 0 && data.category.size() <= 64 &&
+             (!('confidence' in data) || (data.confidence is number && data.confidence >= 0 && data.confidence <= 100)) &&
+             (!('lastReinforced' in data) || (data.lastReinforced is string && data.lastReinforced.size() <= 64));
+    }
+
+    function isValidTask(userId, taskId) {
+      let data = incoming();
+      return isValidId(taskId) &&
+             data.keys().hasAll(['id', 'userId', 'title', 'status', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'userId', 'conversationId', 'conversationTitle', 'title', 'status', 'progress', 'startedAt', 'updatedAt', 'logs', 'attachedFiles', 'generatedArtifacts', 'error']) &&
+             data.id == taskId &&
+             data.userId == userId &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 300 &&
+             data.status in ['queued', 'running', 'completed', 'failed', 'cancelled'] &&
+             (!('progress' in data) || (data.progress is number && data.progress >= 0 && data.progress <= 100)) &&
+             (!('conversationId' in data) || (data.conversationId is string && data.conversationId.size() <= 128)) &&
+             (!('conversationTitle' in data) || (data.conversationTitle is string && data.conversationTitle.size() <= 200)) &&
+             (!('startedAt' in data) || (data.startedAt is string && data.startedAt.size() <= 64)) &&
+             (!('logs' in data) || (data.logs is list && data.logs.size() <= 200)) &&
+             (!('attachedFiles' in data) || (data.attachedFiles is list && data.attachedFiles.size() <= 20)) &&
+             (!('generatedArtifacts' in data) || (data.generatedArtifacts is list && data.generatedArtifacts.size() <= 20)) &&
+             (!('error' in data) || data.error == null || (data.error is string && data.error.size() <= 1000)) &&
+             data.updatedAt == request.time;
+    }
+
+    function isValidPlugin(userId, pluginId) {
+      let data = incoming();
+      return isValidId(pluginId) &&
+             data.keys().hasAll(['id', 'userId']) &&
+             data.keys().hasOnly(['id', 'userId', 'isEnabled', 'config', 'updatedAt']) &&
+             data.id == pluginId &&
+             data.userId == userId &&
+             (!('isEnabled' in data) || data.isEnabled is bool) &&
+             (!('config' in data) || data.config is map);
     }
 
     function isSessionOwner(docData) {
@@ -43,35 +148,118 @@ service cloud.firestore {
              docData.get('user_id', '') == request.auth.uid;
     }
 
-    function isValidSession() {
-      return isSessionOwner(incoming()) &&
-             (!('title' in incoming()) || (incoming().title is string && incoming().title.size() <= 200));
+    function isValidSessionCreate(sessionId) {
+      let data = incoming();
+      return data.keys().hasAll(['id', 'userId', 'title', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'userId', 'title', 'createdAt', 'updatedAt']) &&
+             data.id == sessionId &&
+             data.userId == request.auth.uid &&
+             data.title is string && data.title.size() <= 200 &&
+             data.createdAt == request.time &&
+             data.updatedAt == request.time;
     }
 
-    function isValidMessage() {
-      return hasRequiredFields(['role', 'content']) &&
-             incoming().role in ['user', 'assistant'] &&
-             incoming().content is string &&
-             incoming().content.size() <= 100000 &&
-             (!('userId' in incoming()) || incoming().userId == request.auth.uid) &&
-             (!('user_id' in incoming()) || incoming().user_id == request.auth.uid);
+    function isValidSessionUpdate(sessionId) {
+      let data = incoming();
+      return data.keys().hasOnly(['id', 'userId', 'title', 'createdAt', 'updatedAt']) &&
+             (!('id' in data) || data.id == sessionId) &&
+             data.userId == request.auth.uid &&
+             (!('createdAt' in existing()) || data.createdAt == existing().createdAt) &&
+             data.updatedAt == request.time &&
+             (!('title' in data) || (data.title is string && data.title.size() <= 200)) &&
+             data.diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']);
+    }
+
+    function isValidMessageCreate(sessionId, messageId) {
+      let data = incoming();
+      return data.keys().hasAll(['id', 'sessionId', 'userId', 'role', 'content', 'timestamp']) &&
+             data.keys().hasOnly(['id', 'sessionId', 'userId', 'role', 'content', 'timestamp', 'attachments', 'sources', 'generationTimeMs', 'perfStartTime', 'reaction', 'status', 'statusLabel', 'zipExport', 'provider', 'model', 'isError', 'canRetry']) &&
+             data.id == messageId &&
+             data.sessionId == sessionId &&
+             data.userId == request.auth.uid &&
+             data.role in ['user', 'assistant'] &&
+             data.content is string && data.content.size() <= 100000 &&
+             data.timestamp is number &&
+             (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20)) &&
+             (!('sources' in data) || (data.sources is list && data.sources.size() <= 50)) &&
+             (!('reaction' in data) || data.reaction == null || data.reaction in ['thumbs_up', 'thumbs_down', 'heart']);
+    }
+
+    function isValidMessageUpdate(sessionId, messageId) {
+      let data = incoming();
+      return data.keys().hasOnly(['id', 'sessionId', 'userId', 'role', 'content', 'timestamp', 'attachments', 'sources', 'generationTimeMs', 'perfStartTime', 'reaction', 'status', 'statusLabel', 'zipExport', 'provider', 'model', 'isError', 'canRetry']) &&
+             (!('id' in data) || data.id == messageId) &&
+             (!('sessionId' in data) || data.sessionId == sessionId) &&
+             data.userId == existing().get('userId', request.auth.uid) &&
+             data.role == existing().role &&
+             data.content is string && data.content.size() <= 100000 &&
+             (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20)) &&
+             (!('sources' in data) || (data.sources is list && data.sources.size() <= 50)) &&
+             (!('reaction' in data) || data.reaction == null || data.reaction in ['thumbs_up', 'thumbs_down', 'heart']) &&
+             data.diff(existing()).affectedKeys().hasOnly(['content', 'attachments', 'sources', 'generationTimeMs', 'perfStartTime', 'reaction', 'status', 'statusLabel', 'zipExport', 'provider', 'model', 'isError', 'canRetry']);
     }
 
     function isValidFeedback() {
-      return incoming().get('userId', '') == request.auth.uid;
+      let data = incoming();
+      return data.keys().hasAll(['userId', 'sessionId', 'messageId', 'createdAt']) &&
+             data.keys().hasOnly(['userId', 'sessionId', 'messageId', 'reaction', 'contentPreview', 'createdAt']) &&
+             data.userId == request.auth.uid &&
+             isValidId(data.sessionId) &&
+             isValidId(data.messageId) &&
+             (!('reaction' in data) || data.reaction == null || data.reaction in ['thumbs_up', 'thumbs_down', 'heart']) &&
+             (!('contentPreview' in data) || (data.contentPreview is string && data.contentPreview.size() <= 500)) &&
+             data.createdAt == request.time;
     }
 
-    function isValidNotebookSnippet() {
-      return (incoming().get('userId', '') == request.auth.uid || incoming().get('user_id', '') == request.auth.uid) &&
-             (!('text' in incoming()) || (incoming().text is string && incoming().text.size() <= 50000));
+    function isValidNotebookCreate() {
+      let data = incoming();
+      return data.keys().hasAll(['userId', 'text', 'createdAt']) &&
+             data.keys().hasOnly(['userId', 'text', 'color', 'tag', 'note', 'messageId', 'sessionId', 'sessionTitle', 'createdAt']) &&
+             data.userId == request.auth.uid &&
+             data.text is string && data.text.size() > 0 && data.text.size() <= 50000 &&
+             data.createdAt is int &&
+             (!('color' in data) || (data.color is string && data.color.size() <= 32)) &&
+             (!('tag' in data) || (data.tag is string && data.tag.size() <= 64)) &&
+             (!('note' in data) || (data.note is string && data.note.size() <= 5000));
     }
 
-    function isValidMemory() {
-      return (hasRequiredFields(['user_id', 'memory']) || hasRequiredFields(['userId', 'memory'])) &&
-             (incoming().get('user_id', '') == request.auth.uid || incoming().get('userId', '') == request.auth.uid) &&
-             incoming().memory is string &&
-             incoming().memory.size() > 0 &&
-             incoming().memory.size() <= 1000;
+    function isValidNotebookUpdate() {
+      let data = incoming();
+      return data.keys().hasOnly(['userId', 'text', 'color', 'tag', 'note', 'messageId', 'sessionId', 'sessionTitle', 'createdAt']) &&
+             data.userId == existing().userId &&
+             data.createdAt == existing().createdAt &&
+             data.text is string && data.text.size() > 0 && data.text.size() <= 50000 &&
+             (!('color' in data) || (data.color is string && data.color.size() <= 32)) &&
+             (!('tag' in data) || (data.tag is string && data.tag.size() <= 64)) &&
+             (!('note' in data) || (data.note is string && data.note.size() <= 5000)) &&
+             data.diff(existing()).affectedKeys().hasOnly(['text', 'color', 'tag', 'note']);
+    }
+
+    function isValidMemoryCreate() {
+      let data = incoming();
+      return data.keys().hasAll(['user_id', 'memory', 'category', 'importance', 'confidence', 'created_at', 'updated_at']) &&
+             data.keys().hasOnly(['user_id', 'memory', 'category', 'importance', 'confidence', 'source', 'created_at', 'updated_at']) &&
+             data.user_id == request.auth.uid &&
+             data.memory is string && data.memory.size() > 0 && data.memory.size() <= 1000 &&
+             data.category in ['preference', 'project', 'skill', 'workflow', 'other'] &&
+             data.importance is number && data.importance >= 0 && data.importance <= 100 &&
+             data.confidence is number && data.confidence >= 0 && data.confidence <= 100 &&
+             (!('source' in data) || (data.source is string && data.source.size() <= 64)) &&
+             data.created_at is string && data.created_at.size() <= 64 &&
+             data.updated_at is string && data.updated_at.size() <= 64;
+    }
+
+    function isValidMemoryUpdate() {
+      let data = incoming();
+      return data.keys().hasOnly(['user_id', 'memory', 'category', 'importance', 'confidence', 'source', 'created_at', 'updated_at']) &&
+             data.user_id == existing().user_id &&
+             data.created_at == existing().created_at &&
+             data.memory is string && data.memory.size() > 0 && data.memory.size() <= 1000 &&
+             data.category in ['preference', 'project', 'skill', 'workflow', 'other'] &&
+             data.importance is number && data.importance >= 0 && data.importance <= 100 &&
+             data.confidence is number && data.confidence >= 0 && data.confidence <= 100 &&
+             data.updated_at is string && data.updated_at.size() <= 64 &&
+             data.diff(existing()).affectedKeys().hasOnly(['memory', 'category', 'importance', 'confidence', 'source', 'updated_at']);
     }
 
     // --- INFCLOUD Hardened Validators (Eight Pillars) ---
@@ -209,46 +397,52 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
       allow list: if isOwner(userId);
-      allow create: if isOwner(userId) && isValidId(userId) && isValidUser() &&
-        !('ageTier' in incoming()) &&
-        !('teenSafetyLocked' in incoming()) &&
-        !('accountStatus' in incoming()) &&
-        !('dob' in incoming()) &&
-        !('birthDate' in incoming()) &&
-        !('storageQuotaBytes' in incoming()) &&
-        !('storageUsedBytes' in incoming()) &&
-        !('storageReservedBytes' in incoming());
-      allow update: if isOwner(userId) && isValidId(userId) &&
-        (!('uid' in incoming()) || incoming().uid == request.auth.uid) &&
-        (!('credits' in incoming()) || incoming().credits == existing().get('credits', 70)) &&
-        (!('ageTier' in incoming()) || incoming().ageTier == existing().get('ageTier', null)) &&
-        (!('teenSafetyLocked' in incoming()) || incoming().teenSafetyLocked == existing().get('teenSafetyLocked', null)) &&
-        (!('accountStatus' in incoming()) || incoming().accountStatus == existing().get('accountStatus', null)) &&
-        (!('storageQuotaBytes' in incoming()) || incoming().storageQuotaBytes == existing().get('storageQuotaBytes', null)) &&
-        (!('storageUsedBytes' in incoming()) || incoming().storageUsedBytes == existing().get('storageUsedBytes', null)) &&
-        (!('storageReservedBytes' in incoming()) || incoming().storageReservedBytes == existing().get('storageReservedBytes', null)) &&
-        !('dob' in incoming()) &&
-        !('birthDate' in incoming());
+      allow create: if isOwner(userId) && isValidId(userId) && isValidUserCreate();
+      allow update: if isOwner(userId) && isValidId(userId) && isValidUserUpdate();
       allow delete: if isOwner(userId) && isValidId(userId);
 
       match /assistant/{configDoc} {
-        allow get, create, update, delete: if isOwner(userId) && isValidId(configDoc);
+        allow get: if isOwner(userId) && isValidId(configDoc);
         allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(configDoc) && isValidAssistantDoc(userId);
+        allow update: if isOwner(userId) && isValidId(configDoc) && isValidAssistantDoc(userId) &&
+          incoming().userId == existing().userId &&
+          incoming().assistantId == existing().assistantId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'avatar', 'personality', 'language', 'learningProfile', 'customInstructions', 'workspacePreferences', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(configDoc);
       }
 
       match /knowledgeGraph/{nodeId} {
-        allow get, create, update, delete: if isOwner(userId) && isValidId(nodeId);
+        allow get: if isOwner(userId) && isValidId(nodeId);
         allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidKnowledgeNode(userId, nodeId);
+        allow update: if isOwner(userId) && isValidKnowledgeNode(userId, nodeId) &&
+          incoming().nodeId == existing().nodeId &&
+          incoming().userId == existing().userId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'category', 'confidence', 'lastReinforced']);
+        allow delete: if isOwner(userId) && isValidId(nodeId);
       }
 
       match /tasks/{taskId} {
-        allow get, create, update, delete: if isOwner(userId) && isValidId(taskId);
+        allow get: if isOwner(userId) && isValidId(taskId);
         allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidTask(userId, taskId);
+        allow update: if isOwner(userId) && isValidTask(userId, taskId) &&
+          incoming().id == existing().id &&
+          incoming().userId == existing().userId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'progress', 'updatedAt', 'logs', 'attachedFiles', 'generatedArtifacts', 'error']);
+        allow delete: if isOwner(userId) && isValidId(taskId);
       }
 
       match /plugins/{pluginId} {
-        allow get, create, update, delete: if isOwner(userId) && isValidId(pluginId);
+        allow get: if isOwner(userId) && isValidId(pluginId);
         allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidPlugin(userId, pluginId);
+        allow update: if isOwner(userId) && isValidPlugin(userId, pluginId) &&
+          incoming().id == existing().id &&
+          incoming().userId == existing().userId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isEnabled', 'config', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(pluginId);
       }
 
       match /privateVault/{itemId} {
@@ -282,24 +476,18 @@ service cloud.firestore {
               incoming().totalCreditsSpent >= existing().totalCreditsSpent &&
               incoming().diff(existing()).affectedKeys().hasOnly(['credits', 'creditsRefillAt', 'totalTokensUsed', 'totalCreditsSpent', 'updatedAt'])
             ) ||
-            // Action 2: Cooldown-verified automatic credit refill (duplicate claim prevented via lastRefillAt)
-            (
-              existing().credits == 0 &&
-              existing().creditsRefillAt > 0 &&
-              request.time.toMillis() >= existing().creditsRefillAt &&
-              existing().lastRefillAt < existing().creditsRefillAt &&
-              incoming().credits == existing().refillAmount &&
-              incoming().lastRefillAt >= existing().creditsRefillAt &&
-              incoming().creditsRefillAt == 0 &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['credits', 'creditsAllocated', 'creditsRefillAt', 'lastRefillAt', 'updatedAt'])
-            ) ||
-            // Action 3: Verified system owner balance adjustment
-            (
-              request.auth.token.email == 'ravimakwana2079@gmail.com' &&
-              request.auth.token.email_verified == true &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['credits', 'creditsAllocated', 'creditsRefillAt', 'lastRefillAt', 'totalTokensUsed', 'totalCreditsSpent', 'updatedAt'])
-            )
-          );
+              // Action 2: Cooldown-verified automatic credit refill
+              (
+                existing().credits == 0 &&
+                existing().creditsRefillAt > 0 &&
+                request.time.toMillis() >= existing().creditsRefillAt &&
+                existing().lastRefillAt < existing().creditsRefillAt &&
+                incoming().credits == existing().refillAmount &&
+                incoming().lastRefillAt >= existing().creditsRefillAt &&
+                incoming().creditsRefillAt == 0 &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['credits', 'creditsAllocated', 'creditsRefillAt', 'lastRefillAt', 'updatedAt'])
+              )
+            );
         allow delete: if false;
       }
     }
@@ -307,10 +495,10 @@ service cloud.firestore {
     match /sessions/{sessionId} {
       allow get: if isAuthenticated() && isValidId(sessionId) && isSessionOwner(existing());
       allow list: if isAuthenticated() && isSessionOwner(existing());
-      allow create: if isAuthenticated() && isValidId(sessionId) && isValidSession();
+      allow create: if isAuthenticated() && isValidId(sessionId) && isValidSessionCreate(sessionId);
       allow update: if isAuthenticated() && isValidId(sessionId) &&
         isSessionOwner(existing()) &&
-        isValidSession();
+        isValidSessionUpdate(sessionId);
       allow delete: if isAuthenticated() && isValidId(sessionId) && isSessionOwner(existing());
 
       match /messages/{messageId} {
@@ -320,10 +508,10 @@ service cloud.firestore {
           isSessionOwner(get(/databases/$(database)/documents/sessions/$(sessionId)).data);
         allow create: if isAuthenticated() && isValidId(sessionId) && isValidId(messageId) &&
           isSessionOwner(get(/databases/$(database)/documents/sessions/$(sessionId)).data) &&
-          isValidMessage();
+          isValidMessageCreate(sessionId, messageId);
         allow update: if isAuthenticated() && isValidId(sessionId) && isValidId(messageId) &&
           isSessionOwner(get(/databases/$(database)/documents/sessions/$(sessionId)).data) &&
-          isValidMessage();
+          isValidMessageUpdate(sessionId, messageId);
         allow delete: if isAuthenticated() && isValidId(sessionId) && isValidId(messageId) &&
           isSessionOwner(get(/databases/$(database)/documents/sessions/$(sessionId)).data);
       }
@@ -331,8 +519,8 @@ service cloud.firestore {
 
     match /feedback/{feedbackId} {
       allow create: if isAuthenticated() && isValidId(feedbackId) && isValidFeedback();
-      allow get: if isAuthenticated() && isValidId(feedbackId) && existing().get('userId', '') == request.auth.uid;
-      allow list: if isAuthenticated() && existing().get('userId', '') == request.auth.uid;
+      allow get: if isAuthenticated() && isValidId(feedbackId) && existing().userId == request.auth.uid;
+      allow list: if isAuthenticated() && existing().userId == request.auth.uid;
       allow update, delete: if false;
     }
 
@@ -341,10 +529,10 @@ service cloud.firestore {
         (existing().get('userId', '') == request.auth.uid || existing().get('user_id', '') == request.auth.uid);
       allow list: if isAuthenticated() &&
         (existing().get('userId', '') == request.auth.uid || existing().get('user_id', '') == request.auth.uid);
-      allow create: if isAuthenticated() && isValidId(snippetId) && isValidNotebookSnippet();
+      allow create: if isAuthenticated() && isValidId(snippetId) && isValidNotebookCreate();
       allow update: if isAuthenticated() && isValidId(snippetId) &&
-        (existing().get('userId', '') == request.auth.uid || existing().get('user_id', '') == request.auth.uid) &&
-        isValidNotebookSnippet();
+        existing().get('userId', '') == request.auth.uid &&
+        isValidNotebookUpdate();
       allow delete: if isAuthenticated() && isValidId(snippetId) &&
         (existing().get('userId', '') == request.auth.uid || existing().get('user_id', '') == request.auth.uid);
     }
@@ -354,10 +542,10 @@ service cloud.firestore {
         (existing().get('user_id', '') == request.auth.uid || existing().get('userId', '') == request.auth.uid);
       allow list: if isAuthenticated() &&
         (existing().get('user_id', '') == request.auth.uid || existing().get('userId', '') == request.auth.uid);
-      allow create: if isAuthenticated() && isValidId(memoryId) && isValidMemory();
+      allow create: if isAuthenticated() && isValidId(memoryId) && isValidMemoryCreate();
       allow update: if isAuthenticated() && isValidId(memoryId) &&
-        (existing().get('user_id', '') == request.auth.uid || existing().get('userId', '') == request.auth.uid) &&
-        isValidMemory();
+        existing().get('user_id', '') == request.auth.uid &&
+        isValidMemoryUpdate();
       allow delete: if isAuthenticated() && isValidId(memoryId) &&
         (existing().get('user_id', '') == request.auth.uid || existing().get('userId', '') == request.auth.uid);
     }
