@@ -1,4 +1,5 @@
 import { auth } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
 import {
   AiConnectionInfo,
   ProviderId,
@@ -30,7 +31,7 @@ async function getAuthHeaders(json = true): Promise<Record<string, string>> {
 
 export async function getAiConnections(): Promise<AiConnectionsOverview> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/ai-connections', { headers });
+  const res = await fetch(getApiUrl('/api/ai-connections'), { headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || `Failed to load AI connections (${res.status})`);
@@ -64,7 +65,7 @@ export async function updateAiConnection(
   if (provider !== 'gemini' && updates.apiKey !== undefined) {
     payload.apiKey = updates.apiKey;
   }
-  const res = await fetch('/api/ai-connections', {
+  const res = await fetch(getApiUrl('/api/ai-connections'), {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
@@ -87,7 +88,7 @@ export async function verifyAiConnection(provider: ProviderId): Promise<{
   snapshot?: AiConnectionsOverview;
 }> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/ai-connections/verify', {
+  const res = await fetch(getApiUrl('/api/ai-connections/verify'), {
     method: 'POST',
     headers,
     body: JSON.stringify({ provider }),
@@ -113,7 +114,7 @@ export async function verifyAiConnection(provider: ProviderId): Promise<{
 
 export async function updateTaskRouting(routing: Partial<TaskRoutingPrefs>): Promise<AiConnectionsOverview> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/ai-connections/routing', {
+  const res = await fetch(getApiUrl('/api/ai-connections/routing'), {
     method: 'POST',
     headers,
     body: JSON.stringify(routing),

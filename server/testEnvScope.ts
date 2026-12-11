@@ -11,6 +11,11 @@ export interface ServerTestEnvOverrides {
   geminiModel?: string | null;
   geminiVoltModel?: string | null;
   codexModel?: string | null;
+  geminiVoiceModel?: string | null;
+  geminiVoiceFallbackModel?: string | null;
+  openaiVoiceModel?: string | null;
+  openaiVoiceFallbackModel?: string | null;
+  openaiVoiceTranscribeModel?: string | null;
   instagramAccessToken?: string | null;
   infraRetryBaseMs?: string | null;
   infraProviderMaxRetries?: string | null;
@@ -34,6 +39,11 @@ const ENV_KEY_MAP: Record<keyof ServerTestEnvOverrides, string> = {
   geminiModel: 'GEMINI_MODEL',
   geminiVoltModel: 'INFRA_VOLT_GEMINI_MODEL',
   codexModel: 'CODEX_MODEL',
+  geminiVoiceModel: 'GEMINI_VOICE_MODEL',
+  geminiVoiceFallbackModel: 'GEMINI_VOICE_FALLBACK_MODEL',
+  openaiVoiceModel: 'OPENAI_VOICE_MODEL',
+  openaiVoiceFallbackModel: 'OPENAI_VOICE_FALLBACK_MODEL',
+  openaiVoiceTranscribeModel: 'OPENAI_VOICE_TRANSCRIBE_MODEL',
   instagramAccessToken: 'INSTAGRAM_ACCESS_TOKEN',
   infraRetryBaseMs: 'INFRA_RETRY_BASE_MS',
   infraProviderMaxRetries: 'INFRA_PROVIDER_MAX_RETRIES',

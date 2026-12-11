@@ -2,7 +2,140 @@ import { WebSocket } from "ws";
 import { GoogleGenAI, Modality } from "@google/genai";
 import { resamplePcm16 } from "../src/utils/audioPcm";
 import { ServerAgePolicy, TEEN_SAFETY_SYSTEM_INSTRUCTION } from "./agePolicy";
-import { evaluateInputSafety } from "./safetyEngine";
+import { evaluateInputSafety, redactSecrets } from "./safetyEngine";
+import { isPlaceholderOrMalformedApiKey, sanitizeUpstreamModelId } from "./infraConfig";
+import { resolveGeminiApiKeySafe, resolveOpenAIApiKeySafe } from "./modelRegistry";
+import { resolveEffectiveProviderAuth } from "./aiConnectionsService";
+
+export const GEMINI_LIVE_DEFAULT_MODEL = "gemini-3.8-live";
+
+export function sanitizeGeminiVoiceModelId(raw?: string | null): string {
+  const stripped = (raw || "").trim().replace(/^models\//i, "");
+  const clean = sanitizeUpstreamModelId(stripped, "gemini", "");
+  if (!clean) return "";
+  if (!/^gemini-[a-zA-Z0-9._-]{2,100}$/i.test(clean)) return "";
+  // Reject deprecated Gemini 1.x / 2.0 / 2.5 models per Gemini API Live specification
+  if (/^gemini-(?:1\.|2\.0|2\.5)/i.test(clean)) return "";
+  return clean;
+}
+
+export function resolveGeminiVoiceAttempts(
+  primaryRaw: string | undefined | null = process.env.GEMINI_VOICE_MODEL,
+  fallbackRaw: string | undefined | null = process.env.GEMINI_VOICE_FALLBACK_MODEL
+): {
+  attempts: Array<{ model: string; apiVersion: "v1beta" | "v1alpha" }>;
+  ignoredEnvVars: string[];
+} {
+  const ignoredEnvVars: string[] = [];
+  const rawPrimary = (primaryRaw || "").trim();
+  const rawFallback = (fallbackRaw || "").trim();
+
+  const validPrimary = sanitizeGeminiVoiceModelId(rawPrimary);
+  if (rawPrimary && !validPrimary) ignoredEnvVars.push("GEMINI_VOICE_MODEL");
+
+  const validFallback = sanitizeGeminiVoiceModelId(rawFallback);
+  if (rawFallback && !validFallback) ignoredEnvVars.push("GEMINI_VOICE_FALLBACK_MODEL");
+
+  const seen = new Set<string>();
+  const attempts: Array<{ model: string; apiVersion: "v1beta" | "v1alpha" }> = [];
+  const addAttempt = (model: string) => {
+    if (!model || seen.has(model)) return;
+    seen.add(model);
+    attempts.push({ model, apiVersion: "v1beta" });
+  };
+
+  if (validPrimary) addAttempt(validPrimary);
+  if (validFallback) addAttempt(validFallback);
+  addAttempt(GEMINI_LIVE_DEFAULT_MODEL);
+
+  return { attempts, ignoredEnvVars };
+}
+
+export function sanitizeOpenAIRealtimeModelId(raw?: string | null): string {
+  const clean = sanitizeUpstreamModelId(raw, "chatgpt", "");
+  if (!clean) return "";
+  if (!/^(?:gpt-|o[1-9]|realtime)/i.test(clean)) return "";
+  return clean;
+}
+
+export function sanitizeOpenAITranscribeModelId(raw?: string | null): string {
+  const clean = sanitizeUpstreamModelId(raw, "chatgpt", "");
+  if (!clean) return "";
+  if (!/^(?:whisper-|gpt-4o.*transcribe)/i.test(clean)) return "";
+  return clean;
+}
+
+export interface ResolvedVoiceOpenAIConfig {
+  apiKey: string;
+  models: Array<{ model: string; betaHeader: boolean }>;
+  transcribeModel: string;
+  ignoredEnvVars: string[];
+}
+
+export function resolveVoiceOpenAIConfig(uid?: string): ResolvedVoiceOpenAIConfig {
+  const ignoredEnvVars: string[] = [];
+  let candidateKey = resolveOpenAIApiKeySafe();
+
+  if (uid && uid !== "voice-guest") {
+    const userAuth = resolveEffectiveProviderAuth(uid, "chatgpt");
+    if (userAuth.enabled && !userAuth.baseUrl && userAuth.apiKey) {
+      candidateKey = userAuth.apiKey;
+    }
+  }
+
+  const validKey = isPlaceholderOrMalformedApiKey(candidateKey, "chatgpt", {
+    requireStandardPrefix: true,
+  })
+    ? ""
+    : candidateKey.trim();
+
+  const rawPrimary = (process.env.OPENAI_VOICE_MODEL || "").trim();
+  const rawFallback = (process.env.OPENAI_VOICE_FALLBACK_MODEL || "").trim();
+  const rawTranscribe = (process.env.OPENAI_VOICE_TRANSCRIBE_MODEL || "").trim();
+
+  const validPrimary = sanitizeOpenAIRealtimeModelId(rawPrimary);
+  if (rawPrimary && !validPrimary) ignoredEnvVars.push("OPENAI_VOICE_MODEL");
+
+  const validFallback = sanitizeOpenAIRealtimeModelId(rawFallback);
+  if (rawFallback && !validFallback) ignoredEnvVars.push("OPENAI_VOICE_FALLBACK_MODEL");
+
+  const transcribeModel = sanitizeOpenAITranscribeModelId(rawTranscribe);
+  if (rawTranscribe && !transcribeModel) ignoredEnvVars.push("OPENAI_VOICE_TRANSCRIBE_MODEL");
+
+  if (!validKey) {
+    return {
+      apiKey: "",
+      models: [],
+      transcribeModel,
+      ignoredEnvVars,
+    };
+  }
+
+  const models: Array<{ model: string; betaHeader: boolean }> = [];
+  const seen = new Set<string>();
+  const addModel = (model: string, betaHeader: boolean) => {
+    if (!model || seen.has(model)) return;
+    seen.add(model);
+    models.push({ model, betaHeader });
+  };
+
+  if (validPrimary) {
+    addModel(validPrimary, /preview/i.test(validPrimary));
+  }
+  if (validFallback) {
+    addModel(validFallback, true);
+  }
+  if (models.length === 0) {
+    addModel("gpt-realtime", false);
+  }
+
+  return {
+    apiKey: validKey,
+    models,
+    transcribeModel,
+    ignoredEnvVars,
+  };
+}
 
 export type VoiceLanguageMode = "auto" | "hindi" | "english";
 
@@ -111,14 +244,14 @@ export class LiveVoiceBridge {
   }
 
   public async start(): Promise<void> {
-    const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
-    const openaiApiKey = (process.env.OPENAI_API_KEY || "").trim();
+    const geminiApiKey = resolveGeminiApiKeySafe();
+    const openaiConfig = resolveVoiceOpenAIConfig(this.uid);
 
-    if (!geminiApiKey && !openaiApiKey) {
+    if (!geminiApiKey && !openaiConfig.apiKey) {
       this.safeSendToClient({
         type: "error",
         code: "VOICE_UNAVAILABLE",
-        message: "Live voice requires server-configured Gemini or OpenAI API credentials.",
+        message: "Live voice requires a valid server GEMINI_API_KEY or connected OpenAI API key.",
       });
       this.close(4002, "Voice providers unconfigured");
       return;
@@ -131,13 +264,13 @@ export class LiveVoiceBridge {
 
     if (this.isClosed || this.switchedToFallback || this.connectingFallback) return;
 
-    if (openaiApiKey) {
-      await this.activateOpenAIFallback(openaiApiKey, "Gemini Live API unavailable");
+    if (openaiConfig.apiKey && openaiConfig.models.length > 0) {
+      await this.activateOpenAIFallback(openaiConfig, "Gemini Live API unavailable");
     } else {
       this.safeSendToClient({
         type: "error",
         code: "VOICE_CONNECTION_FAILED",
-        message: "Unable to connect to live voice provider.",
+        message: "Unable to connect to live voice provider. Check server voice credentials or AI Connections.",
       });
       this.close(1011, "Voice provider connection failed");
     }
@@ -151,20 +284,13 @@ export class LiveVoiceBridge {
       this.history
     );
 
-    const primaryVoiceModel = (process.env.GEMINI_VOICE_MODEL || "").trim();
-    const fallbackVoiceModel = (process.env.GEMINI_VOICE_FALLBACK_MODEL || "").trim();
-    const attempts: Array<{ model: string; apiVersion: "v1beta" | "v1alpha" }> = [];
-    if (primaryVoiceModel) {
-      attempts.push({ model: primaryVoiceModel, apiVersion: "v1beta" });
-      attempts.push({ model: primaryVoiceModel, apiVersion: "v1alpha" });
-    }
-    if (fallbackVoiceModel && fallbackVoiceModel !== primaryVoiceModel) {
-      attempts.push({ model: fallbackVoiceModel, apiVersion: "v1beta" });
-      attempts.push({ model: fallbackVoiceModel, apiVersion: "v1alpha" });
-    }
-    if (attempts.length === 0) {
-      console.warn("[LiveVoice] GEMINI_VOICE_MODEL is not configured; skipping Gemini Live connection.");
-      return false;
+    const { attempts, ignoredEnvVars } = resolveGeminiVoiceAttempts();
+    if (ignoredEnvVars.length > 0) {
+      console.warn(
+        `[LiveVoice] Ignoring malformed ${ignoredEnvVars.join(", ")} env configuration; using ${attempts
+          .map((a) => a.model)
+          .join(", ")}.`
+      );
     }
 
     for (const attempt of attempts) {
@@ -205,14 +331,14 @@ export class LiveVoiceBridge {
               this.handleGeminiMessage(message);
             },
             onerror: (err: any) => {
-              console.warn(
-                `[LiveVoice] Gemini Live error (${attempt.model} @ ${attempt.apiVersion}):`,
-                err?.message || err
-              );
               if (!sessionOpened || !this.activeProvider) {
                 failedBeforeReady = true;
                 return;
               }
+              console.warn(
+                `[LiveVoice] Gemini Live stream error (${attempt.model} @ ${attempt.apiVersion}):`,
+                redactSecrets(String(err?.message || err || "Unknown error"))
+              );
               if (!this.isClosed && !this.switchedToFallback) {
                 void this.triggerFallback("Gemini Live stream error");
               }
@@ -222,7 +348,7 @@ export class LiveVoiceBridge {
               if (!this.isClosed && !this.switchedToFallback && this.activeProvider === "gemini") {
                 console.warn(
                   "[LiveVoice] Gemini Live closed unexpectedly, switching to fallback:",
-                  evt?.reason || evt?.code
+                  redactSecrets(String(evt?.reason || evt?.code || "closed"))
                 );
                 void this.triggerFallback("Gemini Live connection closed");
               }
@@ -249,7 +375,7 @@ export class LiveVoiceBridge {
       } catch (err: any) {
         console.warn(
           `[LiveVoice] Gemini Live attempt failed (${attempt.model} @ ${attempt.apiVersion}):`,
-          err?.message || err
+          redactSecrets(String(err?.message || err || "Connection failed"))
         );
         this.geminiSession = null;
         this.activeProvider = null;
@@ -331,38 +457,42 @@ export class LiveVoiceBridge {
     }
     this.geminiSession = null;
 
-    const openaiApiKey = (process.env.OPENAI_API_KEY || "").trim();
-    if (!openaiApiKey) {
+    const openaiConfig = resolveVoiceOpenAIConfig(this.uid);
+    if (!openaiConfig.apiKey || openaiConfig.models.length === 0) {
       this.safeSendToClient({
         type: "error",
         code: "FALLBACK_UNAVAILABLE",
-        message: "Live voice connection was interrupted and fallback credentials are not configured.",
+        message: "Live voice connection was interrupted and valid fallback credentials are not configured.",
       });
       this.close(1011, "Fallback unavailable");
       return;
     }
 
-    await this.activateOpenAIFallback(openaiApiKey, reason);
+    await this.activateOpenAIFallback(openaiConfig, reason);
   }
 
-  private async activateOpenAIFallback(openaiApiKey: string, reason: string): Promise<void> {
+  private async activateOpenAIFallback(openaiConfig: ResolvedVoiceOpenAIConfig, reason: string): Promise<void> {
     if (this.isClosed || this.connectingFallback) return;
     this.connectingFallback = true;
     this.switchedToFallback = true;
 
-    const openaiVoicePrimary = (process.env.OPENAI_VOICE_MODEL || "").trim();
-    const openaiVoiceFallback = (process.env.OPENAI_VOICE_FALLBACK_MODEL || "").trim();
-    const modelsToTry: Array<{ model: string; betaHeader: boolean }> = [];
-    if (openaiVoicePrimary) {
-      modelsToTry.push({ model: openaiVoicePrimary, betaHeader: false });
-    }
-    if (openaiVoiceFallback && openaiVoiceFallback !== openaiVoicePrimary) {
-      modelsToTry.push({ model: openaiVoiceFallback, betaHeader: true });
+    if (openaiConfig.ignoredEnvVars.length > 0) {
+      console.warn(
+        `[LiveVoice] Ignoring malformed ${openaiConfig.ignoredEnvVars.join(", ")} env configuration; using ${openaiConfig.models
+          .map((m) => m.model)
+          .join(", ")}.`
+      );
     }
 
-    for (const candidate of modelsToTry) {
+    for (const candidate of openaiConfig.models) {
       if (this.isClosed) return;
-      const connected = await this.connectOpenAICandidate(openaiApiKey, candidate.model, candidate.betaHeader, reason);
+      const connected = await this.connectOpenAICandidate(
+        openaiConfig.apiKey,
+        candidate.model,
+        candidate.betaHeader,
+        openaiConfig.transcribeModel,
+        reason
+      );
       if (connected) {
         this.connectingFallback = false;
         return;
@@ -384,6 +514,7 @@ export class LiveVoiceBridge {
     openaiApiKey: string,
     model: string,
     useBetaHeader: boolean,
+    transcribeModel: string,
     reason: string
   ): Promise<boolean> {
     return new Promise((resolve) => {
@@ -432,7 +563,6 @@ export class LiveVoiceBridge {
             this.history
           );
 
-          const transcribeModel = (process.env.OPENAI_VOICE_TRANSCRIBE_MODEL || "").trim();
           const sessionPayload = useBetaHeader
             ? {
                 modalities: ["audio", "text"],
@@ -530,7 +660,10 @@ export class LiveVoiceBridge {
             }
 
             if (evt?.type === "error") {
-              console.warn(`[LiveVoice] OpenAI Realtime event error (${model}):`, JSON.stringify(evt.error));
+              console.warn(
+                `[LiveVoice] OpenAI Realtime event error (${model}):`,
+                redactSecrets(JSON.stringify(evt.error || {}))
+              );
               if (!readyEmitted) {
                 clearTimeout(connectTimer);
                 try {
@@ -548,7 +681,10 @@ export class LiveVoiceBridge {
         });
 
         ws.on("error", (err: any) => {
-          console.warn(`[LiveVoice] OpenAI Realtime error (${model}):`, err?.message || err);
+          console.warn(
+            `[LiveVoice] OpenAI Realtime error (${model}):`,
+            redactSecrets(String(err?.message || err || "Socket error"))
+          );
           clearTimeout(connectTimer);
           if (!readyEmitted) {
             finish(false);
@@ -575,7 +711,10 @@ export class LiveVoiceBridge {
           }
         });
       } catch (err: any) {
-        console.warn(`[LiveVoice] Failed to start OpenAI Realtime (${model}):`, err?.message || err);
+        console.warn(
+          `[LiveVoice] Failed to start OpenAI Realtime (${model}):`,
+          redactSecrets(String(err?.message || err || "Init error"))
+        );
         finish(false);
       }
     });
@@ -647,7 +786,7 @@ export class LiveVoiceBridge {
         break;
       }
       case "error": {
-        console.warn("[LiveVoice] OpenAI Realtime event error:", JSON.stringify(evt.error));
+        console.warn("[LiveVoice] OpenAI Realtime event error:", redactSecrets(JSON.stringify(evt.error || {})));
         break;
       }
     }

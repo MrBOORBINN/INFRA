@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Menu, RefreshCw, CheckCircle2, FolderCode, Shield, Highlighter, Zap } from 'lucide-react';
+import { Menu, RefreshCw, CheckCircle2, FolderCode, Shield, Highlighter, Zap, Bot } from 'lucide-react';
 import { ModelSelector } from './Sidebar';
 import { ModelType } from '../services/infBrainService';
 import { sanitizeImageSrc } from '../utils/safeUrl';
@@ -8,6 +8,7 @@ import { Message, AgentState } from '../types';
 import { exportConversationToPDF } from '../utils/pdfExport';
 import { GlobalTaskIndicator } from './GlobalTaskIndicator';
 import { infCloudService } from '../services/infCloudService';
+import { InfraIcon } from './icons/InfraIconSystem';
 
 interface HeaderProps {
   setIsSidebarOpen: (o: boolean) => void;
@@ -30,6 +31,8 @@ interface HeaderProps {
   onOpenMasterControl?: () => void;
   isOwner?: boolean;
   activeAgent?: AgentState | null;
+  onOpenBots?: () => void;
+  activeBot?: { id: string; name: string; shortName: string; accentHex: string } | null;
 }
 
 const Header: React.FC<HeaderProps> = ({
@@ -47,11 +50,13 @@ const Header: React.FC<HeaderProps> = ({
   profileData,
   onOpenNotebook,
   notebookCount = 0,
-  userCredits = 70,
+  userCredits = 500,
   onOpenTopUp,
   onOpenWorkspace,
   onOpenMasterControl,
   isOwner = false,
+  onOpenBots,
+  activeBot,
 }) => {
   const [syncStatus, setSyncStatus] = useState<'syncing' | 'synced'>('synced');
 
@@ -86,6 +91,19 @@ const Header: React.FC<HeaderProps> = ({
           isOpen={isModelMenuOpen}
           onToggle={() => setIsModelMenuOpen(!isModelMenuOpen)}
         />
+
+        {onOpenBots && (
+          <button
+            type="button"
+            onClick={onOpenBots}
+            className="flex items-center gap-1.5 px-2.5 min-h-[38px] rounded-xl bg-[#141416] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-medium text-zinc-200 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            title="Switch INFRA Bot or create a custom bot"
+            aria-label="Open INFRA Bots"
+          >
+            <InfraIcon name="bots" size="xs" />
+            <span className="hidden sm:inline">{activeBot?.shortName || 'Bots'}</span>
+          </button>
+        )}
 
         <div className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#141416] border border-[#26262a]">
           {syncStatus === 'syncing' ? (
@@ -137,9 +155,9 @@ const Header: React.FC<HeaderProps> = ({
                 ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
                 : 'bg-[#141416] hover:bg-[#1c1c20] border-[#26262a] text-zinc-200'
             )}
-            title="INFRA Credits"
+            title="INFRA Token Wallet"
           >
-            <Zap size={13} className={isLowCredits ? 'text-amber-400' : 'text-zinc-300'} />
+            <InfraIcon name="wallet" size="xs" />
             <span>{userCredits}</span>
           </button>
         )}

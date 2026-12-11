@@ -110,7 +110,8 @@ function parseEnvOverrides(): Record<string, AgeTier> {
 
 async function fetchServerAccountPolicy(uid: string): Promise<ServerAgePolicy | null> {
   try {
-    const dbUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/accountPolicies/${encodeURIComponent(uid)}`;
+    const dbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || "(default)";
+    const dbUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/accountPolicies/${encodeURIComponent(uid)}`;
     const res = await fetch(dbUrl, { signal: AbortSignal.timeout(3000) });
     if (!res.ok) return null;
     const doc: any = await res.json();
@@ -129,7 +130,8 @@ async function fetchServerAccountPolicy(uid: string): Promise<ServerAgePolicy | 
 
 async function persistMinimalAccountPolicy(uid: string, policy: ServerAgePolicy): Promise<void> {
   try {
-    const dbUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/accountPolicies/${encodeURIComponent(uid)}`;
+    const dbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || "(default)";
+    const dbUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/accountPolicies/${encodeURIComponent(uid)}`;
     // Data minimization: persist ONLY non-PII tier + permanent teen lock flag + timestamp (never DOB)
     await fetch(dbUrl, {
       method: "PATCH",

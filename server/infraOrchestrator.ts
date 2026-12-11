@@ -18,6 +18,7 @@ import {
   InfraExecutionResult,
 } from './aiProviders';
 import { isCodingWorkflowPrompt } from './modelRegistry';
+import { CustomBotPayload, resolveActiveInfraBot } from './infraBots';
 import {
   analyzeAgentIntent,
   buildVerifiedToolContextBlock,
@@ -28,6 +29,7 @@ import {
 import { compareWebSources, fetchSafeWebPage } from './webResearch';
 import { extractYouTubeIdentifiers, researchYouTube, lookupInstagram } from './socialIntegrations';
 import { executeInfraPlugin, InfraPluginPermissions } from './infraPlugins';
+import { executeIntegrationQuery } from './integrationsHub';
 import { isSystemOwnerEmail } from './httpSecurity';
 import {
   acquireRequestIdempotencySlot,
@@ -38,7 +40,8 @@ import {
 } from './creditStore';
 import { searchUserLibrary } from './libraryService';
 import { detectAndApplyMemoryCommand } from './personalizationService';
-import { evaluateInputSafety } from './safetyEngine';
+import { evaluateInputSafety, evaluateOutputSafety, redactSecrets } from './safetyEngine';
+import { compressToolOutput, optimizeConversationContext } from './engines/tokenOptimizer';
 import { classifySearchIntent } from '../src/utils/searchIntent';
 import { determineTaskStatusSteps, isSimpleGreetingOrCasual, SUPPORTED_STATUS_MAP, StatusIconKey } from '../src/utils/statusIndicators';
 import { formatMemoriesForContext, Memory, rankMemories } from '../src/services/memoryEngine';
@@ -60,6 +63,9 @@ export interface InfraPipelineRequest {
   userData?: Record<string, any>;
   chatId?: string;
   modelType?: string;
+  botId?: string;
+  customBot?: CustomBotPayload;
+  thinkHarder?: boolean;
   providerPreference?: string;
   allowFallback?: boolean;
   composerMode?: string;
@@ -115,6 +121,105 @@ function detectInstagramTarget(text: string): string | null {
   return null;
 }
 
+export function parseAtCommandDirective(rawMessage: string): {
+  detectedMode?: ComposerMode;
+  strippedMessage: string;
+} {
+  const m = /^@(thinking|deep[-_]?research|research|study|github|infra)\b(?:\s+([\s\S]*))?$/i.exec(rawMessage.trim());
+  if (!m) {
+    return { strippedMessage: rawMessage };
+  }
+  const cmd = m[1].toLowerCase().replace(/-/g, '_');
+  const rest = (m[2] || '').trim();
+  let detectedMode: ComposerMode = 'standard';
+  if (cmd === 'thinking') detectedMode = 'reasoning';
+  else if (cmd === 'research' || cmd === 'deep_research') detectedMode = 'deep_research';
+  else if (cmd === 'study') detectedMode = 'study';
+  else if (cmd === 'github') detectedMode = 'github';
+  else if (cmd === 'infra') detectedMode = 'standard';
+  return {
+    detectedMode,
+    strippedMessage: rest || rawMessage.trim(),
+  };
+}
+
+export function extractGitHubRepoTarget(text: string, allowShorthand: boolean = false): { owner: string; repo: string } | null {
+  const urlMatch = /https?:\/\/github\.com\/([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git|\/[^\s]*)?(?=[\s),]|$)/i.exec(text);
+  const shorthandMatch = !urlMatch && allowShorthand
+    ? /\b([a-zA-Z0-9][a-zA-Z0-9_.-]{0,38})\/([a-zA-Z0-9_.-]{1,100})(?=[\s),]|$)/.exec(text)
+    : null;
+  const match = urlMatch || shorthandMatch;
+  if (!match) return null;
+  const owner = match[1];
+  const repo = match[2].replace(/\.git$/i, '');
+  if (!owner || !repo || ['features', 'topics', 'explore', 'settings', 'orgs', 'marketplace'].includes(owner.toLowerCase())) {
+    return null;
+  }
+  return { owner, repo };
+}
+
+async function fetchPublicGitHubRepoSummary(
+  owner: string,
+  repo: string,
+  abortSignal?: AbortSignal
+): Promise<{
+  ok: boolean;
+  contextText?: string;
+  source?: { title: string; url: string };
+}> {
+  try {
+    const headers = {
+      Accept: 'application/vnd.github.v3+json',
+      'User-Agent': 'INFRA-Workspace/1.0',
+    };
+    const combinedSignal = abortSignal
+      ? AbortSignal.any([abortSignal, AbortSignal.timeout(5000)])
+      : AbortSignal.timeout(5000);
+    const repoRes = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
+      headers,
+      signal: combinedSignal,
+    });
+    if (!repoRes.ok) {
+      return { ok: false };
+    }
+    const info: any = await repoRes.json();
+    const contentsRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents`, {
+      headers,
+      signal: AbortSignal.timeout(4000),
+    }).catch(() => null);
+    const contentsJson: any = contentsRes && contentsRes.ok ? await contentsRes.json().catch(() => []) : [];
+    const topFiles = Array.isArray(contentsJson)
+      ? contentsJson.slice(0, 25).map((item: any) => `${item.type === 'dir' ? '[dir] ' : ''}${item.name}`)
+      : [];
+
+    const readmeRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/readme`, {
+      headers: { ...headers, Accept: 'application/vnd.github.raw+json' },
+      signal: AbortSignal.timeout(4000),
+    }).catch(() => null);
+    const readmeText =
+      readmeRes && readmeRes.ok
+        ? (await readmeRes.text().catch(() => '')).slice(0, 1800)
+        : '';
+
+    const lines = [
+      `[GITHUB REPOSITORY CONTEXT: ${info.full_name}]`,
+      `URL: ${info.html_url}`,
+      `Description: ${info.description || 'None provided'}`,
+      `Language: ${info.language || 'Unknown'} | Stars: ${info.stargazers_count ?? 0} | Forks: ${info.forks_count ?? 0} | Open Issues: ${info.open_issues_count ?? 0} | Default Branch: ${info.default_branch || 'main'}`,
+      topFiles.length > 0 ? `Top-Level Files: ${topFiles.join(', ')}` : '',
+      readmeText ? `README Excerpt:\n${readmeText}` : '',
+    ].filter(Boolean);
+
+    return {
+      ok: true,
+      contextText: lines.join('\n'),
+      source: { title: `GitHub · ${info.full_name}`, url: info.html_url },
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<InfraPipelineResponse> {
   const {
     uid,
@@ -146,7 +251,31 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
     (requestId && requestId.trim()) ||
     `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 
-  const modelMode: InfraModelMode = normalizeModelMode(req.modelType);
+  const atParsed = parseAtCommandDirective(message);
+  const effectivePrompt = atParsed.strippedMessage;
+
+  const activeBot = resolveActiveInfraBot({ botId: req.botId, customBot: req.customBot });
+  const modelMode: InfraModelMode = normalizeModelMode(req.modelType || activeBot?.defaultModel);
+  const resolvedCommandMode =
+    atParsed.detectedMode && atParsed.detectedMode !== 'standard'
+      ? atParsed.detectedMode
+      : (composerMode as ComposerMode);
+  const thinkHarder =
+    Boolean(req.thinkHarder) ||
+    Boolean(activeBot?.thinkHarder) ||
+    modelMode === 'core' ||
+    modelMode === 'apex' ||
+    resolvedCommandMode === 'reasoning';
+  const effectiveComposerMode: ComposerMode =
+    resolvedCommandMode && resolvedCommandMode !== 'standard'
+      ? resolvedCommandMode
+      : modelMode === 'research' && webSearchEnabled
+      ? 'deep_research'
+      : modelMode === 'code'
+      ? 'building_workflow'
+      : thinkHarder
+      ? 'reasoning'
+      : 'standard';
   const providerPreference: ProviderPreference = normalizeProviderPreference(req.providerPreference);
   const allowFallback = req.allowFallback !== false;
   const emojiFrequency: EmojiFrequency = normalizeEmojiFrequency(
@@ -272,6 +401,7 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
 
   const reservationId = reserveRes.reservation.reservationId;
   let preToolCalls = 0;
+  const toolsExecutedNames: string[] = [];
 
   try {
     const processedDocs = processDocumentAttachments(attachments, message);
@@ -303,31 +433,35 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
 
     const clientAlreadyGrounded = customSystemInstructions.includes('[LIVE INTERNET GROUNDING SOURCES]');
     const searchIntent = classifySearchIntent({
-      message,
+      message: effectivePrompt,
       hasAttachments: hasAnyAttachment,
-      composerMode,
+      composerMode: effectiveComposerMode,
       webSearchAllowed: mergedPermissions.webGrounding !== false,
       history,
     });
 
-    const ytIds = extractYouTubeIdentifiers(message);
+    const ytIds = extractYouTubeIdentifiers(effectivePrompt);
     const hasYouTubeIntent =
       Boolean(ytIds.videoId) ||
       Boolean(ytIds.channelHandle) ||
       Boolean(ytIds.channelId) ||
-      /\b(youtube|yt\s+video|youtube\s+channel)\b/i.test(message);
-    const igHandle = detectInstagramTarget(message);
+      /\b(youtube|yt\s+video|youtube\s+channel)\b/i.test(effectivePrompt);
+    const igHandle = detectInstagramTarget(effectivePrompt);
+    const ghRepoTarget = extractGitHubRepoTarget(effectivePrompt, effectiveComposerMode === 'github');
+    const isGitHubMode = effectiveComposerMode === 'github' || Boolean(ghRepoTarget);
+    const forceDeepResearch =
+      effectiveComposerMode === 'deep_research' && mergedPermissions.webGrounding !== false;
 
-    const agentIntent = analyzeAgentIntent(message, {
-      composerMode,
+    const agentIntent = analyzeAgentIntent(effectivePrompt, {
+      composerMode: effectiveComposerMode,
       hasAttachments: hasAnyAttachment,
-      needsWebSearch: !clientAlreadyGrounded && searchIntent.shouldSearch,
+      needsWebSearch: !clientAlreadyGrounded && (searchIntent.shouldSearch || forceDeepResearch),
     });
     if (!isAnonymous && mergedPermissions.codeSandbox) {
-      agentIntent.sandboxCodeCheck = await runAgentSandboxCodeCheck(message);
+      agentIntent.sandboxCodeCheck = await runAgentSandboxCodeCheck(effectivePrompt);
     }
 
-    if (isCodingWorkflowPrompt(message, composerMode) && providerPreference !== 'codex') {
+    if (isCodingWorkflowPrompt(effectivePrompt, effectiveComposerMode) && providerPreference !== 'codex') {
       emit({
         type: 'suggestion',
         suggestedProvider: 'codex',
@@ -336,35 +470,39 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
     }
 
     const isSimpleCasual =
-      isSimpleGreetingOrCasual(message, hasAnyAttachment) &&
+      isSimpleGreetingOrCasual(effectivePrompt, hasAnyAttachment) &&
+      effectiveComposerMode === 'standard' &&
       !searchIntent.shouldSearch &&
       !hasYouTubeIntent &&
       !igHandle &&
+      !isGitHubMode &&
       agentIntent.mathExpressions.length === 0;
 
     const plannedSteps = isSimpleCasual
       ? []
       : determineTaskStatusSteps({
-          message,
+          message: effectivePrompt,
           hasImageAttachment,
           hasDocumentAttachment,
           hasDataAttachment,
           hasUrl: searchIntent.reason === 'url_provided' || clientAlreadyGrounded,
           shouldSearch:
-            (!clientAlreadyGrounded && searchIntent.shouldSearch && searchIntent.reason !== 'url_provided') ||
+            (!clientAlreadyGrounded && (searchIntent.shouldSearch || forceDeepResearch) && searchIntent.reason !== 'url_provided') ||
             clientAlreadyGrounded,
         });
 
     if (agentIntent.mathExpressions.length > 0) {
+      toolsExecutedNames.push('calculator');
       emit({ type: 'status', status: { icon: 'calculator', text: SUPPORTED_STATUS_MAP['calculator'] } });
     }
 
     const extraSections: string[] = [];
     const collectedSources: Array<{ title: string; url: string }> = [];
 
-    if (mergedPermissions.librarySearch && !isSimpleCasual && message.trim().length > 4) {
-      const libHits = searchUserLibrary(uid, message, 3);
+    if (mergedPermissions.librarySearch && !isSimpleCasual && effectivePrompt.trim().length > 4) {
+      const libHits = searchUserLibrary(uid, effectivePrompt, 3);
       if (libHits.length > 0) {
+        toolsExecutedNames.push('user_library_search');
         emit({ type: 'status', status: { icon: 'file-text', text: SUPPORTED_STATUS_MAP['file-text'] } });
         extraSections.push(
           `[USER PRIVATE LIBRARY CONTEXT]\n${libHits.map((h, i) => `${i + 1}. **${h.name}**\n   ${h.excerpt}`).join('\n\n')}`
@@ -374,10 +512,46 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
 
     const parallelContextTasks: Promise<void>[] = [];
 
+    if (isGitHubMode && mergedPermissions.webGrounding) {
+      preToolCalls += 1;
+      toolsExecutedNames.push('github_inspect');
+      emit({ type: 'status', status: { icon: 'code', text: 'Inspecting GitHub repository context...' } });
+      if (ghRepoTarget) {
+        parallelContextTasks.push(
+          fetchPublicGitHubRepoSummary(ghRepoTarget.owner, ghRepoTarget.repo, abortSignal).then((gh) => {
+            if (gh.ok && gh.contextText) {
+              extraSections.push(gh.contextText);
+              if (gh.source) collectedSources.push(gh.source);
+            } else {
+              extraSections.push(
+                `[GITHUB REPOSITORY STATUS]: Could not read https://github.com/${ghRepoTarget.owner}/${ghRepoTarget.repo} (private or unreachable). State clearly what was accessible without fabricating files.`
+              );
+            }
+          })
+        );
+      } else if (!isAnonymous) {
+        parallelContextTasks.push(
+          executeIntegrationQuery(uid, 'github', cleanSearchQuery(effectivePrompt)).then((ghConn) => {
+            if (ghConn.ok && ghConn.items.length > 0) {
+              extraSections.push(
+                `[CONNECTED GITHUB REPOSITORIES]\n${ghConn.items
+                  .map((it, idx) => `${idx + 1}. ${it.title}${it.subtitle ? ` (${it.subtitle})` : ''}${it.url ? ` — ${it.url}` : ''}`)
+                  .join('\n')}`
+              );
+              collectedSources.push(
+                ...ghConn.items.filter((i) => Boolean(i.url)).map((i) => ({ title: i.title, url: i.url! }))
+              );
+            }
+          })
+        );
+      }
+    }
+
     if (hasYouTubeIntent && mergedPermissions.webGrounding) {
       preToolCalls += 1;
+      toolsExecutedNames.push('youtube_research');
       parallelContextTasks.push(
-        researchYouTube({ query: message, urlOrHandle: ytIds.videoId ? `https://youtube.com/watch?v=${ytIds.videoId}` : ytIds.channelHandle || message })
+        researchYouTube({ query: effectivePrompt, urlOrHandle: ytIds.videoId ? `https://youtube.com/watch?v=${ytIds.videoId}` : ytIds.channelHandle || effectivePrompt })
           .then((yt) => {
             const lines = [
               `[YOUTUBE RESEARCH CONTEXT (${yt.source})]`,
@@ -400,6 +574,7 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
 
     if (igHandle && mergedPermissions.webGrounding) {
       preToolCalls += 1;
+      toolsExecutedNames.push('instagram_lookup');
       parallelContextTasks.push(
         lookupInstagram({ handleOrUrl: igHandle }).then((ig) => {
           extraSections.push(
@@ -412,12 +587,15 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       );
     }
 
-    if (!clientAlreadyGrounded && searchIntent.shouldSearch && !hasYouTubeIntent && !igHandle) {
+    const nonGitHubUrls = agentIntent.urls.filter((u) => !/github\.com\/[^/]+\/[^/]+/i.test(u));
+
+    if (!clientAlreadyGrounded && (searchIntent.shouldSearch || forceDeepResearch) && !hasYouTubeIntent && !igHandle) {
       preToolCalls += 1;
-      if (agentIntent.urls.length > 0) {
+      if (nonGitHubUrls.length > 0) {
+        toolsExecutedNames.push('url_reader');
         emit({ type: 'status', status: { icon: 'book-open', text: SUPPORTED_STATUS_MAP['book-open'] } });
         parallelContextTasks.push(
-          Promise.all(agentIntent.urls.map((u) => fetchSafeWebPage(u, 4500, abortSignal))).then((pages) => {
+          Promise.all(nonGitHubUrls.map((u) => fetchSafeWebPage(u, 4500, abortSignal))).then((pages) => {
             const ok = pages.filter((p) => p.ok && p.content);
             if (ok.length > 0) {
               extraSections.push(
@@ -429,12 +607,14 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
             }
           })
         );
-      } else {
+      } else if (!ghRepoTarget) {
+        const isDeep = agentIntent.needsDeepResearch || forceDeepResearch;
+        toolsExecutedNames.push(isDeep ? 'deep_research' : 'web_research');
         emit({ type: 'status', status: { icon: 'globe', text: SUPPORTED_STATUS_MAP['globe'] } });
         parallelContextTasks.push(
-          compareWebSources(cleanSearchQuery(message), {
-            maxResults: agentIntent.needsDeepResearch ? 6 : 5,
-            fetchPages: agentIntent.needsDeepResearch ? 2 : 0,
+          compareWebSources(cleanSearchQuery(effectivePrompt), {
+            maxResults: isDeep ? 6 : 5,
+            fetchPages: isDeep ? 2 : 0,
             abortSignal,
           }).then((cmp) => {
             if (cmp.results.length > 0) {
@@ -485,6 +665,7 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
 
     const fullSystemInstruction = compileInfraSystemInstruction({
       modelMode,
+      thinkHarder,
       aiStyle: personalization.aiStyle || (fastAnswers ? 'concise' : 'balanced'),
       responseLength: personalization.responseLength || (fastAnswers ? 'compact' : 'normal'),
       emojiFrequency,
@@ -493,16 +674,37 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       codeFirst: personalization.codeFirst,
       userName,
       userEmail: verifiedEmailForPrivileges || undefined,
+      userLocation: userData?.location,
+      composerMode: effectiveComposerMode,
       formattedMemories,
       customSystemInstructions,
+      botName: activeBot?.name,
+      botDirective: activeBot?.systemDirective,
       currentIstTime,
       isTeen,
       languageGloss: agentIntent.hinglishGloss,
     });
 
-    const sanitizedHistory = (history || [])
-      .filter((m) => m && (m.role === 'user' || m.role === 'assistant' || m.role === 'model') && typeof m.content === 'string' && m.content.trim().length > 0)
-      .slice(-24);
+    const optimizedCtx = optimizeConversationContext({
+      message,
+      history,
+      memories: memories.map((m) => ({
+        id: m.id,
+        title: m.category || 'memory',
+        content: m.memory,
+        relevanceBoost: 1,
+      })),
+      extraSections,
+      maxRecentTurns: fastAnswers ? 6 : 10,
+      maxHistoryTokens: fastAnswers ? 3500 : 6500,
+    });
+
+    const compressedExtraSections = [
+      ...(optimizedCtx.summaryPrefix ? [optimizedCtx.summaryPrefix] : []),
+      ...optimizedCtx.compressedExtraSections,
+    ];
+
+    const sanitizedHistory = optimizedCtx.optimizedHistory;
 
     if (!hasAnyProviderKeyConfigured(uid)) {
       throw Object.assign(
@@ -519,6 +721,7 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       isOwner: isVerifiedOwner,
       availableCredits: reserveRes.summary.creditsRemaining + reserveRes.reservation.reservedCredits,
       modelMode,
+      thinkHarder,
       providerPreference,
       allowFallback,
       systemInstruction: fullSystemInstruction,
@@ -526,8 +729,8 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       history: sanitizedHistory,
       attachments,
       pdfParts: processedDocs.pdfAttachmentsRaw,
-      extraContextText: extraSections.join('\n\n'),
-      composerMode: (composerMode as ComposerMode) || 'standard',
+      extraContextText: compressedExtraSections.join('\n\n'),
+      composerMode: effectiveComposerMode,
       fastAnswers,
       pluginPermissions: mergedPermissions,
       enableNativeTools: !isSimpleCasual,
@@ -550,7 +753,8 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       },
       onToolCall: async (toolName, toolArgs) => {
         preToolCalls += 1;
-        return executeInfraPlugin(toolName, toolArgs, {
+        toolsExecutedNames.push(toolName);
+        const pluginRes = await executeInfraPlugin(toolName, toolArgs, {
           uid,
           permissions: mergedPermissions,
           memories,
@@ -558,6 +762,13 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
           crossChatSearchFn,
           abortSignal,
         });
+        if (pluginRes && typeof pluginRes.summaryText === 'string' && pluginRes.summaryText.length > 3200) {
+          return {
+            ...pluginRes,
+            summaryText: compressToolOutput(toolName, pluginRes.summaryText, 3200).compressed,
+          };
+        }
+        return pluginRes;
       },
     });
 
@@ -566,7 +777,15 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       emit({ type: 'sources', sources: executionResult.sources.slice(0, 8) });
     }
 
-    const finalReply = enforceEmojiPolicy(executionResult.reply, emojiFrequency);
+    const outSafety = evaluateOutputSafety(executionResult.reply, {
+      isTeen,
+      uid,
+      provider: executionResult.provider,
+    });
+    const safeReplyRaw = outSafety.allowed
+      ? redactSecrets(executionResult.reply)
+      : outSafety.refusalMessage || "I can't return that response safely.";
+    const finalReply = enforceEmojiPolicy(safeReplyRaw, emojiFrequency);
 
     const settled = await settleWalletCreditTransaction({
       reservationId,
@@ -585,6 +804,7 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       latencyMs: executionResult.latencyMs,
       usedVision: hasImageAttachment,
       toolCallCount: preToolCalls + executionResult.toolCallsExecuted,
+      toolsUsed: toolsExecutedNames,
       conversationId: chatId,
     });
 
@@ -602,13 +822,16 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       refillAt,
     });
 
-    // Emit honest real provider, model, and fallback metadata to the UI
+    // Emit honest real provider, model, bot, and fallback metadata to the UI
     emit({
       type: 'meta',
       requestId: normalizedRequestId,
       provider: executionResult.provider,
       model: executionResult.model,
       modelTier: executionResult.modelTier,
+      botId: activeBot?.id,
+      botName: activeBot?.name,
+      composerMode: effectiveComposerMode,
       fallbackUsed: executionResult.fallbackUsed,
       fallbackFrom: executionResult.fallbackFrom,
       suggestedProvider: executionResult.suggestedProvider,
@@ -619,6 +842,10 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
         outputTokens: executionResult.outputTokens,
         totalTokens: executionResult.totalTokens,
         creditsCharged: settled.creditsCharged,
+        inputTokenCost: settled.record.inputTokenCost,
+        outputTokenCost: settled.record.outputTokenCost,
+        toolCost: settled.record.toolCost,
+        toolsUsed: settled.record.toolsUsed,
         estimatedCostUsd: settled.record.estimatedCostUsd,
       },
     });

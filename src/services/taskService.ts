@@ -16,6 +16,7 @@ import {
   updateDoc
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
 import { AgentTask, AgentTaskStatus, TaskLog } from '../types';
 
 export class TaskService {
@@ -101,7 +102,7 @@ export class TaskService {
       const headers: Record<string, string> = {};
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-      const res = await fetch('/api/tasks', { headers });
+      const res = await fetch(getApiUrl('/api/tasks'), { headers });
       if (res.ok) {
         const tasks: AgentTask[] = await res.json();
         for (const t of tasks) {
@@ -197,7 +198,7 @@ export class TaskService {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-        await fetch('/api/tasks', {
+        await fetch(getApiUrl('/api/tasks'), {
           method: 'POST',
           headers,
           body: JSON.stringify({
@@ -265,7 +266,7 @@ export class TaskService {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-        await fetch(`/api/tasks/${taskId}/cancel`, {
+        await fetch(getApiUrl(`/api/tasks/${taskId}/cancel`), {
           method: 'POST',
           headers
         });

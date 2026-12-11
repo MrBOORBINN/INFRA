@@ -1,4 +1,4 @@
-export const FIRST_CHUNK_MIN_DELAY_MS = 600;
+export const FIRST_CHUNK_MIN_DELAY_MS = 40;
 
 export function formatCountdownHHMMSS(ms: number): string {
   const safeSeconds = Math.max(0, Math.ceil(ms / 1000));
@@ -17,7 +17,7 @@ export interface StreamRevealController {
 }
 
 /**
- * Buffers only the first visible text token reveal up to `minDelayMs` (default 600ms)
+ * Buffers only the first visible text token reveal up to `minDelayMs` (default 40ms)
  * from request start so quick bursts transition smoothly from "INFRA is thinking..."
  * without flicker. Subsequent chunks stream immediately with zero extra delay.
  */

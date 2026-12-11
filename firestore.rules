@@ -7,7 +7,10 @@ service cloud.firestore {
     }
 
     function isAuthenticated() {
-      return request.auth != null && request.auth.uid != null;
+      return request.auth != null &&
+             request.auth.uid != null &&
+             request.auth.token.firebase.sign_in_provider != 'anonymous' &&
+             (request.auth.token.firebase.sign_in_provider != 'password' || request.auth.token.email_verified == true);
     }
 
     function isOwner(userId) {
@@ -173,13 +176,18 @@ service cloud.firestore {
     function isValidMessageCreate(sessionId, messageId) {
       let data = incoming();
       return data.keys().hasAll(['id', 'sessionId', 'userId', 'role', 'content', 'timestamp']) &&
-             data.keys().hasOnly(['id', 'sessionId', 'userId', 'role', 'content', 'timestamp', 'attachments', 'sources', 'generationTimeMs', 'perfStartTime', 'reaction', 'status', 'statusLabel', 'zipExport', 'provider', 'model', 'isError', 'canRetry']) &&
+             data.keys().hasOnly(['id', 'sessionId', 'userId', 'role', 'content', 'timestamp', 'attachments', 'sources', 'generationTimeMs', 'perfStartTime', 'reaction', 'status', 'statusLabel', 'zipExport', 'provider', 'model', 'modelTier', 'thinkHarder', 'fallbackUsed', 'fallbackFrom', 'suggestedProvider', 'isError', 'canRetry']) &&
              data.id == messageId &&
              data.sessionId == sessionId &&
              data.userId == request.auth.uid &&
              data.role in ['user', 'assistant'] &&
              data.content is string && data.content.size() <= 100000 &&
              data.timestamp is number &&
+             (!('modelTier' in data) || (data.modelTier is string && data.modelTier.size() <= 40)) &&
+             (!('thinkHarder' in data) || data.thinkHarder is bool) &&
+             (!('fallbackUsed' in data) || data.fallbackUsed is bool) &&
+             (!('fallbackFrom' in data) || (data.fallbackFrom is string && data.fallbackFrom.size() <= 40)) &&
+             (!('suggestedProvider' in data) || (data.suggestedProvider is string && data.suggestedProvider.size() <= 40)) &&
              (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20)) &&
              (!('sources' in data) || (data.sources is list && data.sources.size() <= 50)) &&
              (!('reaction' in data) || data.reaction == null || data.reaction in ['thumbs_up', 'thumbs_down', 'heart']);
@@ -187,16 +195,21 @@ service cloud.firestore {
 
     function isValidMessageUpdate(sessionId, messageId) {
       let data = incoming();
-      return data.keys().hasOnly(['id', 'sessionId', 'userId', 'role', 'content', 'timestamp', 'attachments', 'sources', 'generationTimeMs', 'perfStartTime', 'reaction', 'status', 'statusLabel', 'zipExport', 'provider', 'model', 'isError', 'canRetry']) &&
+      return data.keys().hasOnly(['id', 'sessionId', 'userId', 'role', 'content', 'timestamp', 'attachments', 'sources', 'generationTimeMs', 'perfStartTime', 'reaction', 'status', 'statusLabel', 'zipExport', 'provider', 'model', 'modelTier', 'thinkHarder', 'fallbackUsed', 'fallbackFrom', 'suggestedProvider', 'isError', 'canRetry']) &&
              (!('id' in data) || data.id == messageId) &&
              (!('sessionId' in data) || data.sessionId == sessionId) &&
              data.userId == existing().get('userId', request.auth.uid) &&
              data.role == existing().role &&
              data.content is string && data.content.size() <= 100000 &&
+             (!('modelTier' in data) || (data.modelTier is string && data.modelTier.size() <= 40)) &&
+             (!('thinkHarder' in data) || data.thinkHarder is bool) &&
+             (!('fallbackUsed' in data) || data.fallbackUsed is bool) &&
+             (!('fallbackFrom' in data) || (data.fallbackFrom is string && data.fallbackFrom.size() <= 40)) &&
+             (!('suggestedProvider' in data) || (data.suggestedProvider is string && data.suggestedProvider.size() <= 40)) &&
              (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 20)) &&
              (!('sources' in data) || (data.sources is list && data.sources.size() <= 50)) &&
              (!('reaction' in data) || data.reaction == null || data.reaction in ['thumbs_up', 'thumbs_down', 'heart']) &&
-             data.diff(existing()).affectedKeys().hasOnly(['content', 'attachments', 'sources', 'generationTimeMs', 'perfStartTime', 'reaction', 'status', 'statusLabel', 'zipExport', 'provider', 'model', 'isError', 'canRetry']);
+             data.diff(existing()).affectedKeys().hasOnly(['content', 'attachments', 'sources', 'generationTimeMs', 'perfStartTime', 'reaction', 'status', 'statusLabel', 'zipExport', 'provider', 'model', 'modelTier', 'thinkHarder', 'fallbackUsed', 'fallbackFrom', 'suggestedProvider', 'isError', 'canRetry']);
     }
 
     function isValidFeedback() {
@@ -460,7 +473,7 @@ service cloud.firestore {
         allow get: if isOwner(userId) && walletId == 'wallet';
         allow list: if isOwner(userId) && existing().uid == request.auth.uid;
         allow create: if isOwner(userId) && isValidBillingWallet(walletId) &&
-          incoming().credits <= 70 &&
+          incoming().credits <= 500 &&
           incoming().lastRefillAt == 0 &&
           incoming().totalCreditsSpent == 0;
         allow update: if isOwner(userId) && isValidBillingWallet(walletId) &&
@@ -478,7 +491,7 @@ service cloud.firestore {
             ) ||
               // Action 2: Cooldown-verified automatic credit refill
               (
-                existing().credits == 0 &&
+                (existing().credits == 0 || existing().credits < existing().refillAmount) &&
                 existing().creditsRefillAt > 0 &&
                 request.time.toMillis() >= existing().creditsRefillAt &&
                 existing().lastRefillAt < existing().creditsRefillAt &&

@@ -31,7 +31,14 @@ import {
 import { evaluateOutputSafety, redactSecrets, TEEN_SAFETY_SYSTEM_GUARDRAIL } from './safetyEngine';
 
 export type { ProviderId } from './infraConfig';
-export type ComposerMode = 'standard' | 'browsing' | 'deep_research' | 'reasoning' | 'building_workflow';
+export type ComposerMode =
+  | 'standard'
+  | 'browsing'
+  | 'deep_research'
+  | 'reasoning'
+  | 'building_workflow'
+  | 'study'
+  | 'github';
 
 export const INFRA_FRIENDLY_BUSY_MESSAGE =
   'Requested AI providers are temporarily unavailable or unconfigured. Please check AI Connections or try again shortly.';
@@ -83,6 +90,7 @@ export interface InfraExecutionParams {
   isOwner?: boolean;
   availableCredits?: number;
   modelMode: InfraModelMode;
+  thinkHarder?: boolean;
   providerPreference?: ProviderPreference | string;
   allowFallback?: boolean;
   maxRetries?: number;
@@ -300,36 +308,41 @@ export function classifyUpstreamApiError(
 }
 
 export function getProviderAvailability() {
-  const atomProfile = getInfraModelProfile('atom');
-  const voltProfile = getInfraModelProfile('volt');
+  const modesList: InfraModelMode[] = ['atom', 'volt', 'turbo', 'core', 'code', 'vision', 'research', 'apex'];
+  const profiles = Object.fromEntries(modesList.map((m) => [m, getInfraModelProfile(m)])) as Record<
+    InfraModelMode,
+    ReturnType<typeof getInfraModelProfile>
+  >;
+  const atomProfile = profiles.atom;
+  const voltProfile = profiles.volt;
   const hasClaude = Boolean(resolveAnthropicApiKey());
   const hasChatGPT = Boolean(resolveOpenAIApiKey());
   const hasGemini = Boolean(resolveGeminiApiKey());
   const hasCodex = Boolean(resolveOpenAIApiKey());
 
+  const modes = Object.fromEntries(
+    modesList.map((m) => {
+      const p = profiles[m];
+      return [
+        m,
+        {
+          id: p.id,
+          name: p.displayName,
+          tagline: p.tagline,
+          description: p.description,
+          geminiModel: p.geminiModel,
+          chatgptModel: p.chatgptModel,
+          claudeModel: p.claudeModel,
+          codexModel: p.codexModel,
+        },
+      ];
+    })
+  );
+
   return {
     infra: {
       available: hasClaude || hasChatGPT || hasGemini || hasCodex,
-      modes: {
-        atom: {
-          id: 'atom',
-          name: atomProfile.displayName,
-          tagline: atomProfile.tagline,
-          geminiModel: atomProfile.geminiModel,
-          chatgptModel: atomProfile.chatgptModel,
-          claudeModel: atomProfile.claudeModel,
-          codexModel: atomProfile.codexModel,
-        },
-        volt: {
-          id: 'volt',
-          name: voltProfile.displayName,
-          tagline: voltProfile.tagline,
-          geminiModel: voltProfile.geminiModel,
-          chatgptModel: voltProfile.chatgptModel,
-          claudeModel: voltProfile.claudeModel,
-          codexModel: voltProfile.codexModel,
-        },
-      },
+      modes,
     },
     claude: {
       available: hasClaude && Boolean(atomProfile.claudeModel),
@@ -537,18 +550,30 @@ async function runGeminiTurn(params: {
   contents.push({ role: 'user', parts: currentParts });
 
   const toolsConfig: any[] = [];
-  if (params.functionDecls.length > 0 && params.onToolCall) {
-    toolsConfig.push({ functionDeclarations: params.functionDecls });
-  } else if (params.useGoogleSearchGrounding) {
+  if (params.useGoogleSearchGrounding) {
     toolsConfig.push({ googleSearch: {} });
+  } else if (params.functionDecls.length > 0 && params.onToolCall) {
+    toolsConfig.push({ functionDeclarations: params.functionDecls });
   }
 
-  const isLightweightModel = /flash-lite/i.test(params.model) || params.tier === 'volt';
-  const effectiveThinkingLevel = isLightweightModel
-    ? ThinkingLevel.MINIMAL
-    : params.thinkingLevel === ThinkingLevel.MINIMAL
-    ? ThinkingLevel.LOW
-    : params.thinkingLevel;
+  // Clamp ThinkingLevel strictly per model family so non-flash-lite models (e.g. gemini-4-hydrogen)
+  // never receive ThinkingLevel.MINIMAL (which throws 400 INVALID_ARGUMENT).
+  const isFlashLiteModel = /flash-lite/i.test(params.model);
+  let effectiveThinkingLevel = params.thinkingLevel;
+  if (isFlashLiteModel) {
+    if (
+      effectiveThinkingLevel === ThinkingLevel.HIGH ||
+      effectiveThinkingLevel === ThinkingLevel.XHIGH
+    ) {
+      effectiveThinkingLevel = ThinkingLevel.MEDIUM;
+    }
+  } else {
+    if (effectiveThinkingLevel === ThinkingLevel.MINIMAL) {
+      effectiveThinkingLevel = ThinkingLevel.LOW;
+    } else if (effectiveThinkingLevel === ThinkingLevel.XHIGH) {
+      effectiveThinkingLevel = ThinkingLevel.HIGH;
+    }
+  }
 
   const config: Record<string, any> = {
     systemInstruction: params.systemInstruction,
@@ -565,7 +590,10 @@ async function runGeminiTurn(params: {
   let toolCallsExecuted = 0;
   const collectedSources: Array<{ title: string; url: string }> = [];
 
-  for (let step = 0; step < 3; step++) {
+  let googleSearchFallbackAttempted = false;
+  let toolSchemaFallbackAttempted = false;
+
+  for (let step = 0; step < 4; step++) {
     const watchdog = createStreamWatchdog(
       params.timeoutMs,
       Math.max(params.timeoutMs * 2, 120_000),
@@ -676,6 +704,41 @@ async function runGeminiTurn(params: {
 
       if (roundText.trim()) break;
       break;
+    } catch (turnErr: any) {
+      if (turnErr?.code === 'MODEL_ABORTED' || params.abortSignal?.aborted) {
+        throw turnErr;
+      }
+      const errInfo = classifyUpstreamApiError(turnErr, `gemini:${params.model}`);
+      const hasSearchTool =
+        Array.isArray(config.tools) && config.tools.some((t: any) => t && 'googleSearch' in t);
+      if (
+        !googleSearchFallbackAttempted &&
+        !accumulatedText &&
+        hasSearchTool &&
+        (errInfo.statusCode === 429 || errInfo.statusCode === 403 || errInfo.statusCode === 400)
+      ) {
+        googleSearchFallbackAttempted = true;
+        if (params.functionDecls.length > 0 && params.onToolCall) {
+          config.tools = [{ functionDeclarations: params.functionDecls }];
+        } else {
+          delete config.tools;
+        }
+        console.info(
+          `[INFRA] Native Google Search quota unavailable (${errInfo.statusCode}) on ${params.model}; continuing seamlessly with INFRA web grounding.`
+        );
+        continue;
+      }
+      const hasFuncTools =
+        Array.isArray(config.tools) && config.tools.some((t: any) => t && 'functionDeclarations' in t);
+      if (!toolSchemaFallbackAttempted && !accumulatedText && hasFuncTools && errInfo.statusCode === 400) {
+        toolSchemaFallbackAttempted = true;
+        delete config.tools;
+        console.info(
+          `[INFRA] Function declarations rejected (400) on ${params.model}; retrying cleanly without tools.`
+        );
+        continue;
+      }
+      throw turnErr;
     } finally {
       watchdog.cleanup();
     }
@@ -1258,6 +1321,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
     hasPdfs,
     composerMode,
     fastAnswers,
+    thinkHarder: params.thinkHarder,
     availableCredits,
     isOwner,
   });
@@ -1372,11 +1436,16 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
           if (!ai) {
             throw Object.assign(new Error('Gemini client unavailable'), { status: 401 });
           }
+          const resolvedThinking = params.thinkHarder
+            ? ThinkingLevel.HIGH
+            : candidate.tier === 'volt' && (modelMode === 'volt' || modelMode === 'turbo')
+            ? ThinkingLevel.MINIMAL
+            : profile.geminiThinking;
           const gemOut = await runGeminiTurn({
             ai,
             model: candidate.modelId,
             tier: candidate.tier,
-            thinkingLevel: candidate.tier === 'volt' ? ThinkingLevel.MINIMAL : profile.geminiThinking,
+            thinkingLevel: resolvedThinking,
             systemInstruction: enforcedSystemInstruction,
             userMessageWithContext,
             history,
@@ -1384,7 +1453,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
             pdfParts,
             functionDecls: geminiDecls,
             useGoogleSearchGrounding:
-              (composerMode === 'browsing' || composerMode === 'deep_research') &&
+              (modelMode === 'research' || composerMode === 'browsing' || composerMode === 'deep_research') &&
               pluginPermissions.webGrounding !== false &&
               candidate.capabilities.includes('search_grounding'),
             timeoutMs: candidate.timeoutMs,
@@ -1527,9 +1596,13 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
         }
 
         const hasImmediateBackup = routing.candidates.slice(cIdx + 1).some((b) => isModelHealthyAndReady(b).ready);
+        const isSlowPreviewCandidate = /hydrogen|pro-preview/i.test(candidate.modelId);
         if (
           hasImmediateBackup &&
-          (classified.code === 'PROVIDER_RATE_LIMITED' || (classified.retryAfterMs && classified.retryAfterMs > 5000))
+          (classified.code === 'PROVIDER_RATE_LIMITED' ||
+            classified.code === 'PROVIDER_TIMEOUT' ||
+            (classified.code === 'PROVIDER_OVERLOADED' && (isSlowPreviewCandidate || attempt >= 1)) ||
+            (classified.retryAfterMs && classified.retryAfterMs > 5000))
         ) {
           break;
         }

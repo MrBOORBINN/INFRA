@@ -5,6 +5,7 @@
  */
 
 import { auth } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
 
 export interface SearchResultItem {
   title: string;
@@ -40,7 +41,7 @@ export async function searchLiveInternet(query: string, count: number = 5): Prom
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-    const res = await fetch('/api/search', {
+    const res = await fetch(getApiUrl('/api/search'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ query, count })
@@ -80,7 +81,7 @@ export async function fetchWebpageContent(url: string): Promise<WebpageBrowseRes
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-    const res = await fetch('/api/browse', {
+    const res = await fetch(getApiUrl('/api/browse'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ url })

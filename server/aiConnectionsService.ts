@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import {
   getProviderDisplayName,
+  isPlaceholderOrMalformedApiKey,
   isValidProviderId,
   ProviderId,
   resolveModelFromEnv,
@@ -212,20 +213,20 @@ function getOrCreateUserRecord(uid: string): StoredUserConnections {
   return rec;
 }
 
-function isPlaceholderKey(raw: string): boolean {
-  return !raw || /^(your_|placeholder|changeme|none|null|undefined)/i.test(raw);
-}
-
 export function resolveEnvApiKeyForProvider(provider: ProviderId): string {
   let raw = '';
+  let hasCustomBase = false;
   if (provider === 'gemini') {
     raw = (process.env.GEMINI_API_KEY || '').trim();
+    hasCustomBase = Boolean(process.env.INFRA_GEMINI_BASE_URL?.trim());
   } else if (provider === 'claude') {
     raw = (process.env.ANTHROPIC_API_KEY || '').trim();
+    hasCustomBase = Boolean(process.env.INFRA_ANTHROPIC_BASE_URL?.trim());
   } else if (provider === 'chatgpt' || provider === 'codex') {
     raw = (process.env.OPENAI_API_KEY || '').trim();
+    hasCustomBase = Boolean(process.env.INFRA_OPENAI_BASE_URL?.trim());
   }
-  return isPlaceholderKey(raw) ? '' : raw;
+  return isPlaceholderOrMalformedApiKey(raw, provider, { requireStandardPrefix: !hasCustomBase }) ? '' : raw;
 }
 
 export function validateHttpsBaseUrl(raw?: string): string | undefined {
@@ -266,7 +267,7 @@ export function resolveEffectiveProviderAuth(
 
   if (provider !== 'gemini' && stored?.encryptedApiKey) {
     const userKey = decryptSecret(stored.encryptedApiKey);
-    if (userKey && !isPlaceholderKey(userKey)) {
+    if (userKey && !isPlaceholderOrMalformedApiKey(userKey, provider)) {
       apiKey = userKey;
       keySource = 'user_connection';
     }
@@ -275,7 +276,7 @@ export function resolveEffectiveProviderAuth(
   // Fallback for Codex: if user didn't save a dedicated Codex key and OPENAI_API_KEY unset, check user's chatgpt key
   if (provider === 'codex' && !apiKey && rec?.providers?.chatgpt?.encryptedApiKey) {
     const chatgptUserKey = decryptSecret(rec.providers.chatgpt.encryptedApiKey);
-    if (chatgptUserKey && !isPlaceholderKey(chatgptUserKey)) {
+    if (chatgptUserKey && !isPlaceholderOrMalformedApiKey(chatgptUserKey, 'chatgpt')) {
       apiKey = chatgptUserKey;
       keySource = 'user_connection';
     }
@@ -406,8 +407,8 @@ export function updateAiConnection(
       current.lastError = undefined;
     } else if (typeof payload.apiKey === 'string' && payload.apiKey.trim()) {
       const cleanKey = payload.apiKey.trim();
-      if (cleanKey.length < 8 || cleanKey.length > 512) {
-        throw new Error('API key length is invalid.');
+      if (cleanKey.length < 8 || cleanKey.length > 512 || isPlaceholderOrMalformedApiKey(cleanKey, payload.provider)) {
+        throw new Error('API key format is invalid.');
       }
       current.encryptedApiKey = encryptSecret(cleanKey);
       current.lastStatus = 'unverified';

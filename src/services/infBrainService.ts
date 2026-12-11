@@ -1,20 +1,138 @@
 /**
  * INFRA AI Unified Service
- * Connects strictly to server-side 4-provider orchestration (Claude, ChatGPT, Gemini, Codex)
+ * Connects strictly to server-side INFRA model orchestration
  * with zero client-side API keys or browser-direct fallback calls.
  */
 
 import { Attachment, Memory, ProviderId, ProviderPreference } from "../types";
 import { auth } from "../firebase";
+import { getApiUrl } from "../lib/apiBase";
 
-export type ModelType = 'atom' | 'volt' | 'fast' | 'pro' | 'brain-0.1' | 'brain-turbo';
+export type InfraModelId =
+  | 'atom'
+  | 'volt'
+  | 'turbo'
+  | 'core'
+  | 'code'
+  | 'vision'
+  | 'research'
+  | 'apex';
+export type ModelType = InfraModelId | 'fast' | 'pro' | 'brain-0.1' | 'brain-turbo';
 
-export function normalizeClientModelType(model?: ModelType | string | null): 'atom' | 'volt' {
+export interface InfraModelMeta {
+  id: InfraModelId;
+  name: string;
+  shortName: string;
+  tagline: string;
+  description: string;
+  speedLabel: string;
+  accentHex: string;
+}
+
+export const INFRA_MODEL_CATALOG: InfraModelMeta[] = [
+  {
+    id: 'volt',
+    name: 'INFRA VOLT',
+    shortName: 'VOLT',
+    tagline: 'Ultra-Fast Inference',
+    description: 'Sub-second responses, simple questions and instant everyday tasks.',
+    speedLabel: '<1s',
+    accentHex: '#4285F4',
+  },
+  {
+    id: 'turbo',
+    name: 'INFRA TURBO',
+    shortName: 'TURBO',
+    tagline: 'Instant Flash Lite',
+    description: 'Rapid lightweight reasoning, fast drafting and quick summaries.',
+    speedLabel: '<1s',
+    accentHex: '#F59E0B',
+  },
+  {
+    id: 'atom',
+    name: 'INFRA ATOM',
+    shortName: 'ATOM',
+    tagline: 'Balanced Intelligence',
+    description: 'General conversations, explanations, research and everyday assistance.',
+    speedLabel: '~1.2s',
+    accentHex: '#FFFFFF',
+  },
+  {
+    id: 'code',
+    name: 'INFRA CODE',
+    shortName: 'CODE',
+    tagline: 'Development Intelligence',
+    description: 'Programming, debugging, code generation, repository analysis and dev workflows.',
+    speedLabel: '~1.3s',
+    accentHex: '#10B981',
+  },
+  {
+    id: 'vision',
+    name: 'INFRA VISION',
+    shortName: 'VISION',
+    tagline: 'Visual Intelligence',
+    description: 'Image understanding, screenshot analysis, camera photos, OCR and visual documents.',
+    speedLabel: '~1.3s',
+    accentHex: '#EC4899',
+  },
+  {
+    id: 'research',
+    name: 'INFRA RESEARCH',
+    shortName: 'RESEARCH',
+    tagline: 'Research Intelligence',
+    description: 'Live web search, source verification, current facts and multi-source synthesis.',
+    speedLabel: 'Live Web',
+    accentHex: '#22D3EE',
+  },
+  {
+    id: 'core',
+    name: 'INFRA CORE',
+    shortName: 'CORE',
+    tagline: 'Advanced Reasoning',
+    description: 'Complex questions, deeper analysis, mathematics and difficult problems.',
+    speedLabel: 'Deep',
+    accentHex: '#8B5CF6',
+  },
+  {
+    id: 'apex',
+    name: 'INFRA APEX',
+    shortName: 'APEX',
+    tagline: 'Flagship Reasoning',
+    description: 'Maximum-depth problem solving with automatic instant backup failover.',
+    speedLabel: 'Pro Deep',
+    accentHex: '#A855F7',
+  },
+];
+
+export function normalizeClientModelType(model?: ModelType | string | null): InfraModelId {
   const val = (model || '').trim().toLowerCase();
   if (val === 'atom' || val === 'pro' || val === 'brain-0.1') {
     return 'atom';
   }
+  if (val === 'turbo' || val === 'brain-turbo' || val === 'flash-lite' || val === 'instant') {
+    return 'turbo';
+  }
+  if (val === 'apex' || val === 'deep' || val === 'hydrogen' || val === 'ultra') {
+    return 'apex';
+  }
+  if (val === 'core' || val === 'reasoning') {
+    return 'core';
+  }
+  if (val === 'code' || val === 'coding') {
+    return 'code';
+  }
+  if (val === 'vision' || val === 'visual') {
+    return 'vision';
+  }
+  if (val === 'research' || val === 'search') {
+    return 'research';
+  }
   return 'volt';
+}
+
+export function getInfraModelDisplayLabel(modelTier?: string | null): string {
+  const normalized = normalizeClientModelType(modelTier);
+  return INFRA_MODEL_CATALOG.find((m) => m.id === normalized)?.name || 'INFRA ATOM';
 }
 
 export interface BrainStatus {
@@ -43,7 +161,7 @@ export interface ProviderStatusEntry {
 
 export async function getInfBrainStatus(): Promise<BrainStatus> {
   try {
-    const res = await fetch('/api/infra/health');
+    const res = await fetch(getApiUrl('/api/infra/health'));
     if (res.ok) {
       return await res.json();
     }
@@ -63,7 +181,7 @@ export async function getProvidersStatus(idToken?: string): Promise<ProviderStat
     const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
     const headers: Record<string, string> = {};
     if (resolvedToken) headers['Authorization'] = `Bearer ${resolvedToken}`;
-    const res = await fetch('/api/providers/status', { headers });
+    const res = await fetch(getApiUrl('/api/providers/status'), { headers });
     if (res.ok) {
       const data = await res.json();
       return Array.isArray(data?.providers) ? data.providers : [];
@@ -79,7 +197,7 @@ export async function getInfBrainQuota(idToken?: string): Promise<BrainQuota> {
     const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
     const headers: Record<string, string> = {};
     if (resolvedToken) headers['Authorization'] = `Bearer ${resolvedToken}`;
-    const res = await fetch('/api/brain/quota', { headers });
+    const res = await fetch(getApiUrl('/api/brain/quota'), { headers });
     if (res.ok) {
       return await res.json();
     }
@@ -89,8 +207,8 @@ export async function getInfBrainQuota(idToken?: string): Promise<BrainQuota> {
   return {
     limit: 2000,
     remaining: 2000,
-    refillAt: Date.now() + 24 * 60 * 60 * 1000,
-    refillInMs: 24 * 60 * 60 * 1000
+    refillAt: Date.now() + 5 * 60 * 60 * 1000,
+    refillInMs: 5 * 60 * 60 * 1000
   };
 }
 
@@ -98,7 +216,7 @@ export async function generateChatTitle(prompt: string, idToken?: string): Promi
   try {
     const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
     if (resolvedToken) {
-      const res = await fetch('/api/title', {
+      const res = await fetch(getApiUrl('/api/title'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -124,7 +242,7 @@ export async function generateChatTitle(prompt: string, idToken?: string): Promi
 export async function* getChatResponseStream(
   message: string,
   history: { role: 'user' | 'assistant'; content: string }[],
-  modelType: ModelType = 'volt',
+  modelType: ModelType = 'atom',
   attachments: Attachment[] = [],
   temperature: number = 0.7,
   enableSearch: boolean = false,
@@ -138,6 +256,15 @@ export async function* getChatResponseStream(
   options?: {
     requestId?: string;
     composerMode?: string;
+    botId?: string;
+    customBot?: {
+      id?: string;
+      name: string;
+      defaultModel: InfraModelId;
+      systemDirective: string;
+      thinkHarder?: boolean;
+    };
+    thinkHarder?: boolean;
     fastAnswers?: boolean;
     webSearchEnabled?: boolean;
     librarySearchEnabled?: boolean;
@@ -186,6 +313,9 @@ export async function* getChatResponseStream(
       message,
       previousMessages: history,
       modelType: normalizedModel,
+      botId: options?.botId,
+      customBot: options?.customBot,
+      thinkHarder: Boolean(options?.thinkHarder),
       attachments,
       temperature,
       enableSearch,
@@ -210,7 +340,7 @@ export async function* getChatResponseStream(
     const retryDelays = [600, 1400];
     for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
       try {
-        response = await fetch('/api/chat', {
+        response = await fetch(getApiUrl('/api/chat'), {
           method: 'POST',
           headers,
           signal: options?.signal,
@@ -245,7 +375,7 @@ export async function* getChatResponseStream(
     if (!response.ok) {
       const serverErrorText = await response.text();
       let errorMsg = response.status >= 500
-        ? "Unable to complete request from INFRA backend right now. Please try again."
+        ? "INFRA is temporarily busy right now. Please try again in a moment."
         : "Request could not be processed. Please review your input or account limits.";
       let errCode = `HTTP_${response.status}`;
       let canRetry = response.status >= 500 || response.status === 429;
@@ -256,7 +386,7 @@ export async function* getChatResponseStream(
         const candidate = parsedErr.error || parsedErr.message;
         if (candidate && typeof candidate === 'string') {
           errorMsg = /\b(500|502|503|504)\b/i.test(candidate)
-            ? "Unable to complete request from INFRA backend right now. Please try again."
+            ? "INFRA is temporarily busy right now. Please try again in a moment."
             : candidate;
         }
       } catch {
@@ -356,7 +486,7 @@ export async function fetchAccountSessionPolicy(idToken?: string): Promise<Accou
     const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
     const headers: Record<string, string> = {};
     if (resolvedToken) headers['Authorization'] = `Bearer ${resolvedToken}`;
-    const res = await fetch('/api/account/session-policy', { headers });
+    const res = await fetch(getApiUrl('/api/account/session-policy'), { headers });
     const data = await res.json();
     if (res.status === 403 || data?.status === 'blocked') {
       return {
@@ -372,9 +502,9 @@ export async function fetchAccountSessionPolicy(idToken?: string): Promise<Accou
       status: 'active',
       mode: data?.mode === 'teen' ? 'teen' : 'standard',
       isOwner: Boolean(data?.isOwner),
-      isGuest: Boolean(data?.isGuest),
+      isGuest: false,
     };
   } catch {
-    return { status: 'active', mode: 'standard', isOwner: false, isGuest: Boolean(auth.currentUser?.isAnonymous) };
+    return { status: 'active', mode: 'standard', isOwner: false, isGuest: false };
   }
 }

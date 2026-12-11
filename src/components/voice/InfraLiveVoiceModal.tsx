@@ -15,6 +15,7 @@ import {
   ShieldCheck
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
+import { getWsUrl } from '../../lib/apiBase';
 import { auth } from '../../firebase';
 
 export type OrbState = 'CONNECTING' | 'IDLE' | 'LISTENING' | 'THINKING' | 'SPEAKING' | 'ERROR';
@@ -229,8 +230,7 @@ export const InfraLiveVoiceModal: React.FC<InfraLiveVoiceModalProps> = ({
         return;
       }
 
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/api/live-voice`);
+      const ws = new WebSocket(getWsUrl('/api/live-voice'));
       wsRef.current = ws;
 
       ws.onopen = () => {

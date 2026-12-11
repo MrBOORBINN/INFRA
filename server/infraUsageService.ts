@@ -1,19 +1,53 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'node:crypto';
 import { UserUsageSummary } from '../src/types';
-import { ProviderId } from './infraConfig';
+import { InfraModelMode, ProviderId } from './infraConfig';
 import { isSystemOwnerEmail } from './httpSecurity';
+import { workspaceDb, TokenTransactionEntity } from './core/workspaceSchema';
+
+import { computeTurnTokenBreakdown } from './modelRegistry';
+
+export type TokenTransactionCategory =
+  | 'INITIAL_GRANT'
+  | 'CONTINUOUS_REFILL'
+  | 'CHAT_USAGE'
+  | 'CODING_USAGE'
+  | 'TOOL_USAGE'
+  | 'MODEL_USAGE'
+  | 'REFUND'
+  | 'ADMIN_ADJUSTMENT';
+
+export type TokenTransactionStatus = 'completed' | 'refunded' | 'failed';
+
+export interface TokenTransactionRecord {
+  transactionId: string;
+  uid: string;
+  type: TokenTransactionCategory;
+  amount: number;
+  previousBalance: number;
+  newBalance: number;
+  timestamp: string;
+  requestId?: string;
+  status: TokenTransactionStatus;
+  description?: string;
+  metadata?: Record<string, any>;
+}
 
 export interface InfraUsageLedgerRecord {
   id: string;
   uid: string;
   provider: ProviderId;
   modelId: string;
-  modelTier: 'atom' | 'volt';
+  modelTier: InfraModelMode;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
   creditsCharged?: number;
+  inputTokenCost?: number;
+  outputTokenCost?: number;
+  toolCost?: number;
+  toolsUsed?: string[];
   ttftMs: number;
   latencyMs: number;
   estimatedCostUsd: number;
@@ -24,13 +58,25 @@ export interface InfraUsageLedgerRecord {
   timestamp: number;
 }
 
+export interface AgentTokenUsageStats {
+  agentName: string;
+  requests: number;
+  tokensUsed: number;
+  creditsSpent: number;
+  dailyLimit: number;
+  lastUsedAt: string;
+}
+
 export interface PersistedUsageBucket {
   userId: string;
   tier: 'guest' | 'free' | 'pro' | 'owner';
+  initialGrantIssued?: boolean;
   creditsRemaining: number;
   creditsAllocated: number;
   creditsRefillAt: number;
   lastRefillAt: number;
+  lastAccrualAt?: number;
+  accrualRemainder?: number;
   refillCooldownMs: number;
   refillAmount: number;
   totalCreditsSpent: number;
@@ -56,6 +102,7 @@ export interface PersistedUsageBucket {
   lastProvider?: string;
   lastModel?: string;
   lastLatencyMs?: number;
+  agentUsage?: Record<string, AgentTokenUsageStats>;
   conversationUsage: Record<string, number>;
   updatedAt: string;
 }
@@ -65,12 +112,15 @@ export interface QuotaReservation {
   uid: string;
   reservedUnits: number;
   reservedCredits: number;
+  balanceBeforeReserve?: number;
   deductCredit: boolean;
   isOwner: boolean;
   createdAt: number;
   settled: boolean;
   released: boolean;
 }
+
+
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -80,23 +130,70 @@ const USAGE_FILE = path.join(DATA_DIR, 'infra_usage_ledger.json');
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MONTH_MS = 30 * DAY_MS;
 
+export const DEFAULT_USER_TOKEN_ALLOCATION = 500;
+export const DEFAULT_SHORT_REFILL_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes default short auto-refill
+export const DEFAULT_FULL_RECOVERY_MS = 6 * 60 * 60 * 1000; // 6 hours max full recovery from 0 to 500
+export const TOKEN_REFILL_MIN_MS = 5 * 60 * 1000; // 5 minutes
+export const TOKEN_REFILL_MAX_MS = 6 * 60 * 60 * 1000; // 6 hours max recovery window
+export const DEFAULT_AGENT_DAILY_CREDIT_LIMIT = 250;
+
 export function getDefaultInitialCredits(isAnonymous: boolean = false): number {
   if (isAnonymous) {
     const rawGuest = Number(process.env.INFRA_GUEST_INITIAL_CREDITS ?? 10);
     return Number.isFinite(rawGuest) ? Math.max(1, Math.round(rawGuest)) : 10;
   }
-  const raw = Number(process.env.INFRA_DEFAULT_USER_CREDITS ?? 70);
-  return Number.isFinite(raw) ? Math.max(1, Math.round(raw)) : 70;
+  const raw = Number(process.env.INFRA_DEFAULT_USER_CREDITS ?? DEFAULT_USER_TOKEN_ALLOCATION);
+  return Number.isFinite(raw) ? Math.max(1, Math.round(raw)) : DEFAULT_USER_TOKEN_ALLOCATION;
 }
 
 export function getCreditRefillAmount(): number {
-  const raw = Number(process.env.INFRA_CREDIT_REFILL_AMOUNT ?? process.env.INFRA_DEFAULT_USER_CREDITS ?? 70);
-  return Number.isFinite(raw) ? Math.max(1, Math.round(raw)) : 70;
+  const raw = Number(
+    process.env.INFRA_CREDIT_REFILL_AMOUNT ?? process.env.INFRA_DEFAULT_USER_CREDITS ?? DEFAULT_USER_TOKEN_ALLOCATION
+  );
+  return Number.isFinite(raw) ? Math.max(1, Math.round(raw)) : DEFAULT_USER_TOKEN_ALLOCATION;
+}
+
+export function getTokenRefillWindowMs(): number {
+  const explicitRaw = process.env.INFRA_TOKEN_REFILL_COOLDOWN_MS ?? process.env.INFRA_CREDIT_REFILL_COOLDOWN_MS;
+  if (explicitRaw !== undefined && explicitRaw !== '') {
+    const parsed = Number(explicitRaw);
+    if (Number.isFinite(parsed)) return Math.max(100, Math.round(parsed));
+  }
+  return DEFAULT_SHORT_REFILL_INTERVAL_MS;
 }
 
 export function getCreditRefillCooldownMs(): number {
-  const raw = Number(process.env.INFRA_CREDIT_REFILL_COOLDOWN_MS ?? 6 * 60 * 60 * 1000);
-  return Number.isFinite(raw) ? Math.max(100, Math.round(raw)) : 6 * 60 * 60 * 1000;
+  return getTokenRefillWindowMs();
+}
+
+export function getContinuousFullRecoveryMs(): number {
+  const raw = Number(process.env.INFRA_TOKEN_FULL_RECOVERY_MS ?? DEFAULT_FULL_RECOVERY_MS);
+  if (Number.isFinite(raw) && raw >= 100) {
+    return Math.round(raw);
+  }
+  return DEFAULT_FULL_RECOVERY_MS;
+}
+
+export function getContinuousRefillRatePerMs(capacity: number = getCreditRefillAmount()): number {
+  const explicitRatePerMin = Number(process.env.INFRA_TOKEN_REFILL_RATE_PER_MINUTE);
+  if (Number.isFinite(explicitRatePerMin) && explicitRatePerMin > 0) {
+    return explicitRatePerMin / 60_000;
+  }
+  const recoveryMs = getContinuousFullRecoveryMs();
+  return Math.max(1, capacity) / recoveryMs;
+}
+
+export function getContinuousRefillConfig(capacity: number = getCreditRefillAmount()) {
+  const safeCapacity = Math.max(1, Math.round(capacity));
+  const ratePerMs = getContinuousRefillRatePerMs(safeCapacity);
+  const fullRecoveryMs = Math.max(100, Math.round(safeCapacity / ratePerMs));
+  return {
+    capacity: safeCapacity,
+    fullRecoveryMs,
+    ratePerMs,
+    ratePerSecond: Number((ratePerMs * 1000).toFixed(6)),
+    ratePerMinute: Number((ratePerMs * 60_000).toFixed(4)),
+  };
 }
 
 export function formatRefillCountdownHHMMSS(ms: number): string {
@@ -137,7 +234,60 @@ function getGuestDailyTokenLimit(): number {
 
 const userBuckets = new Map<string, PersistedUsageBucket>();
 const ledgerEntries: InfraUsageLedgerRecord[] = [];
+const tokenTransactions: TokenTransactionRecord[] = [];
 const activeReservations = new Map<string, QuotaReservation>();
+
+export function recordTokenTransaction(input: {
+  uid: string;
+  type: TokenTransactionCategory;
+  amount: number;
+  previousBalance: number;
+  newBalance: number;
+  requestId?: string;
+  status?: TokenTransactionStatus;
+  description?: string;
+  metadata?: Record<string, any>;
+}): TokenTransactionRecord {
+  const safeUid = (input.uid || 'anonymous').trim() || 'anonymous';
+  const txId = `tx_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+  const rec: TokenTransactionRecord = {
+    transactionId: txId,
+    uid: safeUid,
+    type: input.type,
+    amount: Math.round(input.amount),
+    previousBalance: Math.max(0, Math.round(input.previousBalance)),
+    newBalance: Math.max(0, Math.round(input.newBalance)),
+    timestamp: new Date().toISOString(),
+    requestId: input.requestId,
+    status: input.status || 'completed',
+    description: input.description,
+    metadata: input.metadata,
+  };
+  tokenTransactions.push(rec);
+  if (tokenTransactions.length > 3000) {
+    tokenTransactions.splice(0, tokenTransactions.length - 3000);
+  }
+  const entity: TokenTransactionEntity = {
+    id: txId,
+    ...rec,
+  };
+  try {
+    workspaceDb.tokenTransactions.set(txId, entity);
+  } catch {}
+  return rec;
+}
+
+export function getUserTokenTransactions(uid: string, limit: number = 50): TokenTransactionRecord[] {
+  const safeUid = (uid || 'anonymous').trim() || 'anonymous';
+  const bounded = Math.min(200, Math.max(1, limit));
+  const local = tokenTransactions.filter((t) => t.uid === safeUid);
+  if (local.length > 0) {
+    return local.slice(-bounded).reverse();
+  }
+  return workspaceDb
+    .listByUser(workspaceDb.tokenTransactions, safeUid, bounded)
+    .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+}
 
 function normalizeBucketDefaults(
   uid: string,
@@ -160,13 +310,19 @@ function normalizeBucketDefaults(
   const guestReqLimit = getGuestDailyRequestLimit();
   const guestTokLimit = getGuestDailyTokenLimit();
 
+  const initialCreditsRemaining =
+    typeof raw.creditsRemaining === 'number' && Number.isFinite(raw.creditsRemaining)
+      ? Math.max(0, Math.round(raw.creditsRemaining))
+      : initialCredits;
+
   return {
     userId: uid,
     tier,
-    creditsRemaining:
-      typeof raw.creditsRemaining === 'number' && Number.isFinite(raw.creditsRemaining)
-        ? Math.max(0, Math.round(raw.creditsRemaining))
-        : initialCredits,
+    initialGrantIssued:
+      typeof raw.initialGrantIssued === 'boolean'
+        ? raw.initialGrantIssued
+        : Boolean((raw.totalCreditsSpent && raw.totalCreditsSpent > 0) || (raw.totalRequests && raw.totalRequests > 0) || raw.creditsRemaining !== undefined),
+    creditsRemaining: initialCreditsRemaining,
     creditsAllocated:
       typeof raw.creditsAllocated === 'number' && raw.creditsAllocated > 0
         ? Math.round(raw.creditsAllocated)
@@ -179,8 +335,22 @@ function normalizeBucketDefaults(
       typeof raw.lastRefillAt === 'number' && Number.isFinite(raw.lastRefillAt)
         ? Math.max(0, Math.round(raw.lastRefillAt))
         : 0,
+    lastAccrualAt:
+      typeof raw.lastAccrualAt === 'number' && Number.isFinite(raw.lastAccrualAt)
+        ? Math.max(0, Math.round(raw.lastAccrualAt))
+        : initialCreditsRemaining < refillAmt
+        ? now
+        : 0,
+    accrualRemainder:
+      typeof raw.accrualRemainder === 'number' && Number.isFinite(raw.accrualRemainder)
+        ? Math.max(0, Math.min(1, raw.accrualRemainder))
+        : 0,
     refillCooldownMs:
-      typeof raw.refillCooldownMs === 'number' && raw.refillCooldownMs > 0
+      typeof raw.refillCooldownMs === 'number' &&
+      raw.refillCooldownMs >= 100 &&
+      (process.env.INFRA_TOKEN_REFILL_COOLDOWN_MS ||
+        process.env.INFRA_CREDIT_REFILL_COOLDOWN_MS ||
+        raw.refillCooldownMs <= TOKEN_REFILL_MAX_MS)
         ? Math.round(raw.refillCooldownMs)
         : cooldownMs,
     refillAmount:
@@ -193,7 +363,12 @@ function normalizeBucketDefaults(
         : 0,
     dailyQuotaLimit: owner ? 1_000_000 : isAnonymous ? guestReqLimit : raw.dailyQuotaLimit || DEFAULT_DAILY_UNITS,
     dailyQuotaUsed: raw.dailyQuotaUsed || 0,
-    refillTimestamp: raw.refillTimestamp || now + DAY_MS,
+    refillTimestamp:
+      typeof raw.refillTimestamp === 'number' &&
+      raw.refillTimestamp > now &&
+      raw.refillTimestamp - now <= TOKEN_REFILL_MAX_MS
+        ? raw.refillTimestamp
+        : now + cooldownMs,
     dailyRequestsUsed: raw.dailyRequestsUsed || 0,
     dailyRequestLimit: owner ? 1_000_000 : isAnonymous ? guestReqLimit : raw.dailyRequestLimit || DEFAULT_DAILY_REQUEST_LIMIT,
     dailyTokensUsed: raw.dailyTokensUsed || 0,
@@ -213,6 +388,7 @@ function normalizeBucketDefaults(
     lastProvider: raw.lastProvider,
     lastModel: raw.lastModel,
     lastLatencyMs: raw.lastLatencyMs,
+    agentUsage: raw.agentUsage && typeof raw.agentUsage === 'object' ? raw.agentUsage : {},
     conversationUsage: raw.conversationUsage && typeof raw.conversationUsage === 'object' ? raw.conversationUsage : {},
     updatedAt: raw.updatedAt || new Date().toISOString(),
   };
@@ -239,6 +415,11 @@ function loadPersistedState() {
             if (item && item.uid && item.id) ledgerEntries.push(item as InfraUsageLedgerRecord);
           }
         }
+        if (Array.isArray(parsed.transactions)) {
+          for (const tx of parsed.transactions.slice(-3000)) {
+            if (tx && tx.uid && tx.transactionId) tokenTransactions.push(tx as TokenTransactionRecord);
+          }
+        }
       }
     }
   } catch (err) {
@@ -256,6 +437,7 @@ function persistState() {
     const payload = {
       buckets: bucketsObj,
       ledger: ledgerEntries.slice(-2000),
+      transactions: tokenTransactions.slice(-3000),
     };
     const tmp = `${USAGE_FILE}.tmp.${process.pid}.${Date.now()}`;
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
@@ -297,25 +479,137 @@ export function estimateTokenCostUsd(modelId: string, inputTokens: number, outpu
   return Number(cost.toFixed(6));
 }
 
+/**
+ * Banks sub-integer accrual progress before a mutation updates creditsRemaining
+ * so elapsed seconds between API turns never lose fractional refill progress.
+ */
+function syncContinuousAccrualClock(rec: PersistedUsageBucket, now: number = Date.now()): void {
+  const capacity = Math.max(1, rec.refillAmount || getCreditRefillAmount());
+  if (rec.creditsRemaining >= capacity) {
+    rec.accrualRemainder = 0;
+    rec.lastAccrualAt = 0;
+    rec.creditsRefillAt = 0;
+    return;
+  }
+  if (!rec.lastAccrualAt || rec.lastAccrualAt <= 0) {
+    rec.lastAccrualAt = now;
+    rec.accrualRemainder = rec.accrualRemainder || 0;
+    return;
+  }
+  const elapsedMs = Math.max(0, now - rec.lastAccrualAt);
+  if (elapsedMs <= 0) return;
+  const ratePerMs = getContinuousRefillRatePerMs(capacity);
+  const accruedTotal = (rec.accrualRemainder || 0) + elapsedMs * ratePerMs;
+  const wholeTokens = Math.floor(accruedTotal);
+  if (wholeTokens > 0) {
+    const prevBal = rec.creditsRemaining;
+    const nextBal = Math.min(capacity, prevBal + wholeTokens);
+    const added = nextBal - prevBal;
+    rec.creditsRemaining = nextBal;
+    if (added > 0) {
+      recordTokenTransaction({
+        uid: rec.userId || (rec as any).uid || 'anonymous',
+        type: 'CONTINUOUS_REFILL',
+        amount: added,
+        previousBalance: prevBal,
+        newBalance: nextBal,
+        status: 'completed',
+        description: `Continuous smart token recovery (+${added})`,
+        metadata: { elapsedMs, ratePerMinute: Number((ratePerMs * 60_000).toFixed(4)) },
+      });
+    }
+    if (nextBal >= capacity) {
+      rec.accrualRemainder = 0;
+      rec.lastAccrualAt = 0;
+      rec.creditsRefillAt = 0;
+      rec.lastRefillAt = now;
+      return;
+    }
+  }
+  rec.accrualRemainder = accruedTotal - wholeTokens;
+  rec.lastAccrualAt = now;
+  const remainingNeeded = Math.max(0, capacity - rec.creditsRemaining - rec.accrualRemainder);
+  rec.creditsRefillAt = now + Math.max(100, Math.ceil(remainingNeeded / ratePerMs));
+}
+
 export function applyCooldownRefillIfDue(rec: PersistedUsageBucket, now: number = Date.now()): boolean {
   const refillAmount = Math.max(1, rec.refillAmount || getCreditRefillAmount());
   const cooldownMs = Math.max(100, rec.refillCooldownMs || getCreditRefillCooldownMs());
 
-  if (rec.creditsRemaining <= 0) {
-    if (rec.creditsRefillAt > 0 && now >= rec.creditsRefillAt) {
-      if (rec.lastRefillAt >= rec.creditsRefillAt) {
-        return false;
-      }
+  if (rec.creditsRemaining < refillAmount) {
+    // Legacy explicit cooldown expiry (also used by Scenarios 57 & 105 when lastAccrualAt is absent/0)
+    if (
+      rec.creditsRefillAt > 0 &&
+      now >= rec.creditsRefillAt &&
+      rec.lastRefillAt < rec.creditsRefillAt &&
+      (!rec.lastAccrualAt || rec.lastAccrualAt <= 0 || rec.lastAccrualAt < rec.creditsRefillAt)
+    ) {
+      const prevBal = rec.creditsRemaining;
       rec.creditsRemaining = refillAmount;
-      rec.creditsAllocated = Math.max(rec.creditsAllocated, refillAmount);
+      rec.creditsAllocated = Math.max(rec.creditsAllocated || refillAmount, refillAmount);
       rec.lastRefillAt = now;
+      rec.lastAccrualAt = 0;
+      rec.accrualRemainder = 0;
       rec.creditsRefillAt = 0;
+      rec.refillTimestamp = now + cooldownMs;
+      recordTokenTransaction({
+        uid: rec.userId || (rec as any).uid || 'anonymous',
+        type: 'ADMIN_ADJUSTMENT',
+        amount: refillAmount - prevBal,
+        previousBalance: prevBal,
+        newBalance: refillAmount,
+        status: 'completed',
+        description: 'Automatic cooldown token refill',
+      });
       return true;
     }
-    if (rec.creditsRefillAt === 0) {
-      rec.creditsRefillAt = now + cooldownMs;
+
+    // Smooth continuous drip accrual (up to 500 over 6 hours default) whenever lastAccrualAt is active
+    if (rec.lastAccrualAt && rec.lastAccrualAt > 0 && now > rec.lastAccrualAt) {
+      const ratePerMs = getContinuousRefillRatePerMs(refillAmount);
+      const elapsedMs = Math.max(0, now - rec.lastAccrualAt);
+      const accruedTotal = (rec.accrualRemainder || 0) + elapsedMs * ratePerMs;
+      const wholeTokens = Math.floor(accruedTotal);
+      if (wholeTokens >= 1) {
+        const prevBal = rec.creditsRemaining;
+        const nextBal = Math.min(refillAmount, prevBal + wholeTokens);
+        const added = nextBal - prevBal;
+        rec.creditsRemaining = nextBal;
+        rec.creditsAllocated = Math.max(rec.creditsAllocated || refillAmount, refillAmount);
+        rec.lastAccrualAt = nextBal >= refillAmount ? 0 : now;
+        rec.accrualRemainder = nextBal >= refillAmount ? 0 : accruedTotal - wholeTokens;
+        if (nextBal >= refillAmount) {
+          rec.lastRefillAt = now;
+          rec.creditsRefillAt = 0;
+          rec.refillTimestamp = now + cooldownMs;
+        } else {
+          const remainingNeeded = Math.max(0, refillAmount - nextBal - (rec.accrualRemainder || 0));
+          rec.creditsRefillAt = now + Math.max(100, Math.ceil(remainingNeeded / ratePerMs));
+        }
+        if (added > 0) {
+          recordTokenTransaction({
+            uid: rec.userId || (rec as any).uid || 'anonymous',
+            type: 'CONTINUOUS_REFILL',
+            amount: added,
+            previousBalance: prevBal,
+            newBalance: nextBal,
+            status: 'completed',
+            description: `Continuous smart token recovery (+${added})`,
+            metadata: { elapsedMs, ratePerMinute: Number((ratePerMs * 60_000).toFixed(4)) },
+          });
+          return true;
+        }
+      }
+    }
+
+    if (rec.creditsRefillAt === 0 && rec.creditsRemaining <= 0) {
+      rec.creditsRefillAt = now + getContinuousFullRecoveryMs();
       return false;
     }
+  } else {
+    rec.accrualRemainder = 0;
+    rec.lastAccrualAt = 0;
+    rec.creditsRefillAt = 0;
   }
   return false;
 }
@@ -335,19 +629,56 @@ function ensureBucket(
       typeof options?.creditsOverride === 'number'
         ? Math.max(0, Math.round(options.creditsOverride))
         : getDefaultInitialCredits(isAnonymous);
+    const defaultCap = getDefaultInitialCredits(isAnonymous);
+    const refillCap = isAnonymous ? defaultCap : getCreditRefillAmount();
+    const ratePerMs = getContinuousRefillRatePerMs(refillCap);
+    const initialRefillAt =
+      initialCredits < refillCap
+        ? now + Math.max(100, Math.ceil((refillCap - initialCredits) / ratePerMs))
+        : 0;
     rec = normalizeBucketDefaults(
       safeUid,
       {
+        initialGrantIssued: true,
         creditsRemaining: initialCredits,
-        creditsAllocated: Math.max(getDefaultInitialCredits(isAnonymous), initialCredits),
-        creditsRefillAt: initialCredits === 0 ? now + getCreditRefillCooldownMs() : 0,
+        creditsAllocated: Math.max(defaultCap, initialCredits),
+        creditsRefillAt: initialRefillAt,
+        lastAccrualAt: initialCredits < refillCap ? now : 0,
+        accrualRemainder: 0,
       },
       owner,
       isAnonymous
     );
     userBuckets.set(safeUid, rec);
+    if (initialCredits > 0 && !tokenTransactions.some((t) => t.uid === safeUid && t.type === 'INITIAL_GRANT')) {
+      recordTokenTransaction({
+        uid: safeUid,
+        type: 'INITIAL_GRANT',
+        amount: initialCredits,
+        previousBalance: 0,
+        newBalance: initialCredits,
+        status: 'completed',
+        description: isAnonymous ? 'Initial guest token allocation' : 'Initial 500 INFRA token grant',
+      });
+    }
     persistState();
     return rec;
+  }
+
+  // Guard: never duplicate initial token grant once initialGrantIssued is set
+  if (!rec.initialGrantIssued) {
+    rec.initialGrantIssued = true;
+    if (rec.creditsRemaining > 0 && !tokenTransactions.some((t) => t.uid === safeUid && t.type === 'INITIAL_GRANT')) {
+      recordTokenTransaction({
+        uid: safeUid,
+        type: 'INITIAL_GRANT',
+        amount: rec.creditsRemaining,
+        previousBalance: 0,
+        newBalance: rec.creditsRemaining,
+        status: 'completed',
+        description: 'Initial INFRA token grant reconciliation',
+      });
+    }
   }
 
   let dirty = false;
@@ -379,13 +710,17 @@ function ensureBucket(
   }
 
   if (typeof options?.creditsOverride === 'number' && options.creditsOverride !== rec.creditsRemaining) {
+    const cap = Math.max(1, rec.refillAmount || getCreditRefillAmount());
+    const ratePerMs = getContinuousRefillRatePerMs(cap);
     rec.creditsRemaining = Math.max(0, Math.round(options.creditsOverride));
-    rec.creditsRefillAt =
-      rec.creditsRemaining === 0 && rec.creditsRefillAt === 0
-        ? now + getCreditRefillCooldownMs()
-        : rec.creditsRemaining > 0
-        ? 0
-        : rec.creditsRefillAt;
+    rec.accrualRemainder = 0;
+    if (rec.creditsRemaining < cap) {
+      rec.lastAccrualAt = now;
+      rec.creditsRefillAt = now + Math.max(100, Math.ceil((cap - rec.creditsRemaining) / ratePerMs));
+    } else {
+      rec.lastAccrualAt = 0;
+      rec.creditsRefillAt = 0;
+    }
     dirty = true;
   }
 
@@ -393,13 +728,15 @@ function ensureBucket(
     dirty = true;
   }
 
-  if (now >= rec.refillTimestamp) {
-    rec.dailyQuotaUsed = 0;
-    rec.dailyRequestsUsed = 0;
-    rec.dailyTokensUsed = 0;
-    rec.visionRequestsUsed = 0;
-    rec.toolCallsUsed = 0;
-    rec.refillTimestamp = now + DAY_MS;
+  if (now >= rec.refillTimestamp || rec.refillTimestamp - now > TOKEN_REFILL_MAX_MS) {
+    if (now >= rec.refillTimestamp) {
+      rec.dailyQuotaUsed = 0;
+      rec.dailyRequestsUsed = 0;
+      rec.dailyTokensUsed = 0;
+      rec.visionRequestsUsed = 0;
+      rec.toolCallsUsed = 0;
+    }
+    rec.refillTimestamp = now + getTokenRefillWindowMs();
     dirty = true;
   }
   if (now >= rec.monthResetAt) {
@@ -460,6 +797,21 @@ export function applyBucketSnapshotFromRemote(
   if (typeof remote.totalCreditsSpent === 'number' && remote.totalCreditsSpent > rec.totalCreditsSpent) {
     rec.totalCreditsSpent = Math.round(remote.totalCreditsSpent);
   }
+  const cap = Math.max(1, rec.refillAmount || getCreditRefillAmount());
+  if (rec.creditsRemaining < cap) {
+    if (!rec.lastAccrualAt || rec.lastAccrualAt <= 0) {
+      rec.lastAccrualAt = now;
+    }
+    if (rec.creditsRefillAt === 0) {
+      const ratePerMs = getContinuousRefillRatePerMs(cap);
+      const remainingNeeded = Math.max(0, cap - rec.creditsRemaining - (rec.accrualRemainder || 0));
+      rec.creditsRefillAt = now + Math.max(100, Math.ceil(remainingNeeded / ratePerMs));
+    }
+  } else {
+    rec.lastAccrualAt = 0;
+    rec.accrualRemainder = 0;
+    rec.creditsRefillAt = 0;
+  }
   applyCooldownRefillIfDue(rec, now);
   rec.updatedAt = new Date().toISOString();
   persistState();
@@ -469,7 +821,12 @@ export function applyBucketSnapshotFromRemote(
 export function getCreditWalletState(uid: string, email?: string | null, isAnonymous: boolean = false) {
   const rec = ensureBucket(uid, { email, isAnonymous });
   const now = Date.now();
-  const refillAt = rec.creditsRemaining <= 0 ? rec.creditsRefillAt || now + getCreditRefillCooldownMs() : 0;
+  const refillAmount = rec.refillAmount || getCreditRefillAmount();
+  const cooldownMs = rec.refillCooldownMs || getCreditRefillCooldownMs();
+  const refillAt =
+    rec.creditsRemaining < refillAmount
+      ? rec.creditsRefillAt || (rec.creditsRemaining <= 0 ? now + cooldownMs : rec.refillTimestamp || now + cooldownMs)
+      : 0;
   const refillInMs = refillAt > 0 ? Math.max(0, refillAt - now) : 0;
   return {
     uid: rec.userId,
@@ -478,8 +835,8 @@ export function getCreditWalletState(uid: string, email?: string | null, isAnony
     creditsAllocated: rec.creditsAllocated,
     creditsRefillAt: refillAt,
     lastRefillAt: rec.lastRefillAt,
-    refillCooldownMs: rec.refillCooldownMs || getCreditRefillCooldownMs(),
-    refillAmount: rec.refillAmount || getCreditRefillAmount(),
+    refillCooldownMs: cooldownMs,
+    refillAmount,
     refillInMs,
     exhausted: rec.tier !== 'owner' && rec.creditsRemaining <= 0,
     countdownHHMMSS: formatRefillCountdownHHMMSS(refillInMs),
@@ -494,7 +851,9 @@ export function getInfraUsageSummary(
 ): UserUsageSummary {
   const rec = ensureBucket(uid, options);
   const now = Date.now();
-  const activeCreditRefillAt = rec.creditsRemaining <= 0 && rec.creditsRefillAt > 0 ? rec.creditsRefillAt : 0;
+  const refillAmount = rec.refillAmount || getCreditRefillAmount();
+  const activeCreditRefillAt =
+    rec.creditsRemaining < refillAmount && rec.creditsRefillAt > 0 ? rec.creditsRefillAt : 0;
   const effectiveRefillTs = activeCreditRefillAt > 0 ? activeCreditRefillAt : rec.refillTimestamp;
   return {
     userId: rec.userId,
@@ -506,6 +865,9 @@ export function getInfraUsageSummary(
     refillTimestamp: effectiveRefillTs,
     refillAt: activeCreditRefillAt,
     refillInMs: Math.max(0, effectiveRefillTs - now),
+    refillCooldownMs: rec.refillCooldownMs || getCreditRefillCooldownMs(),
+    refillAmount,
+    totalCreditsSpent: rec.totalCreditsSpent,
     conversationUsage: { ...rec.conversationUsage },
     tier: rec.tier,
     dailyRequestsUsed: rec.dailyRequestsUsed,
@@ -616,13 +978,21 @@ export function reserveInferenceQuota(params: {
   }
 
   const deductCredit = !owner && params.deductCredit !== false;
+  const balanceBeforeReserve = rec.creditsRemaining;
   let actualReservedCredits = 0;
   if (deductCredit && rec.creditsRemaining > 0) {
+    syncContinuousAccrualClock(rec, now);
     actualReservedCredits = Math.min(rec.creditsRemaining, reserveAmount);
     rec.creditsRemaining = Math.max(0, rec.creditsRemaining - actualReservedCredits);
     rec.totalCreditsSpent += actualReservedCredits;
-    if (rec.creditsRemaining === 0 && rec.creditsRefillAt === 0) {
-      rec.creditsRefillAt = now + (rec.refillCooldownMs || getCreditRefillCooldownMs());
+    const refillCap = Math.max(1, rec.refillAmount || getCreditRefillAmount());
+    if (rec.creditsRemaining < refillCap) {
+      const ratePerMs = getContinuousRefillRatePerMs(refillCap);
+      if (!rec.lastAccrualAt || rec.lastAccrualAt <= 0) {
+        rec.lastAccrualAt = now;
+      }
+      const remainingNeeded = Math.max(0, refillCap - rec.creditsRemaining - (rec.accrualRemainder || 0));
+      rec.creditsRefillAt = now + Math.max(100, Math.ceil(remainingNeeded / ratePerMs));
     }
   }
   rec.dailyRequestsUsed += 1;
@@ -636,6 +1006,7 @@ export function reserveInferenceQuota(params: {
     uid: rec.userId,
     reservedUnits: 1,
     reservedCredits: actualReservedCredits,
+    balanceBeforeReserve,
     deductCredit,
     isOwner: owner,
     createdAt: Date.now(),
@@ -659,22 +1030,29 @@ export function settleInferenceQuota(params: {
   isAnonymous?: boolean;
   provider: ProviderId;
   modelId: string;
-  modelTier: 'atom' | 'volt';
+  modelTier: InfraModelMode;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
   creditsRequired?: number;
+  inputTokenCost?: number;
+  outputTokenCost?: number;
+  toolCost?: number;
+  toolsUsed?: string[];
   ttftMs: number;
   latencyMs: number;
   usedVision: boolean;
   toolCallCount: number;
   conversationId?: string;
   requestId?: string;
-}): { summary: UserUsageSummary; record: InfraUsageLedgerRecord; creditsCharged: number } {
+  transactionType?: TokenTransactionCategory;
+}): { summary: UserUsageSummary; record: InfraUsageLedgerRecord; creditsCharged: number; transaction?: TokenTransactionRecord } {
   const now = Date.now();
   const resv = activeReservations.get(params.reservationId);
   const uid = resv?.uid || 'anonymous';
   const rec = ensureBucket(uid, { email: params.email, isAnonymous: params.isAnonymous });
+  const preTurnBalance =
+    typeof resv?.balanceBeforeReserve === 'number' ? resv.balanceBeforeReserve : rec.creditsRemaining;
 
   const alreadySettledOrMissing = !resv || resv.settled || resv.released;
   const reservedCredits = resv?.reservedCredits ?? 0;
@@ -686,17 +1064,35 @@ export function settleInferenceQuota(params: {
 
   let creditsCharged = reservedCredits;
   if (!alreadySettledOrMissing && resv.deductCredit && rec.tier !== 'owner') {
+    syncContinuousAccrualClock(rec, now);
     const targetCredits =
-      typeof params.creditsRequired === 'number' && params.creditsRequired >= 1
+      typeof params.creditsRequired === 'number' && params.creditsRequired >= 0
         ? Math.round(params.creditsRequired)
         : reservedCredits;
-    const extraCreditsNeeded = Math.max(0, targetCredits - reservedCredits);
-    const additionalDeducted = Math.min(rec.creditsRemaining, extraCreditsNeeded);
-    rec.creditsRemaining = Math.max(0, rec.creditsRemaining - additionalDeducted);
-    rec.totalCreditsSpent += additionalDeducted;
-    creditsCharged = reservedCredits + additionalDeducted;
-    if (rec.creditsRemaining === 0 && rec.creditsRefillAt === 0) {
-      rec.creditsRefillAt = now + (rec.refillCooldownMs || getCreditRefillCooldownMs());
+    if (targetCredits < reservedCredits) {
+      const refund = reservedCredits - targetCredits;
+      rec.creditsRemaining += refund;
+      rec.totalCreditsSpent = Math.max(0, rec.totalCreditsSpent - refund);
+      creditsCharged = targetCredits;
+    } else {
+      const extraCreditsNeeded = Math.max(0, targetCredits - reservedCredits);
+      const additionalDeducted = Math.min(rec.creditsRemaining, extraCreditsNeeded);
+      rec.creditsRemaining = Math.max(0, rec.creditsRemaining - additionalDeducted);
+      rec.totalCreditsSpent += additionalDeducted;
+      creditsCharged = reservedCredits + additionalDeducted;
+    }
+    const refillTarget = Math.max(1, rec.refillAmount || getCreditRefillAmount());
+    if (rec.creditsRemaining < refillTarget) {
+      const ratePerMs = getContinuousRefillRatePerMs(refillTarget);
+      if (!rec.lastAccrualAt || rec.lastAccrualAt <= 0) {
+        rec.lastAccrualAt = now;
+      }
+      const remainingNeeded = Math.max(0, refillTarget - rec.creditsRemaining - (rec.accrualRemainder || 0));
+      rec.creditsRefillAt = now + Math.max(100, Math.ceil(remainingNeeded / ratePerMs));
+    } else {
+      rec.lastAccrualAt = 0;
+      rec.accrualRemainder = 0;
+      rec.creditsRefillAt = 0;
     }
   } else if (rec.tier === 'owner') {
     creditsCharged = 0;
@@ -736,11 +1132,15 @@ export function settleInferenceQuota(params: {
     outputTokens: outTok,
     totalTokens: totTok,
     creditsCharged,
+    inputTokenCost: typeof params.inputTokenCost === 'number' ? params.inputTokenCost : undefined,
+    outputTokenCost: typeof params.outputTokenCost === 'number' ? params.outputTokenCost : undefined,
+    toolCost: typeof params.toolCost === 'number' ? params.toolCost : undefined,
+    toolsUsed: Array.isArray(params.toolsUsed) ? params.toolsUsed : undefined,
     ttftMs: Math.round(params.ttftMs),
     latencyMs: Math.round(params.latencyMs),
     estimatedCostUsd: cost,
     usedVision: params.usedVision,
-    usedTools: params.toolCallCount > 0,
+    usedTools: params.toolCallCount > 0 || (Array.isArray(params.toolsUsed) && params.toolsUsed.length > 0),
     conversationId: params.conversationId,
     requestId: params.requestId,
     timestamp: now,
@@ -750,16 +1150,46 @@ export function settleInferenceQuota(params: {
   if (ledgerEntries.length > 2000) {
     ledgerEntries.splice(0, ledgerEntries.length - 2000);
   }
+
+  const inferredType: TokenTransactionCategory =
+    params.transactionType ||
+    (params.modelTier === 'code'
+      ? 'CODING_USAGE'
+      : params.toolCallCount > 0 || (Array.isArray(params.toolsUsed) && params.toolsUsed.length > 0)
+      ? 'TOOL_USAGE'
+      : 'CHAT_USAGE');
+
+  const tx = recordTokenTransaction({
+    uid: rec.userId,
+    type: inferredType,
+    amount: creditsCharged > 0 ? -creditsCharged : 0,
+    previousBalance: preTurnBalance,
+    newBalance: rec.creditsRemaining,
+    requestId: params.requestId,
+    status: 'completed',
+    description: `${params.provider}/${params.modelId} (${inTok} in, ${outTok} out)`,
+    metadata: {
+      provider: params.provider,
+      modelId: params.modelId,
+      modelTier: params.modelTier,
+      inputTokens: inTok,
+      outputTokens: outTok,
+      toolCost: params.toolCost,
+      toolsUsed: params.toolsUsed,
+    },
+  });
+
   persistState();
 
   return {
     summary: getInfraUsageSummary(rec.userId, { email: params.email, isAnonymous: params.isAnonymous }),
     record,
     creditsCharged,
+    transaction: tx,
   };
 }
 
-export function releaseInferenceQuota(reservationId: string, options?: { refundCredit?: boolean; hadVision?: boolean }): void {
+export function releaseInferenceQuota(reservationId: string, options?: { refundCredit?: boolean; hadVision?: boolean; requestId?: string; reason?: string }): void {
   const resv = activeReservations.get(reservationId);
   if (!resv || resv.settled || resv.released) return;
   resv.released = true;
@@ -768,11 +1198,31 @@ export function releaseInferenceQuota(reservationId: string, options?: { refundC
   const rec = userBuckets.get(resv.uid);
   if (!rec) return;
   if (resv.deductCredit && options?.refundCredit !== false && resv.reservedCredits > 0) {
+    const now = Date.now();
+    const prevBal = rec.creditsRemaining;
+    const cap = Math.max(1, rec.refillAmount || getCreditRefillAmount());
     rec.creditsRemaining += resv.reservedCredits;
     rec.totalCreditsSpent = Math.max(0, rec.totalCreditsSpent - resv.reservedCredits);
-    if (rec.creditsRemaining > 0) {
+    if (rec.creditsRemaining >= cap) {
       rec.creditsRefillAt = 0;
+      rec.lastAccrualAt = 0;
+      rec.accrualRemainder = 0;
+    } else {
+      const ratePerMs = getContinuousRefillRatePerMs(cap);
+      if (!rec.lastAccrualAt || rec.lastAccrualAt <= 0) rec.lastAccrualAt = now;
+      const remainingNeeded = Math.max(0, cap - rec.creditsRemaining - (rec.accrualRemainder || 0));
+      rec.creditsRefillAt = now + Math.max(100, Math.ceil(remainingNeeded / ratePerMs));
     }
+    recordTokenTransaction({
+      uid: rec.userId,
+      type: 'REFUND',
+      amount: resv.reservedCredits,
+      previousBalance: prevBal,
+      newBalance: rec.creditsRemaining,
+      requestId: options?.requestId,
+      status: 'refunded',
+      description: options?.reason || 'Reserved credits refunded after aborted or failed turn',
+    });
   }
   rec.dailyRequestsUsed = Math.max(0, rec.dailyRequestsUsed - 1);
   rec.dailyQuotaUsed = Math.max(0, rec.dailyQuotaUsed - 1);
@@ -801,10 +1251,15 @@ export function applyDirectUsageUnits(
   if (rec.tier !== 'owner') {
     rec.dailyQuotaUsed = Math.min(rec.dailyQuotaLimit, rec.dailyQuotaUsed + units);
     if (params.deductCredit !== false && rec.creditsRemaining > 0) {
+      syncContinuousAccrualClock(rec, now);
       rec.creditsRemaining = Math.max(0, rec.creditsRemaining - 1);
       rec.totalCreditsSpent += 1;
-      if (rec.creditsRemaining === 0 && rec.creditsRefillAt === 0) {
-        rec.creditsRefillAt = now + (rec.refillCooldownMs || getCreditRefillCooldownMs());
+      const cap = Math.max(1, rec.refillAmount || getCreditRefillAmount());
+      if (rec.creditsRemaining < cap) {
+        const ratePerMs = getContinuousRefillRatePerMs(cap);
+        if (!rec.lastAccrualAt || rec.lastAccrualAt <= 0) rec.lastAccrualAt = now;
+        const remainingNeeded = Math.max(0, cap - rec.creditsRemaining - (rec.accrualRemainder || 0));
+        rec.creditsRefillAt = now + Math.max(100, Math.ceil(remainingNeeded / ratePerMs));
       }
     }
   } else {
@@ -821,15 +1276,28 @@ export function applyDirectUsageUnits(
 export function topupInfraUserCredits(
   uid: string,
   amount: number,
-  options?: { email?: string | null; currentCredits?: number }
+  options?: { email?: string | null; currentCredits?: number; reason?: string }
 ): UserUsageSummary {
   const rec = ensureBucket(uid, options);
   const add = Math.min(5000, Math.max(10, Math.round(amount || 50)));
+  const prevBal = rec.creditsRemaining;
   rec.creditsRemaining += add;
   rec.creditsAllocated = Math.max(rec.creditsAllocated, rec.creditsRemaining);
-  if (rec.creditsRemaining > 0) {
+  const cap = Math.max(1, rec.refillAmount || getCreditRefillAmount());
+  if (rec.creditsRemaining >= cap) {
     rec.creditsRefillAt = 0;
+    rec.lastAccrualAt = 0;
+    rec.accrualRemainder = 0;
   }
+  recordTokenTransaction({
+    uid: rec.userId,
+    type: 'ADMIN_ADJUSTMENT',
+    amount: add,
+    previousBalance: prevBal,
+    newBalance: rec.creditsRemaining,
+    status: 'completed',
+    description: options?.reason || `Manual credit top-up (+${add})`,
+  });
   rec.updatedAt = new Date().toISOString();
   persistState();
   return getInfraUsageSummary(rec.userId, { email: options?.email });
@@ -846,6 +1314,8 @@ export function configureInfraUserQuota(
     creditsRemaining?: number;
     creditsRefillAt?: number;
     lastRefillAt?: number;
+    lastAccrualAt?: number;
+    accrualRemainder?: number;
     refillCooldownMs?: number;
     refillAmount?: number;
     tier?: 'guest' | 'free' | 'pro' | 'owner';
@@ -861,15 +1331,24 @@ export function configureInfraUserQuota(
   if (typeof cfg.refillCooldownMs === 'number' && cfg.refillCooldownMs >= 100) rec.refillCooldownMs = Math.round(cfg.refillCooldownMs);
   if (typeof cfg.refillAmount === 'number' && cfg.refillAmount >= 1) rec.refillAmount = Math.round(cfg.refillAmount);
   if (typeof cfg.creditsRemaining === 'number' && cfg.creditsRemaining >= 0) {
+    const cap = Math.max(1, rec.refillAmount || getCreditRefillAmount());
+    const ratePerMs = getContinuousRefillRatePerMs(cap);
     rec.creditsRemaining = Math.round(cfg.creditsRemaining);
-    if (rec.creditsRemaining === 0 && typeof cfg.creditsRefillAt !== 'number') {
-      rec.creditsRefillAt = now + (rec.refillCooldownMs || getCreditRefillCooldownMs());
-    } else if (rec.creditsRemaining > 0 && typeof cfg.creditsRefillAt !== 'number') {
+    if (rec.creditsRemaining < cap) {
+      if (typeof cfg.lastAccrualAt !== 'number') rec.lastAccrualAt = now;
+      if (typeof cfg.creditsRefillAt !== 'number') {
+        rec.creditsRefillAt = now + Math.max(100, Math.ceil((cap - rec.creditsRemaining) / ratePerMs));
+      }
+    } else if (typeof cfg.creditsRefillAt !== 'number') {
       rec.creditsRefillAt = 0;
+      rec.lastAccrualAt = 0;
+      rec.accrualRemainder = 0;
     }
   }
   if (typeof cfg.creditsRefillAt === 'number' && cfg.creditsRefillAt >= 0) rec.creditsRefillAt = Math.round(cfg.creditsRefillAt);
   if (typeof cfg.lastRefillAt === 'number' && cfg.lastRefillAt >= 0) rec.lastRefillAt = Math.round(cfg.lastRefillAt);
+  if (typeof cfg.lastAccrualAt === 'number' && cfg.lastAccrualAt >= 0) rec.lastAccrualAt = Math.round(cfg.lastAccrualAt);
+  if (typeof cfg.accrualRemainder === 'number' && cfg.accrualRemainder >= 0) rec.accrualRemainder = cfg.accrualRemainder;
   if (cfg.tier) rec.tier = cfg.tier;
   rec.updatedAt = new Date().toISOString();
   persistState();
@@ -883,6 +1362,15 @@ export function clearInfraUserUsage(uid: string): void {
   for (let i = ledgerEntries.length - 1; i >= 0; i--) {
     if (ledgerEntries[i].uid === safeUid) ledgerEntries.splice(i, 1);
   }
+  for (let i = tokenTransactions.length - 1; i >= 0; i--) {
+    if (tokenTransactions[i].uid === safeUid) tokenTransactions.splice(i, 1);
+  }
+  try {
+    for (const id of workspaceDb.tokenTransactions.listIds()) {
+      const item = workspaceDb.tokenTransactions.get(id);
+      if (item && item.uid === safeUid) workspaceDb.tokenTransactions.delete(id);
+    }
+  } catch {}
   persistState();
 }
 
@@ -947,3 +1435,225 @@ export function resetUserQuotaByAdmin(targetUid: string): UserUsageSummary {
   }
   return updated;
 }
+
+export function getContinuousRefillState(
+  uid: string,
+  options?: { email?: string | null; isAnonymous?: boolean }
+) {
+  const rec = ensureBucket(uid, options);
+  const now = Date.now();
+  const capacity = Math.max(1, rec.refillAmount || getCreditRefillAmount());
+  const cfg = getContinuousRefillConfig(capacity);
+  const effectiveCredits = Math.min(capacity, rec.creditsRemaining + (rec.accrualRemainder || 0));
+  const missingTokens = Math.max(0, capacity - effectiveCredits);
+  const isRefilling = rec.creditsRemaining < capacity;
+  const fullRecoveryInMs = isRefilling ? Math.max(0, Math.ceil(missingTokens / cfg.ratePerMs)) : 0;
+  const elapsedFraction =
+    isRefilling && rec.lastAccrualAt && rec.lastAccrualAt > 0
+      ? (rec.accrualRemainder || 0) + Math.max(0, now - rec.lastAccrualAt) * cfg.ratePerMs
+      : 0;
+  const fractionalProgress = Math.max(0, Math.min(1, elapsedFraction - Math.floor(elapsedFraction)));
+  const nextTokenInMs = isRefilling ? Math.max(100, Math.ceil((1 - fractionalProgress) / cfg.ratePerMs)) : 0;
+
+  return {
+    uid: rec.userId,
+    tier: rec.tier,
+    balance: rec.creditsRemaining,
+    capacity,
+    isRefilling,
+    fullRecoveryMs: cfg.fullRecoveryMs,
+    ratePerMinute: cfg.ratePerMinute,
+    ratePerSecond: cfg.ratePerSecond,
+    accrualRemainder: Number((rec.accrualRemainder || 0).toFixed(4)),
+    lastAccrualAt: rec.lastAccrualAt || 0,
+    nextTokenInMs,
+    fullRecoveryInMs,
+    fullRecoveryAt: isRefilling ? now + fullRecoveryInMs : 0,
+    countdownHHMMSS: formatRefillCountdownHHMMSS(fullRecoveryInMs),
+    percentFull: Number(((Math.min(capacity, rec.creditsRemaining) / capacity) * 100).toFixed(2)),
+  };
+}
+
+export function getUserRefillHistory(uid: string, limit: number = 50) {
+  const all = getUserTokenTransactions(uid, Math.min(200, Math.max(1, limit * 2)));
+  const refills = all.filter(
+    (tx) =>
+      tx.type === 'CONTINUOUS_REFILL' ||
+      tx.type === 'INITIAL_GRANT' ||
+      tx.type === 'ADMIN_ADJUSTMENT' ||
+      tx.type === 'REFUND'
+  );
+  const usage = all.filter(
+    (tx) =>
+      tx.type === 'CHAT_USAGE' ||
+      tx.type === 'CODING_USAGE' ||
+      tx.type === 'TOOL_USAGE' ||
+      tx.type === 'MODEL_USAGE'
+  );
+  return {
+    uid: (uid || 'anonymous').trim() || 'anonymous',
+    refills: refills.slice(0, limit),
+    consumption: usage.slice(0, limit),
+    totalRefilledCredits: refills.reduce((acc, t) => acc + Math.max(0, t.amount), 0),
+    totalConsumedCredits: usage.reduce((acc, t) => acc + Math.max(0, Math.abs(t.amount)), 0),
+  };
+}
+
+export function estimateTaskTokenCost(params: {
+  provider?: ProviderId;
+  modelId?: string;
+  promptChars?: number;
+  estimatedOutputTokens?: number;
+  toolsUsed?: string[];
+  usedVision?: boolean;
+  isImageGeneration?: boolean;
+  stepCount?: number;
+}) {
+  const provider: ProviderId = params.provider || 'gemini';
+  const modelId = params.modelId || 'gemini-2.5-flash';
+  const estInputTokens = Math.max(100, Math.ceil((params.promptChars || 400) / 4));
+  const estOutputTokens = Math.max(150, Math.round(params.estimatedOutputTokens || 600));
+  const steps = Math.max(1, Math.min(20, Math.round(params.stepCount || 1)));
+
+  const perStep = computeTurnTokenBreakdown({
+    provider,
+    modelId,
+    inputTokens: estInputTokens,
+    outputTokens: estOutputTokens,
+    toolsUsed: params.toolsUsed,
+    usedVision: Boolean(params.usedVision),
+    isImageGeneration: Boolean(params.isImageGeneration),
+  });
+
+  const estimatedTotalCredits = perStep.totalCost * steps;
+  return {
+    provider,
+    modelId,
+    stepCount: steps,
+    estimatedInputTokens: estInputTokens * steps,
+    estimatedOutputTokens: estOutputTokens * steps,
+    perStepBreakdown: perStep,
+    estimatedCreditsRequired: estimatedTotalCredits,
+    estimatedUsd: Number((estimateTokenCostUsd(modelId, estInputTokens, estOutputTokens) * steps).toFixed(6)),
+  };
+}
+
+export function checkAgentTokenBudget(
+  uid: string,
+  agentName: string,
+  requestedCredits: number = 1,
+  options?: { email?: string | null; isAnonymous?: boolean; customDailyLimit?: number }
+): { allowed: true; remainingAgentBudget: number; userCredits: number } | { allowed: false; reason: string; code: string } {
+  const rec = ensureBucket(uid, options);
+  if (rec.tier === 'owner') {
+    return { allowed: true, remainingAgentBudget: 1_000_000, userCredits: rec.creditsRemaining };
+  }
+  const safeAgent = (agentName || 'ResearchAgent').trim();
+  const existing = rec.agentUsage?.[safeAgent];
+  const limit = Math.max(
+    1,
+    options?.customDailyLimit || existing?.dailyLimit || Number(process.env.INFRA_AGENT_DAILY_CREDIT_LIMIT || DEFAULT_AGENT_DAILY_CREDIT_LIMIT)
+  );
+  const spent = existing?.creditsSpent || 0;
+  const need = Math.max(1, Math.round(requestedCredits));
+  if (spent + need > limit) {
+    return {
+      allowed: false,
+      code: 'AGENT_BUDGET_EXCEEDED',
+      reason: `Agent ${safeAgent} daily budget (${limit} tokens) would be exceeded (${spent}/${limit} used).`,
+    };
+  }
+  if (rec.creditsRemaining < need) {
+    return {
+      allowed: false,
+      code: 'CREDITS_EXHAUSTED',
+      reason: buildCreditsExhaustedMessage(rec.creditsRefillAt || Date.now() + getContinuousFullRecoveryMs()),
+    };
+  }
+  return {
+    allowed: true,
+    remainingAgentBudget: Math.max(0, limit - spent),
+    userCredits: rec.creditsRemaining,
+  };
+}
+
+export function recordAgentTokenUsage(
+  uid: string,
+  agentName: string,
+  params: { tokensUsed: number; creditsSpent: number; dailyLimit?: number; deductFromUser?: boolean }
+): AgentTokenUsageStats {
+  const rec = ensureBucket(uid);
+  const now = Date.now();
+  const safeAgent = (agentName || 'ResearchAgent').trim();
+  if (!rec.agentUsage) rec.agentUsage = {};
+  const defaultLimit = Math.max(
+    1,
+    params.dailyLimit || Number(process.env.INFRA_AGENT_DAILY_CREDIT_LIMIT || DEFAULT_AGENT_DAILY_CREDIT_LIMIT)
+  );
+  const prev = rec.agentUsage[safeAgent] || {
+    agentName: safeAgent,
+    requests: 0,
+    tokensUsed: 0,
+    creditsSpent: 0,
+    dailyLimit: defaultLimit,
+    lastUsedAt: new Date(now).toISOString(),
+  };
+
+  const credits = Math.max(0, Math.round(params.creditsSpent));
+  const tokens = Math.max(0, Math.round(params.tokensUsed));
+
+  prev.requests += 1;
+  prev.tokensUsed += tokens;
+  prev.creditsSpent += credits;
+  if (typeof params.dailyLimit === 'number' && params.dailyLimit > 0) {
+    prev.dailyLimit = Math.round(params.dailyLimit);
+  }
+  prev.lastUsedAt = new Date(now).toISOString();
+  rec.agentUsage[safeAgent] = prev;
+
+  if (params.deductFromUser && credits > 0 && rec.tier !== 'owner') {
+    syncContinuousAccrualClock(rec, now);
+    const prevBal = rec.creditsRemaining;
+    const deducted = Math.min(prevBal, credits);
+    rec.creditsRemaining = Math.max(0, prevBal - deducted);
+    rec.totalCreditsSpent += deducted;
+    rec.totalTokens += tokens;
+    rec.dailyTokensUsed += tokens;
+    const cap = Math.max(1, rec.refillAmount || getCreditRefillAmount());
+    if (rec.creditsRemaining < cap) {
+      const ratePerMs = getContinuousRefillRatePerMs(cap);
+      if (!rec.lastAccrualAt || rec.lastAccrualAt <= 0) rec.lastAccrualAt = now;
+      const remainingNeeded = Math.max(0, cap - rec.creditsRemaining - (rec.accrualRemainder || 0));
+      rec.creditsRefillAt = now + Math.max(100, Math.ceil(remainingNeeded / ratePerMs));
+    }
+    if (deducted > 0) {
+      recordTokenTransaction({
+        uid: rec.userId,
+        type: 'TOOL_USAGE',
+        amount: -deducted,
+        previousBalance: prevBal,
+        newBalance: rec.creditsRemaining,
+        status: 'completed',
+        description: `Agent ${safeAgent} execution (-${deducted})`,
+        metadata: { agentName: safeAgent, tokensUsed: tokens },
+      });
+    }
+  }
+
+  rec.updatedAt = new Date(now).toISOString();
+  persistState();
+  return prev;
+}
+
+export function getAgentTokenUsageSummary(uid: string) {
+  const rec = ensureBucket(uid);
+  const agents = Object.values(rec.agentUsage || {});
+  return {
+    uid: rec.userId,
+    totalAgentsTracked: agents.length,
+    totalAgentCreditsSpent: agents.reduce((acc, a) => acc + a.creditsSpent, 0),
+    totalAgentTokensUsed: agents.reduce((acc, a) => acc + a.tokensUsed, 0),
+    agents,
+  };
+}
+

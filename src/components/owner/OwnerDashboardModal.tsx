@@ -11,6 +11,7 @@ import {
   Cpu,
 } from 'lucide-react';
 import { auth } from '../../firebase';
+import { getApiUrl } from '../../lib/apiBase';
 
 interface OwnerDashboardModalProps {
   onClose: () => void;
@@ -70,9 +71,9 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({ onClos
     try {
       const headers = await getHeaders(false);
       const [usageRes, telemetryRes, auditRes] = await Promise.all([
-        fetch('/api/admin/usage', { headers }),
-        fetch('/api/admin/telemetry', { headers }),
-        fetch('/api/system/audit-cycle', { headers }),
+        fetch(getApiUrl('/api/admin/usage'), { headers }),
+        fetch(getApiUrl('/api/admin/telemetry'), { headers }),
+        fetch(getApiUrl('/api/system/audit-cycle'), { headers }),
       ]);
 
       const usageJson = await usageRes.json().catch(() => ({}));
@@ -111,7 +112,7 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({ onClos
     setNotice(null);
     try {
       const headers = await getHeaders(true);
-      const res = await fetch('/api/admin/reset-quota', {
+      const res = await fetch(getApiUrl('/api/admin/reset-quota'), {
         method: 'POST',
         headers,
         body: JSON.stringify(targetUid ? { targetUid } : {}),

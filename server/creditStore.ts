@@ -3,20 +3,25 @@ import {
   applyBucketSnapshotFromRemote,
   buildCreditsExhaustedMessage,
   formatRefillCountdownHHMMSS,
+  getContinuousFullRecoveryMs,
+  getContinuousRefillRatePerMs,
+  getContinuousRefillState,
   getCreditRefillAmount,
   getCreditRefillCooldownMs,
   getCreditWalletState,
   getDefaultInitialCredits,
   getInfraUsageSummary,
+  getUserTokenTransactions,
   isOwnerEmail,
   QuotaReservation,
   releaseInferenceQuota,
   reserveInferenceQuota,
   settleInferenceQuota,
+  TokenTransactionCategory,
   topupInfraUserCredits,
 } from './infraUsageService';
-import { ProviderId } from './infraConfig';
-import { calculateCreditsForTurn } from './modelRegistry';
+import { InfraModelMode, ProviderId } from './infraConfig';
+import { computeTurnTokenBreakdown } from './modelRegistry';
 import { UserUsageSummary } from '../src/types';
 
 export interface FirebaseBillingWallet {
@@ -121,16 +126,20 @@ export function completeRequestIdempotencySlot(
   }
 }
 
+function getFirestoreDbId(): string {
+  return (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || '(default)';
+}
+
 function getFirestoreWalletDocPath(uid: string): string {
-  return `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/users/${uid}/billing/wallet`;
+  return `projects/${firebaseConfig.projectId}/databases/${getFirestoreDbId()}/documents/users/${uid}/billing/wallet`;
 }
 
 function getFirestoreBaseDocUrl(relativePath: string): string {
-  return `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/${relativePath}`;
+  return `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${getFirestoreDbId()}/documents/${relativePath}`;
 }
 
 function getFirestoreCommitUrl(): string {
-  return `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents:commit`;
+  return `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${getFirestoreDbId()}/documents:commit`;
 }
 
 function readIntField(fields: any, key: string, fallback: number): number {
@@ -246,13 +255,24 @@ export async function fetchOrInitializeFirebaseWallet(
     if (res.ok) {
       const doc: any = await res.json();
       const f = doc.fields || {};
+      const now = Date.now();
+      const rawCooldown = Math.max(100, readIntField(f, 'refillCooldownMs', getCreditRefillCooldownMs()));
+      const boundedCooldown =
+        !process.env.INFRA_CREDIT_REFILL_COOLDOWN_MS && rawCooldown > 7 * 60 * 60 * 1000
+          ? getCreditRefillCooldownMs()
+          : rawCooldown;
+      const rawRefillAt = Math.max(0, readIntField(f, 'creditsRefillAt', 0));
+      const boundedRefillAt =
+        !process.env.INFRA_CREDIT_REFILL_COOLDOWN_MS && rawRefillAt > now + 7 * 60 * 60 * 1000
+          ? now + boundedCooldown
+          : rawRefillAt;
       return {
         uid,
         credits: Math.max(0, readIntField(f, 'credits', getDefaultInitialCredits())),
         creditsAllocated: Math.max(1, readIntField(f, 'creditsAllocated', getDefaultInitialCredits())),
-        creditsRefillAt: Math.max(0, readIntField(f, 'creditsRefillAt', 0)),
+        creditsRefillAt: boundedRefillAt,
         lastRefillAt: Math.max(0, readIntField(f, 'lastRefillAt', 0)),
-        refillCooldownMs: Math.max(100, readIntField(f, 'refillCooldownMs', getCreditRefillCooldownMs())),
+        refillCooldownMs: boundedCooldown,
         refillAmount: Math.max(1, readIntField(f, 'refillAmount', getCreditRefillAmount())),
         totalTokensUsed: Math.max(0, readIntField(f, 'totalTokensUsed', 0)),
         totalCreditsSpent: Math.max(0, readIntField(f, 'totalCreditsSpent', 0)),
@@ -323,6 +343,9 @@ async function runFirebaseWalletCasUpdate(
   return null;
 }
 
+const REMOTE_WALLET_SYNC_TTL_MS = 30_000;
+const lastRemoteWalletSyncAt = new Map<string, number>();
+
 export async function getAuthoritativeCreditStatus(
   uid: string,
   email?: string | null,
@@ -332,12 +355,13 @@ export async function getAuthoritativeCreditStatus(
   return withUidLock(uid, async () => {
     if (!isAnonymous && idToken && uid && uid !== 'anonymous' && !uid.startsWith('guest_')) {
       const remote = await runFirebaseWalletCasUpdate(uid, idToken, (wallet, now) => {
-        if (wallet.credits <= 0 && wallet.creditsRefillAt > 0 && now >= wallet.creditsRefillAt) {
+        const refillTarget = Math.max(1, wallet.refillAmount || getCreditRefillAmount());
+        if (wallet.credits < refillTarget && wallet.creditsRefillAt > 0 && now >= wallet.creditsRefillAt) {
           if (wallet.lastRefillAt < wallet.creditsRefillAt) {
             return {
               ...wallet,
-              credits: Math.max(1, wallet.refillAmount || getCreditRefillAmount()),
-              creditsAllocated: Math.max(wallet.creditsAllocated, wallet.refillAmount || getCreditRefillAmount()),
+              credits: refillTarget,
+              creditsAllocated: Math.max(wallet.creditsAllocated, refillTarget),
               lastRefillAt: now,
               creditsRefillAt: 0,
             };
@@ -346,7 +370,14 @@ export async function getAuthoritativeCreditStatus(
         return null;
       });
       if (remote) {
-        applyBucketSnapshotFromRemote(uid, { ...remote, email, isAnonymous });
+        lastRemoteWalletSyncAt.set(uid, Date.now());
+        // Preserve continuous local recovery if server wallet has older timestamp
+        const localBefore = getCreditWalletState(uid, email, isAnonymous);
+        const mergedCredits =
+          remote.credits < localBefore.credits && localBefore.lastRefillAt >= remote.lastRefillAt
+            ? localBefore.credits
+            : remote.credits;
+        applyBucketSnapshotFromRemote(uid, { ...remote, credits: mergedCredits, email, isAnonymous });
       }
     }
 
@@ -389,15 +420,30 @@ export async function reserveWalletCreditTransaction(params: {
 > {
   return withUidLock(params.uid, async () => {
     let resolvedOverride = params.creditsOverride;
+    const localBefore = getCreditWalletState(params.uid, params.email, params.isAnonymous);
+    const lastSync = lastRemoteWalletSyncAt.get(params.uid) || 0;
+    const isSyncStale = Date.now() - lastSync > REMOTE_WALLET_SYNC_TTL_MS;
+    const needsRefillCheck =
+      localBefore.credits < Math.max(1, localBefore.refillAmount || getCreditRefillAmount()) &&
+      localBefore.creditsRefillAt > 0 &&
+      Date.now() >= localBefore.creditsRefillAt;
 
-    if (!params.isAnonymous && params.idToken && params.uid && params.uid !== 'anonymous' && !params.uid.startsWith('guest_')) {
+    if (
+      !params.isAnonymous &&
+      params.idToken &&
+      params.uid &&
+      params.uid !== 'anonymous' &&
+      !params.uid.startsWith('guest_') &&
+      (isSyncStale || needsRefillCheck)
+    ) {
       const remote = await runFirebaseWalletCasUpdate(params.uid, params.idToken, (wallet, now) => {
-        if (wallet.credits <= 0 && wallet.creditsRefillAt > 0 && now >= wallet.creditsRefillAt) {
+        const refillTarget = Math.max(1, wallet.refillAmount || getCreditRefillAmount());
+        if (wallet.credits < refillTarget && wallet.creditsRefillAt > 0 && now >= wallet.creditsRefillAt) {
           if (wallet.lastRefillAt < wallet.creditsRefillAt) {
             return {
               ...wallet,
-              credits: Math.max(1, wallet.refillAmount || getCreditRefillAmount()),
-              creditsAllocated: Math.max(wallet.creditsAllocated, wallet.refillAmount || getCreditRefillAmount()),
+              credits: refillTarget,
+              creditsAllocated: Math.max(wallet.creditsAllocated, refillTarget),
               lastRefillAt: now,
               creditsRefillAt: 0,
             };
@@ -406,6 +452,7 @@ export async function reserveWalletCreditTransaction(params: {
         return null;
       });
       if (remote) {
+        lastRemoteWalletSyncAt.set(params.uid, Date.now());
         applyBucketSnapshotFromRemote(params.uid, { ...remote, email: params.email, isAnonymous: false });
         resolvedOverride = undefined;
       }
@@ -431,7 +478,7 @@ export async function settleWalletCreditTransaction(params: {
   requestId?: string;
   provider: ProviderId;
   modelId: string;
-  modelTier: 'atom' | 'volt';
+  modelTier: InfraModelMode;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
@@ -439,15 +486,19 @@ export async function settleWalletCreditTransaction(params: {
   latencyMs: number;
   usedVision: boolean;
   toolCallCount: number;
+  toolsUsed?: string[];
   conversationId?: string;
   isImageGeneration?: boolean;
+  transactionType?: TokenTransactionCategory;
 }) {
   return withUidLock(params.uid, async () => {
-    const creditsRequired = calculateCreditsForTurn({
+    const turnBreakdown = computeTurnTokenBreakdown({
       provider: params.provider,
       modelId: params.modelId,
       inputTokens: params.inputTokens,
       outputTokens: params.outputTokens,
+      toolsUsed: params.toolsUsed,
+      usedVision: params.usedVision,
       isImageGeneration: params.isImageGeneration,
     });
 
@@ -461,13 +512,18 @@ export async function settleWalletCreditTransaction(params: {
       inputTokens: params.inputTokens,
       outputTokens: params.outputTokens,
       totalTokens: params.totalTokens,
-      creditsRequired,
+      creditsRequired: turnBreakdown.totalCost,
+      inputTokenCost: turnBreakdown.inputTokenCost,
+      outputTokenCost: turnBreakdown.outputTokenCost,
+      toolCost: turnBreakdown.toolCost,
+      toolsUsed: turnBreakdown.toolsUsed,
       ttftMs: params.ttftMs,
       latencyMs: params.latencyMs,
       usedVision: params.usedVision,
       toolCallCount: params.toolCallCount,
       conversationId: params.conversationId,
       requestId: params.requestId,
+      transactionType: params.transactionType,
     });
 
     if (
@@ -477,12 +533,15 @@ export async function settleWalletCreditTransaction(params: {
       params.uid !== 'anonymous' &&
       !params.uid.startsWith('guest_')
     ) {
-      const committedWallet = await runFirebaseWalletCasUpdate(params.uid, params.idToken, (wallet, now) => {
+      lastRemoteWalletSyncAt.set(params.uid, Date.now());
+      void runFirebaseWalletCasUpdate(params.uid, params.idToken, (wallet, now) => {
         const nextCredits = Math.max(0, wallet.credits - Math.max(0, settled.creditsCharged));
-        const cooldownMs = Math.max(100, wallet.refillCooldownMs || getCreditRefillCooldownMs());
+        const refillTarget = Math.max(1, wallet.refillAmount || getCreditRefillAmount());
+        const ratePerMs = getContinuousRefillRatePerMs(refillTarget);
+        const remainingMs = Math.max(100, Math.ceil((refillTarget - nextCredits) / ratePerMs));
         const nextRefillAt =
-          nextCredits === 0
-            ? (wallet.creditsRefillAt > 0 ? wallet.creditsRefillAt : now + cooldownMs)
+          nextCredits < refillTarget
+            ? now + Math.min(getContinuousFullRecoveryMs(), remainingMs)
             : 0;
         return {
           ...wallet,
@@ -491,11 +550,14 @@ export async function settleWalletCreditTransaction(params: {
           totalTokensUsed: Math.max(wallet.totalTokensUsed + Math.max(0, params.totalTokens), settled.summary.totalTokens || 0),
           totalCreditsSpent: wallet.totalCreditsSpent + Math.max(0, settled.creditsCharged),
         };
-      });
-      if (committedWallet) {
-        applyBucketSnapshotFromRemote(params.uid, { ...committedWallet, email: params.email, isAnonymous: false });
-        settled.summary = getInfraUsageSummary(params.uid, { email: params.email, isAnonymous: false });
-      }
+      })
+        .then((committedWallet) => {
+          if (committedWallet) {
+            lastRemoteWalletSyncAt.set(params.uid, Date.now());
+            applyBucketSnapshotFromRemote(params.uid, { ...committedWallet, email: params.email, isAnonymous: false });
+          }
+        })
+        .catch(() => {});
     }
 
     return settled;
@@ -509,11 +571,15 @@ export async function releaseWalletCreditTransaction(params: {
   isAnonymous?: boolean;
   idToken?: string;
   hadVision?: boolean;
+  requestId?: string;
+  reason?: string;
 }): Promise<AuthoritativeCreditStatus> {
   return withUidLock(params.uid, async () => {
     releaseInferenceQuota(params.reservationId, {
       refundCredit: true,
       hadVision: params.hadVision,
+      requestId: params.requestId,
+      reason: params.reason,
     });
 
     const wallet = getCreditWalletState(params.uid, params.email, params.isAnonymous);
@@ -595,4 +661,4 @@ export async function applyAuthorizedTopupTransaction(params: {
   });
 }
 
-export { buildCreditsExhaustedMessage, formatRefillCountdownHHMMSS };
+export { buildCreditsExhaustedMessage, formatRefillCountdownHHMMSS, getUserTokenTransactions };

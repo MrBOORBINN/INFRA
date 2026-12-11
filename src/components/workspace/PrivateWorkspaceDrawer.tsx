@@ -45,6 +45,7 @@ import { workspaceService } from '../../services/workspaceService';
 import { DeveloperToolsTab } from '../settings/DeveloperToolsTab';
 import { ActivityTimelineTab } from '../settings/ActivityTimelineTab';
 import { auth } from '../../firebase';
+import { getApiUrl } from '../../lib/apiBase';
 
 interface PrivateWorkspaceDrawerProps {
   assistant: PersonalAssistant | null;
@@ -438,7 +439,7 @@ export const PrivateWorkspaceDrawer: React.FC<PrivateWorkspaceDrawerProps> = ({
       const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      const res = await fetch('/api/fetch-url', {
+      const res = await fetch(getApiUrl('/api/fetch-url'), {
         method: 'POST',
         headers,
         body: JSON.stringify({ url: targetUrl }),

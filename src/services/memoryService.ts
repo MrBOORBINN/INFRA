@@ -12,6 +12,7 @@ import {
   updateDoc
 } from 'firebase/firestore';
 import { auth, db } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
 import { Memory, MemoryCategory } from '../types';
 import { 
   isSensitive, 
@@ -214,7 +215,7 @@ export async function runBackgroundMemoryExtraction(
   // 1. Try server extraction pipeline endpoint first
   if (idToken) {
     try {
-      const res = await fetch('/api/memories/extract', {
+      const res = await fetch(getApiUrl('/api/memories/extract'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

@@ -5,6 +5,7 @@
  */
 
 import { auth } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
 import { UserPreferenceProfile } from '../types';
 
 export const DEFAULT_USER_PREFERENCES: UserPreferenceProfile = {
@@ -37,7 +38,7 @@ export class UserPreferenceService {
       const headers: Record<string, string> = {};
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-      const res = await fetch('/api/user/preferences', { headers });
+      const res = await fetch(getApiUrl('/api/user/preferences'), { headers });
       if (res.ok) {
         const data = await res.json();
         if (data.preferences) {
@@ -66,7 +67,7 @@ export class UserPreferenceService {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-      const res = await fetch('/api/user/preferences', {
+      const res = await fetch(getApiUrl('/api/user/preferences'), {
         method: 'POST',
         headers,
         body: JSON.stringify({ preferences: this.currentPreferences })
@@ -88,7 +89,7 @@ export class UserPreferenceService {
       const headers: Record<string, string> = {};
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-      const res = await fetch('/api/user/preferences', { method: 'DELETE', headers });
+      const res = await fetch(getApiUrl('/api/user/preferences'), { method: 'DELETE', headers });
       return res.ok;
     } catch (err) {
       console.warn("[UserPreferenceService] Error resetting preferences:", err);

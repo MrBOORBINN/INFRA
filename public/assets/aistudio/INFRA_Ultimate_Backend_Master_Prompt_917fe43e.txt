@@ -1,0 +1,570 @@
+INFRA — ULTIMATE BACKEND INTELLIGENCE & AUTONOMOUS WORKSPACE UPGRADE
+
+PROJECT: INFRA | ENGINE: INFRA CORE | EDITION: ULTIMATE
+
+============================================================ 0. MASTER
+DIRECTIVE — READ BEFORE EXECUTION
+============================================================
+
+You are working on the existing INFRA application.
+
+Your responsibility is to transform INFRA into a powerful, reliable,
+extensible AI workspace with advanced coding capabilities, intelligent
+tool execution, universal plugin integrations, secure permissions,
+efficient token management and autonomous task execution.
+
+THIS IS AN EXISTING PROJECT UPGRADE.
+
+ABSOLUTE UI LOCK
+
+DO NOT: - Redesign the application. - Change frontend UI layouts. -
+Change colors, fonts, typography or spacing. - Replace existing icons. -
+Modify animations or transitions. - Change navigation or existing
+screens. - Remove existing components. - Replace the existing design
+system. - Introduce unnecessary UI elements.
+
+The existing UI must remain visually identical.
+
+You may modify backend connections, API integrations, state management
+and existing component logic when required to make functionality work.
+Preserve the visual appearance.
+
+Before making changes, inspect the complete source code, project
+architecture, database, APIs, authentication, AI integrations and
+existing features.
+
+Do not rebuild the application from scratch.
+
+============================================================ 1. INFRA
+CORE INTELLIGENCE ENGINE
+============================================================
+
+Create a centralized intelligence architecture called INFRA CORE.
+
+INFRA CORE must coordinate: - AI models. - Coding agents. - Plugins. -
+External APIs. - Internal tools. - User memory. - Context management. -
+Task execution. - Token management. - Permission management. - Error
+recovery.
+
+Build a central orchestration layer that determines how every request
+should be handled.
+
+REQUEST PROCESSING: 1. Understand the actual user intent. 2. Identify
+task complexity. 3. Determine whether external tools are required. 4.
+Check available plugins and permissions. 5. Select the appropriate AI
+model. 6. Retrieve relevant conversation context. 7. Execute the task.
+8. Validate the result. 9. Return the final response.
+
+Avoid unnecessary model calls and redundant processing. Do not use
+predetermined canned responses for normal conversations. INFRA must
+respond naturally and contextually.
+
+============================================================ 2.
+UNIVERSAL PLUGIN ECOSYSTEM
+============================================================
+
+Build a complete plugin infrastructure, not a simple plugin listing
+system.
+
+PLUGIN DISCOVERY: Support: - Internal plugins. - Official
+integrations. - Third-party integrations. - MCP servers. - API-based
+tools. - Custom user-approved integrations.
+
+Implement a plugin registry containing: - Plugin ID. - Plugin name and
+description. - Version and developer information. - Authentication
+method. - Required permissions. - Available tools and supported
+operations. - Connection status. - Compatibility information.
+
+PLUGIN LIFECYCLE: DISCOVER → VALIDATE → INSTALL → AUTHORIZE → CONNECT →
+INITIALIZE → EXECUTE → MONITOR → UPDATE → DISCONNECT.
+
+Every stage must have actual backend functionality.
+
+PLUGIN MANAGEMENT: Users must be able to: - Discover compatible
+plugins. - Install supported plugins. - Connect external accounts. -
+Authorize integrations. - Enable and disable plugins. - Update plugin
+configurations. - View connection status. - Revoke access. - Uninstall
+integrations.
+
+Do not show a plugin as installed unless installation actually
+succeeded.
+
+PLUGIN COMPATIBILITY: Build an adapter architecture so new integrations
+can be added without rewriting INFRA CORE.
+
+Support OAuth 2.0, API keys and supported MCP authentication methods. Do
+not assume every external service supports the same integration
+protocol.
+
+============================================================ 3.
+UNIVERSAL MCP INTEGRATION ENGINE
+============================================================
+
+Implement a dedicated MCP integration layer.
+
+Requirements: - MCP server discovery. - Supported transport handling. -
+Tool discovery. - Tool schema retrieval. - Tool argument validation. -
+Connection initialization. - Authentication handling. - Session
+management. - Connection health monitoring. - Timeout handling. - Error
+recovery. - Server disconnection. - Permission enforcement.
+
+INFRA must dynamically understand tools exposed by connected MCP
+servers.
+
+Do not hardcode a limited list of tools. Validate every tool call
+against its declared schema. Untrusted tool output must never be treated
+as system instructions.
+
+============================================================ 4. ADVANCED
+PERMISSION & INSTALLATION MANAGER
+============================================================
+
+Create a centralized permission engine.
+
+PERMISSION LEVELS: 1. Read access. 2. Write access. 3. File access. 4.
+External account access. 5. Tool execution access. 6. Project
+modification access. 7. Administrative access.
+
+AUTHORIZATION RULES: - Users must explicitly approve external account
+connections. - Request only the minimum permissions required. - Display
+permission requirements before authorization. - Allow permission
+revocation. - Maintain an authorization history. - Prevent unauthorized
+operations. - Require confirmation for sensitive external actions. -
+Prevent plugins from accessing unrelated user data.
+
+SECURE INSTALLATION: Plugin installation must use validated manifests
+and trusted installation sources. Never execute arbitrary downloaded
+code directly on the production server. Use isolated execution
+environments where code execution is supported.
+
+============================================================ 5. INFRA
+TOKEN ECONOMY — 500 TOKEN SYSTEM
+============================================================
+
+Fix the initial token allocation system completely.
+
+INITIAL ALLOCATION: Every eligible new user must receive exactly 500
+initial tokens.
+
+Requirements: - Server-authoritative token allocation. - One-time
+initial grant. - Duplicate grant prevention. - Atomic database
+transactions. - Persistent token balance. - Accurate balance
+synchronization. - Transaction history. - Token deduction validation. -
+Concurrent request protection.
+
+TOKEN TRANSACTION CATEGORIES: - INITIAL_GRANT - CHAT_USAGE -
+CODING_USAGE - TOOL_USAGE - MODEL_USAGE - REFUND - ADMIN_ADJUSTMENT
+
+Each transaction must include: - Transaction ID. - User ID. -
+Transaction type. - Token amount. - Previous balance. - New balance. -
+Timestamp. - Related request ID. - Execution status.
+
+Never trust token balances supplied by the frontend.
+
+TOKEN CALCULATION: Create a centralized usage calculator. Token usage
+should depend on actual resource consumption and configured pricing.
+
+Do not charge users twice for retries or failed requests. Refund
+eligible failed operations. Never silently deduct tokens.
+
+============================================================ 6. ADVANCED
+TOKEN OPTIMIZATION ENGINE
+============================================================
+
+Build a dedicated optimization layer.
+
+Implement: - Dynamic context selection. - Conversation summarization. -
+Relevant memory retrieval. - Duplicate request detection. - Tool-result
+compression. - Prompt optimization. - Model-specific token counting. -
+Response caching where safe. - Unnecessary context removal. - Efficient
+history management. - Request batching where appropriate.
+
+CONTEXT MANAGEMENT: Do not send the entire conversation history to every
+model call. Retrieve only relevant information. Preserve important
+instructions, project requirements and user decisions. Never remove
+context required for correctness.
+
+COST-AWARE ROUTING: Choose models according to task complexity, coding
+requirements, context window, latency, availability and configured token
+cost.
+
+Use smaller models for simple tasks and stronger models for complex
+work. Never sacrifice security or code correctness to reduce token
+consumption.
+
+============================================================ 7. ADVANCED
+CODING INTELLIGENCE ENGINE
+============================================================
+
+Transform INFRA into a capable coding assistant.
+
+PROJECT UNDERSTANDING: Implement: - Complete project scanning. -
+Directory tree analysis. - Source-code inspection. - Dependency
+analysis. - Configuration analysis. - Framework detection. - Programming
+language detection. - Build-system detection. - Error identification. -
+Cross-file dependency tracking.
+
+CODING CAPABILITIES: INFRA should support: - Creating projects. -
+Editing existing projects. - Generating source files. - Modifying
+multiple files. - Debugging. - Refactoring. - Dependency installation. -
+Configuration updates. - API integration. - Database integration. - Test
+generation. - Build troubleshooting. - Documentation generation.
+
+CODING WORKFLOW: 1. Inspect the project. 2. Understand its architecture.
+3. Identify requested modifications. 4. Create an implementation plan.
+5. Identify affected files. 6. Apply controlled changes. 7. Install
+required dependencies through authorized mechanisms. 8. Execute tests.
+9. Inspect errors. 10. Repair failures. 11. Re-run tests. 12. Verify the
+final result.
+
+CODING QUALITY: - Avoid incomplete placeholder implementations. - Avoid
+unnecessary file replacements. - Preserve existing functionality. -
+Respect existing coding conventions. - Prevent accidental deletion. -
+Validate imports and dependencies. - Check for broken references. -
+Verify configuration compatibility.
+
+INFRA must distinguish between code that was generated and code that was
+actually executed successfully.
+
+============================================================ 8.
+MULTI-AGENT ORCHESTRATION
+============================================================
+
+Implement specialized internal agents.
+
+PLANNER AGENT: Breaks complex requests into executable tasks.
+
+CODING AGENT: Writes and modifies source code.
+
+DEBUGGING AGENT: Analyzes errors and proposes fixes.
+
+RESEARCH AGENT: Collects relevant information using permitted sources.
+
+TOOL AGENT: Selects and executes authorized tools.
+
+REVIEW AGENT: Reviews code changes and detects potential problems.
+
+TESTING AGENT: Runs available tests and verifies results.
+
+SECURITY AGENT: Checks permission boundaries and risky operations.
+
+COORDINATION: - Agents must share relevant task context. - Avoid
+unnecessary repeated model calls. - Assign clear responsibilities. -
+Track task completion. - Handle agent failures. - Prevent conflicting
+file modifications. - Validate final outputs.
+
+Do not create agents that merely simulate work. Each agent must have a
+defined function and actual execution capability.
+
+============================================================ 9.
+MULTI-MODEL AI ROUTER
+============================================================
+
+Create a central model-provider architecture.
+
+Support multiple compatible AI providers through adapters.
+
+Requirements: - Provider registration. - Model discovery where
+supported. - Model capability metadata. - Model availability
+monitoring. - API request normalization. - Streaming support. -
+Context-window handling. - Error handling. - Automatic fallback. -
+Provider-specific configuration.
+
+INTELLIGENT MODEL SELECTION: - Simple conversation: fast model. -
+Complex reasoning: advanced reasoning model. - Programming:
+coding-capable model. - Large project analysis: suitable long-context
+model. - Tool execution: model with compatible tool-calling support.
+
+Keep provider credentials exclusively on the server. Never expose secret
+keys in browser code, mobile applications, public repositories or logs.
+
+============================================================ 10.
+ADVANCED TOOL EXECUTION ENGINE
+============================================================
+
+Create a central execution service.
+
+Capabilities: - Dynamic tool discovery. - Schema validation. -
+Permission checks. - Sequential execution. - Safe parallel execution. -
+Execution tracking. - Timeout handling. - Retry policies. - Result
+validation. - Error reporting. - Audit logging.
+
+Every tool execution must have a unique request ID.
+
+Prevent duplicate execution of non-idempotent actions. Require
+confirmation before sensitive operations.
+
+============================================================ 11. INFRA
+MEMORY & CONTEXT ENGINE
+============================================================
+
+Build a reliable memory architecture.
+
+Separate: - Current conversation context. - Persistent user
+preferences. - Project-specific memory. - Task history. - Tool execution
+history.
+
+Implement: - Relevant memory retrieval. - Context summarization. -
+Memory updates. - User-controlled memory deletion. - Memory conflict
+resolution. - Project context isolation.
+
+Never expose one user’s private information to another user.
+
+============================================================ 12. FILE &
+PROJECT WORKSPACE ENGINE
+============================================================
+
+Build a backend workspace for authorized file operations.
+
+Support: - File inspection. - Directory scanning. - File creation. -
+File modification. - File deletion with safeguards. - File comparison. -
+Project packaging. - Archive inspection. - Project backups. - Version
+tracking.
+
+FILE SAFETY: - Validate file paths. - Prevent directory traversal. -
+Restrict access to authorized workspace directories. - Prevent
+unauthorized file access. - Preserve original files before destructive
+operations. - Track modifications.
+
+============================================================ 13.
+SANDBOXED EXECUTION ENVIRONMENT
+============================================================
+
+Build an isolated execution environment for supported coding tasks.
+
+Requirements: - Per-task isolation. - Resource limits. - Execution time
+limits. - Network access restrictions. - Filesystem restrictions. -
+Dependency validation. - Process termination. - Execution logs. -
+Cleanup after completion.
+
+Never execute untrusted code directly inside the main application
+server. Do not grant unrestricted host access.
+
+============================================================ 14.
+DATABASE & BACKEND ARCHITECTURE
+============================================================
+
+Inspect the existing database before implementing changes. Preserve
+existing user data.
+
+Create or improve these logical collections/tables: - users -
+user_profiles - token_balances - token_transactions - plugin_registry -
+plugin_installations - plugin_connections - plugin_permissions -
+model_registry - provider_configurations - conversations -
+conversation_messages - user_memory - project_workspaces -
+task_executions - tool_executions - audit_logs - system_settings
+
+Implement: - Proper indexes. - Database validation. - Atomic
+operations. - Data consistency. - Ownership checks. - Migration
+support. - Backup procedures.
+
+Adapt names and schemas to the existing database technology instead of
+blindly replacing it.
+
+============================================================ 15.
+AUTHENTICATION & USER ISOLATION
+============================================================
+
+Strengthen the existing authentication system.
+
+-   Secure session handling.
+-   Server-side identity verification.
+-   User ownership validation.
+-   Access-token expiration.
+-   Refresh-token handling where supported.
+-   Account-level authorization.
+-   Secure password handling.
+-   Rate limiting.
+-   Session revocation.
+
+Never trust a user ID supplied by an unauthenticated client.
+
+============================================================ 16. API
+GATEWAY ============================================================
+
+Create a consistent internal API layer.
+
+Organize endpoints by functionality: - Authentication. - Tokens. -
+Plugins. - Permissions. - Models. - Conversations. - Memory. - Coding. -
+Workspace. - Tool execution. - Monitoring.
+
+Every endpoint must include appropriate authentication, validation,
+authorization and error handling.
+
+Use consistent response formats and meaningful HTTP status codes.
+Document APIs and maintain version compatibility.
+
+============================================================ 17.
+RELIABILITY & ERROR RECOVERY
+============================================================
+
+Implement: - Centralized error handling. - Structured logs. - Request
+tracing. - Retry policies. - Exponential backoff. - Timeout
+management. - Provider fallback. - Plugin health checks. - Database
+failure handling. - Idempotency protection. - Graceful degradation.
+
+Do not endlessly retry failed operations. Do not hide backend errors
+behind fake success responses.
+
+============================================================ 18.
+SECURITY ARCHITECTURE
+============================================================
+
+Implement defense in depth.
+
+Include: - Secret management. - Encryption in transit. - Encryption at
+rest where supported. - Secure credential storage. - Input validation. -
+Output validation. - Rate limiting. - Permission isolation. - Secure
+plugin execution. - Audit trails. - Dependency vulnerability checks. -
+Prompt injection defenses. - Untrusted tool-output isolation.
+
+Do not expose internal console links, administrative endpoints, secret
+configuration or private credentials to ordinary users.
+
+============================================================ 19.
+PERFORMANCE OPTIMIZATION
+============================================================
+
+Optimize backend performance.
+
+-   Reduce unnecessary API requests.
+-   Use efficient database queries.
+-   Cache reusable safe results.
+-   Avoid duplicate computations.
+-   Implement connection pooling where appropriate.
+-   Support streaming responses.
+-   Use background jobs for long-running tasks.
+-   Avoid blocking the main request cycle.
+-   Monitor memory and CPU consumption.
+
+Do not introduce unnecessary infrastructure or expensive services.
+Prefer the existing hosting and backend architecture when suitable.
+
+============================================================ 20.
+OBSERVABILITY & ADMINISTRATION
+============================================================
+
+Create internal monitoring capabilities.
+
+Track: - Request latency. - Model availability. - Plugin connection
+health. - Tool execution failures. - Token consumption. - API errors. -
+Database performance. - Background job status. - Coding task success
+rates.
+
+Protect monitoring data and administrative operations with proper access
+controls.
+
+============================================================ 21.
+AUTOMATED TESTING SYSTEM
+============================================================
+
+Create automated tests for every critical subsystem.
+
+TOKEN TESTS: - New user receives exactly 500 tokens. - Existing user
+does not receive duplicate initial grants. - Concurrent deductions
+remain accurate. - Failed eligible operations are refunded correctly.
+
+PLUGIN TESTS: - Discovery works. - Installation validation works. -
+Authorization works. - Connection status is accurate. - Revocation
+works. - Invalid manifests are rejected.
+
+CODING TESTS: - Project scanning works. - Multi-file changes work. -
+Dependencies are validated. - Build errors are detected. - Tests execute
+successfully.
+
+SECURITY TESTS: - Unauthorized access is rejected. - Cross-user data
+access is prevented. - Secrets are not exposed. - Invalid tool calls are
+rejected. - Sandbox restrictions are enforced.
+
+REGRESSION TESTS: - Existing authentication still works. - Existing
+conversations still work. - Existing UI remains visually unchanged. -
+Existing features continue working.
+
+============================================================ 22.
+DEPLOYMENT & MIGRATION
+============================================================
+
+Before deployment:
+
+1.  Inspect the current hosting architecture.
+2.  Identify environment variables.
+3.  Check database compatibility.
+4.  Create safe migrations.
+5.  Preserve existing data.
+6.  Validate production secrets.
+7.  Run automated tests.
+8.  Run build verification.
+9.  Check backend endpoints.
+10. Verify deployment health.
+
+Never overwrite production data without a verified backup. Never commit
+secrets to GitHub. Keep development and production configurations
+separate.
+
+============================================================ 23. FINAL
+ACCEPTANCE CRITERIA
+============================================================
+
+The upgrade is complete only when:
+
+-   INFRA CORE actually coordinates its systems.
+-   Plugin discovery and supported installation work.
+-   External integrations can be authorized.
+-   MCP-compatible integrations work where supported.
+-   Permissions are enforced server-side.
+-   Every eligible new user receives 500 tokens.
+-   Token accounting is accurate.
+-   Token optimization is implemented.
+-   Coding operations work on real project files.
+-   Multi-agent execution performs actual tasks.
+-   Model routing and fallback work.
+-   Tool execution is validated.
+-   Memory retrieval respects user boundaries.
+-   Sandboxed execution is functional.
+-   Existing user data remains intact.
+-   Security tests pass.
+-   Existing UI appearance is unchanged.
+-   Production build succeeds.
+
+============================================================ 24.
+EXECUTION RULES
+============================================================
+
+Follow these rules throughout development:
+
+1.  Inspect before modifying.
+2.  Understand existing architecture.
+3.  Reuse working components.
+4.  Do not create duplicate backend systems.
+5.  Do not replace working integrations without a reason.
+6.  Implement real functionality.
+7.  Test each subsystem independently.
+8.  Fix errors before proceeding.
+9.  Preserve existing user data.
+10. Never fake successful operations.
+11. Never expose private credentials.
+12. Never bypass user permissions.
+13. Never modify the UI design.
+14. Document important architectural changes.
+15. Report incomplete functionality honestly.
+
+============================================================ FINAL
+MISSION ============================================================
+
+Transform the existing INFRA application into a powerful, modular,
+secure and intelligent AI workspace.
+
+The objective is not to make INFRA look different.
+
+The objective is to make its existing systems significantly more
+capable.
+
+Prioritize actual backend functionality, intelligent automation,
+reliable integrations, efficient token usage and advanced coding
+intelligence.
+
+START BY AUDITING THE COMPLETE EXISTING PROJECT.
+
+THEN IMPLEMENT, TEST, VERIFY AND REPORT THE RESULTS.
+
+DO NOT STOP AFTER WRITING A PLAN OR GENERATING PLACEHOLDER CODE.

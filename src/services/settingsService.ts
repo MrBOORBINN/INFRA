@@ -18,7 +18,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   premium: {
     plan: 'free',
     status: 'active',
-    credits: 70,
+    credits: 500,
   },
   personalization: {
     aiStyle: 'balanced',
@@ -30,7 +30,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
     codeFirst: false,
     provider: 'auto',
     allowFallback: true,
-    defaultModel: 'volt',
+    defaultModel: 'atom',
   },
   memory: {
     enabled: true,
@@ -81,17 +81,40 @@ export const DEFAULT_SETTINGS: UserSettings = {
     safeSearch: true,
     promptInjectionShield: true,
   },
+  location: {
+    enabled: false,
+    shareWithAssistant: false,
+    city: '',
+    region: '',
+    country: '',
+    permissionStatus: 'prompt',
+  },
 };
 
 const STORAGE_KEY = 'infra_user_settings_v2';
 const LEGACY_STORAGE_KEY = 'infbott_user_settings_v2';
+
+function normalizeDefaultModel(val: any): 'atom' | 'volt' | 'core' | 'code' | 'vision' | 'research' {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'volt' || s === 'fast' || s === 'flash') return 'volt';
+  if (s === 'core') return 'core';
+  if (s === 'code') return 'code';
+  if (s === 'vision') return 'vision';
+  if (s === 'research') return 'research';
+  if (s === 'atom' || s === 'pro') return 'atom';
+  return 'atom';
+}
 
 export function getLocalSettings(): UserSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw);
-    const mergedPersonalization = { ...DEFAULT_SETTINGS.personalization, ...(parsed.personalization || {}) };
+    const mergedPersonalization = {
+      ...DEFAULT_SETTINGS.personalization,
+      ...(parsed.personalization || {}),
+      defaultModel: normalizeDefaultModel(parsed.personalization?.defaultModel),
+    };
     if (!parsed.personalization?.emojiFrequency && parsed.personalization?.enableEmoji === false) {
       mergedPersonalization.emojiFrequency = 'none';
     }
@@ -110,6 +133,7 @@ export function getLocalSettings(): UserSettings {
       notifications: { ...DEFAULT_SETTINGS.notifications, ...(parsed.notifications || {}) },
       voice: { ...DEFAULT_SETTINGS.voice, ...(parsed.voice || {}) },
       safety: { ...DEFAULT_SETTINGS.safety, ...(parsed.safety || {}) },
+      location: { ...DEFAULT_SETTINGS.location!, ...(parsed.location || {}) },
     };
   } catch (e) {
     console.warn('Failed to parse local settings, returning default:', e);
@@ -142,9 +166,17 @@ export async function syncSettingsWithFirestore(userId: string, current: UserSet
       const data = snap.data();
       const firestoreSettings = data.settings;
       if (firestoreSettings) {
+        const mergedPersonalization = {
+          ...current.personalization,
+          ...(firestoreSettings.personalization || {}),
+          defaultModel: normalizeDefaultModel(
+            firestoreSettings.personalization?.defaultModel ?? current.personalization.defaultModel
+          ),
+        };
         const merged: UserSettings = {
           ...current,
           ...firestoreSettings,
+          personalization: mergedPersonalization,
           account: {
             ...current.account,
             displayName: data.displayName || current.account.displayName,

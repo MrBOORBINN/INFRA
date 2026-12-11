@@ -1,23 +1,81 @@
-import React, { useRef, useEffect } from 'react';
+import React, { useRef, useEffect, useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { 
-  Upload, 
-  ArrowUp, 
-  X, 
-  FileText, 
-  Search, 
+import {
+  Plus,
+  ArrowUp,
+  X,
+  FileText,
+  Search,
   Mic,
   Image as ImageIcon,
   Check,
   RefreshCw,
   FileCode,
-  Square
+  Square,
+  Camera,
+  Puzzle,
+  Sparkles,
+  Bot,
+  AtSign,
 } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { Attachment, ComposerMode, ProviderId, ProviderPreference } from '../types';
+import { Attachment, ComposerMode } from '../types';
 import { processUploadedFile } from '../utils/fileProcessor';
 import { infCloudService } from '../services/infCloudService';
 import VoiceInputButton from './chat/VoiceInputButton';
+import { InfraIcon, InfraIconName } from './icons/InfraIconSystem';
+
+export interface AtCommandDefinition {
+  id: 'thinking' | 'deep_research' | 'study' | 'github' | 'infra';
+  tag: string;
+  label: string;
+  description: string;
+  icon: InfraIconName;
+  mode: ComposerMode;
+}
+
+export const AT_COMMAND_ITEMS: AtCommandDefinition[] = [
+  {
+    id: 'thinking',
+    tag: '@thinking',
+    label: 'Thinking',
+    description: 'Deep step-by-step reasoning',
+    icon: 'thinking',
+    mode: 'reasoning',
+  },
+  {
+    id: 'deep_research',
+    tag: '@research',
+    label: 'Deep Research',
+    description: 'Live web search & multi-source synthesis',
+    icon: 'deep_research',
+    mode: 'deep_research',
+  },
+  {
+    id: 'study',
+    tag: '@study',
+    label: 'Study',
+    description: 'Guided tutoring, analogies & active recall',
+    icon: 'study',
+    mode: 'study',
+  },
+  {
+    id: 'github',
+    tag: '@github',
+    label: 'GitHub',
+    description: 'Inspect repositories, files & pull requests',
+    icon: 'github',
+    mode: 'github',
+  },
+  {
+    id: 'infra',
+    tag: '@infra',
+    label: 'INFRA',
+    description: 'Unified INFRA workspace assistant',
+    icon: 'infra',
+    mode: 'standard',
+  },
+];
 
 interface InputBarProps {
   input: string;
@@ -28,28 +86,21 @@ interface InputBarProps {
   setAttachments: React.Dispatch<React.SetStateAction<Attachment[]>>;
   isToolsMenuOpen: boolean;
   setIsToolsMenuOpen: (open: boolean) => void;
-  isPlusMenuOpen: boolean;
-  setIsPlusMenuOpen: (open: boolean) => void;
   isSearchEnabled?: boolean;
   setIsSearchEnabled?: (enabled: boolean) => void;
-  isLibrarySearchEnabled?: boolean;
-  setIsLibrarySearchEnabled?: (enabled: boolean) => void;
+  thinkHarder: boolean;
+  setThinkHarder: (val: boolean) => void;
   composerMode?: ComposerMode;
   setComposerMode?: (mode: ComposerMode) => void;
+  onOpenCamera: () => void;
+  onOpenPlugins: () => void;
   enterSendsMessage?: boolean;
-  isVoiceEnabled: boolean;
-  setIsVoiceEnabled: (enabled: boolean) => void;
-  setIsNotebookOpen: (open: boolean) => void;
-  handleAction: (action: string) => void;
-  handleSummarizeChat: () => void;
-  setIsFeedbackModalOpen: (open: boolean) => void;
   currentSessionId?: string | null;
   onOpenLiveVoice?: () => void;
   onStop?: () => void;
   onError?: (message: string) => void;
-  providerPreference?: ProviderPreference;
-  setProviderPreference?: (p: ProviderPreference) => void;
-  suggestedProvider?: ProviderId | null;
+  activeBot?: { id: string; name: string; accentHex: string } | null;
+  onResetBot?: () => void;
 }
 
 const InputBar: React.FC<InputBarProps> = ({
@@ -61,36 +112,81 @@ const InputBar: React.FC<InputBarProps> = ({
   setAttachments,
   isToolsMenuOpen,
   setIsToolsMenuOpen,
-  isPlusMenuOpen,
-  setIsPlusMenuOpen,
   isSearchEnabled = true,
   setIsSearchEnabled,
-  isLibrarySearchEnabled,
-  setIsLibrarySearchEnabled,
-  composerMode,
+  thinkHarder,
+  setThinkHarder,
+  composerMode = 'standard',
   setComposerMode,
+  onOpenCamera,
+  onOpenPlugins,
   enterSendsMessage = true,
-  isVoiceEnabled,
-  setIsVoiceEnabled,
-  setIsNotebookOpen,
-  handleAction,
-  handleSummarizeChat,
-  setIsFeedbackModalOpen,
   currentSessionId,
   onOpenLiveVoice,
   onStop,
   onError,
-  providerPreference = 'auto',
-  setProviderPreference,
-  suggestedProvider = null,
+  activeBot,
+  onResetBot,
 }) => {
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const photosInputRef = useRef<HTMLInputElement>(null);
+  const filesInputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const replaceIndexRef = useRef<number | null>(null);
+  const [isAtMenuPinnedOpen, setIsAtMenuPinnedOpen] = useState(false);
+  const [atSelectedIndex, setAtSelectedIndex] = useState(0);
 
-  // Restore draft when session changes
+  const atTokenMatch = useMemo(() => /(?:^|\s)@([a-z0-9_-]*)$/i.exec(input), [input]);
+  const isAtMenuOpen = isAtMenuPinnedOpen || Boolean(atTokenMatch);
+  const filteredAtCommands = useMemo(() => {
+    const q = (atTokenMatch?.[1] || '').toLowerCase();
+    if (!q) return AT_COMMAND_ITEMS;
+    const matches = AT_COMMAND_ITEMS.filter(
+      (cmd) =>
+        cmd.label.toLowerCase().includes(q) ||
+        cmd.tag.toLowerCase().includes(q) ||
+        cmd.id.toLowerCase().includes(q)
+    );
+    return matches.length > 0 ? matches : AT_COMMAND_ITEMS;
+  }, [atTokenMatch]);
+
+  useEffect(() => {
+    setAtSelectedIndex(0);
+  }, [atTokenMatch?.[1], isAtMenuOpen]);
+
+  const activeAtCommand = useMemo(
+    () => AT_COMMAND_ITEMS.find((cmd) => cmd.mode === composerMode && cmd.id !== 'infra') || null,
+    [composerMode]
+  );
+
+  const handleSelectAtCommand = (cmd: AtCommandDefinition) => {
+    if (atTokenMatch) {
+      const stripped = input.replace(/(?:^|\s)@[a-z0-9_-]*$/i, (full) =>
+        full.startsWith(' ') ? ' ' : ''
+      );
+      setInput(stripped.trimStart());
+    }
+    setIsAtMenuPinnedOpen(false);
+    setIsToolsMenuOpen(false);
+    setComposerMode?.(cmd.mode);
+
+    if (cmd.id === 'thinking') {
+      setThinkHarder(true);
+    } else if (cmd.id === 'deep_research') {
+      setThinkHarder(false);
+      setIsSearchEnabled?.(true);
+    } else if (cmd.id === 'infra') {
+      setThinkHarder(false);
+    } else {
+      setThinkHarder(false);
+    }
+    setTimeout(() => inputRef.current?.focus(), 20);
+  };
+
   useEffect(() => {
     const sessionIdKey = currentSessionId || 'general';
-    const savedDraft = localStorage.getItem(`infra_draft_${sessionIdKey}`) || localStorage.getItem(`infbott_draft_${sessionIdKey}`);
+    const savedDraft =
+      localStorage.getItem(`infra_draft_${sessionIdKey}`) ||
+      localStorage.getItem(`infbott_draft_${sessionIdKey}`);
     if (savedDraft !== null && savedDraft !== undefined) {
       setInput(savedDraft);
     } else {
@@ -98,27 +194,27 @@ const InputBar: React.FC<InputBarProps> = ({
     }
   }, [currentSessionId, setInput]);
 
-  // Save draft when input changes
   useEffect(() => {
     const sessionIdKey = currentSessionId || 'general';
     try {
       localStorage.setItem(`infra_draft_${sessionIdKey}`, input);
-    } catch (e) {}
+    } catch {}
   }, [input, currentSessionId]);
 
-  const onFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+  const handleSelectedFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
 
     if (replaceIndexRef.current !== null) {
-      const file = files[0];
+      const file = fileList[0];
       const result = await processUploadedFile(file);
       if (result.error) {
         onError?.(result.error);
       } else if (result.attachment) {
         const replaceIdx = replaceIndexRef.current;
         try {
-          const uploadRec = await infCloudService.enqueueUpload(file, { sessionId: currentSessionId || undefined });
+          const uploadRec = await infCloudService.enqueueUpload(file, {
+            sessionId: currentSessionId || undefined,
+          });
           const enriched: Attachment = {
             ...result.attachment,
             cloudFileId: uploadRec.id,
@@ -126,20 +222,22 @@ const InputBar: React.FC<InputBarProps> = ({
             downloadUrl: uploadRec.downloadUrl,
             sizeBytes: file.size,
           };
-          setAttachments(prev => prev.map((a, i) => i === replaceIdx ? enriched : a));
+          setAttachments((prev) => prev.map((a, i) => (i === replaceIdx ? enriched : a)));
         } catch (uploadErr: any) {
           onError?.(uploadErr?.message || `Failed to queue "${file.name}" for Private Cloud.`);
         }
       }
       replaceIndexRef.current = null;
     } else {
-      for (const file of Array.from(files)) {
+      for (const file of Array.from(fileList)) {
         const result = await processUploadedFile(file);
         if (result.error) {
           onError?.(result.error);
         } else if (result.attachment) {
           try {
-            const uploadRec = await infCloudService.enqueueUpload(file, { sessionId: currentSessionId || undefined });
+            const uploadRec = await infCloudService.enqueueUpload(file, {
+              sessionId: currentSessionId || undefined,
+            });
             const enriched: Attachment = {
               ...result.attachment,
               cloudFileId: uploadRec.id,
@@ -147,7 +245,7 @@ const InputBar: React.FC<InputBarProps> = ({
               downloadUrl: uploadRec.downloadUrl,
               sizeBytes: file.size,
             };
-            setAttachments(prev => [...prev, enriched]);
+            setAttachments((prev) => [...prev, enriched]);
           } catch (uploadErr: any) {
             onError?.(uploadErr?.message || `Failed to queue "${file.name}" for Private Cloud.`);
           }
@@ -155,101 +253,150 @@ const InputBar: React.FC<InputBarProps> = ({
       }
     }
 
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
-    }
+    if (photosInputRef.current) photosInputRef.current.value = '';
+    if (filesInputRef.current) filesInputRef.current.value = '';
   };
 
   const removeAttachment = (index: number) => {
-    setAttachments(prev => prev.filter((_, i) => i !== index));
+    setAttachments((prev) => prev.filter((_, i) => i !== index));
   };
 
   const handleReplaceImage = (index: number) => {
     replaceIndexRef.current = index;
-    fileInputRef.current?.click();
+    photosInputRef.current?.click();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isAtMenuOpen && filteredAtCommands.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setAtSelectedIndex((prev) => (prev + 1) % filteredAtCommands.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setAtSelectedIndex((prev) => (prev - 1 + filteredAtCommands.length) % filteredAtCommands.length);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setIsAtMenuPinnedOpen(false);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && atTokenMatch)) {
+        e.preventDefault();
+        const chosen = filteredAtCommands[atSelectedIndex] || filteredAtCommands[0];
+        if (chosen) handleSelectAtCommand(chosen);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey && enterSendsMessage) {
       e.preventDefault();
       handleSend();
     }
   };
 
-  const codingHintActive =
-    providerPreference !== 'codex' &&
-    (suggestedProvider === 'codex' ||
-      /\b(code|debug|refactor|typescript|javascript|python|react|api|build|compile|fix error|function|class|sql|test)\b/i.test(
-        input
-      ));
-
-  const providerOptions: Array<{ id: ProviderPreference; label: string }> = [
-    { id: 'auto', label: 'Auto' },
-    { id: 'claude', label: 'Claude' },
-    { id: 'chatgpt', label: 'ChatGPT' },
-    { id: 'gemini', label: 'Gemini' },
-    { id: 'codex', label: 'Codex' },
-  ];
-
   return (
-    <div className="p-3 sm:p-4 bg-gradient-to-t from-[#000000] via-[#000000]/95 to-transparent">
-      <div className="max-w-3xl mx-auto">
-        {setProviderPreference && (
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-2 px-1">
-            <div className="inline-flex items-center gap-1 rounded-xl bg-[#141416] border border-[#26262a] p-1">
-              {providerOptions.map((opt) => {
-                const active = providerPreference === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    disabled={isLoading}
-                    onClick={() => setProviderPreference(opt.id)}
-                    className={cn(
-                      'min-h-[30px] px-2.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50',
-                      active
-                        ? 'bg-white text-black'
-                        : 'text-zinc-400 hover:text-white'
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
+    <div className="p-3 sm:p-4 bg-gradient-to-t from-[#000000] via-[#000000]/95 to-transparent relative">
+      {/* Hidden Pickers for Photos & Files */}
+      <input
+        type="file"
+        ref={photosInputRef}
+        onChange={(e) => handleSelectedFiles(e.target.files)}
+        multiple
+        accept="image/*"
+        className="hidden"
+      />
+      <input
+        type="file"
+        ref={filesInputRef}
+        onChange={(e) => handleSelectedFiles(e.target.files)}
+        multiple
+        accept="application/pdf,.doc,.docx,.zip,.rar,.txt,.csv,.json,.js,.ts,.tsx,.jsx,.py,.html,.css,.sql,.sh,.md,.yaml,.yml,video/*,audio/*"
+        className="hidden"
+      />
 
-            {codingHintActive && (
-              <button
-                type="button"
-                onClick={() => setProviderPreference('codex')}
-                className="min-h-[30px] px-2.5 rounded-lg bg-[#141416] border border-emerald-500/30 text-[11px] text-emerald-300 hover:bg-emerald-500/10 transition-colors cursor-pointer"
-              >
-                Coding detected · Switch to Codex
-              </button>
-            )}
-          </div>
-        )}
+      <div className="max-w-3xl mx-auto">
+        {/* Active Command / Think Harder / Specialist Bot Indicators */}
+        <AnimatePresence>
+          {(thinkHarder || activeAtCommand || (activeBot && activeBot.id !== 'infra-assistant')) && (
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 6 }}
+              className="flex flex-wrap items-center justify-start gap-2 mb-2 px-1"
+            >
+              {activeBot && activeBot.id !== 'infra-assistant' && (
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-xl bg-[#141418] border border-white/15 text-xs font-medium text-white">
+                  <Bot size={13} style={{ color: activeBot.accentHex }} />
+                  <span>{activeBot.name}</span>
+                  {onResetBot && (
+                    <button
+                      type="button"
+                      onClick={onResetBot}
+                      className="p-0.5 rounded hover:bg-white/10 text-[#9a9aa2] hover:text-white cursor-pointer"
+                      aria-label="Reset to default assistant"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              )}
+              {activeAtCommand && (
+                <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-xl bg-[#141418] border border-white/15 text-xs font-semibold text-white">
+                  <InfraIcon name={activeAtCommand.icon} size="xs" />
+                  <span>{activeAtCommand.label}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setComposerMode?.('standard');
+                      if (activeAtCommand.id === 'thinking') setThinkHarder(false);
+                    }}
+                    className="p-0.5 rounded hover:bg-white/10 text-[#9a9aa2] hover:text-white cursor-pointer"
+                    aria-label={`Disable ${activeAtCommand.label} mode`}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
+              {thinkHarder && (!activeAtCommand || activeAtCommand.id !== 'thinking') && (
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-xl bg-[#8b5cf6]/15 border border-[#8b5cf6]/35 text-xs font-semibold text-purple-200">
+                  <Sparkles size={13} className="text-[#8b5cf6]" />
+                  <span>Think Harder Active</span>
+                  <button
+                    type="button"
+                    onClick={() => setThinkHarder(false)}
+                    className="p-0.5 rounded hover:bg-white/10 text-purple-300 hover:text-white cursor-pointer"
+                    aria-label="Turn off Think Harder"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* Attachment preview cards */}
         <AnimatePresence>
           {attachments.length > 0 && (
-            <motion.div 
+            <motion.div
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 10 }}
-              className="flex flex-wrap gap-2.5 mb-2.5 p-2 bg-[#1A1A1A] rounded-2xl border border-[#414141] backdrop-blur-md"
+              className="flex flex-wrap gap-2.5 mb-2.5 p-2 bg-[#141416] rounded-2xl border border-white/10 backdrop-blur-md"
             >
               {attachments.map((att, idx) => (
-                <div 
+                <div
                   key={`att-${idx}-${att.name}`}
-                  className="relative group bg-[#2C2C2C] rounded-xl overflow-hidden border border-[#414141] flex items-center p-1.5 gap-2 shadow-md"
+                  className="relative group bg-[#1e1e22] rounded-xl overflow-hidden border border-white/10 flex items-center p-1.5 gap-2 shadow-md"
                 >
-                  {/* Rich Image Thumbnail */}
                   {att.type === 'image' && att.data ? (
-                    <div className="relative w-12 h-12 rounded-lg overflow-hidden bg-black/60 shrink-0 border border-[#414141]">
-                      <img 
-                        src={att.data} 
-                        alt={att.name || "Uploaded image"} 
-                        className="w-full h-full object-cover" 
+                    <div className="relative w-12 h-12 rounded-lg overflow-hidden bg-black/60 shrink-0 border border-white/10">
+                      <img
+                        src={att.data}
+                        alt={att.name || 'Uploaded image'}
+                        className="w-full h-full object-cover"
                       />
                     </div>
                   ) : att.name.endsWith('.pdf') ? (
@@ -269,20 +416,21 @@ const InputBar: React.FC<InputBarProps> = ({
                     </div>
                   </div>
 
-                  {/* Actions: Replace & Remove */}
-                  <div className="flex items-center gap-1 pl-1 border-l border-[#414141]">
+                  <div className="flex items-center gap-1 pl-1 border-l border-white/10">
                     {att.type === 'image' && (
-                      <button 
+                      <button
+                        type="button"
                         onClick={() => handleReplaceImage(idx)}
-                        className="p-1 rounded-md hover:bg-[#383838] text-[#A0A0A0] hover:text-white transition-colors"
+                        className="p-1.5 rounded-md hover:bg-[#383838] text-[#A0A0A0] hover:text-white transition-colors cursor-pointer"
                         title="Replace image"
                       >
-                        <RefreshCw size={11} />
+                        <RefreshCw size={12} />
                       </button>
                     )}
-                    <button 
+                    <button
+                      type="button"
                       onClick={() => removeAttachment(idx)}
-                      className="p-1 rounded-md hover:bg-red-500/20 text-[#A0A0A0] hover:text-red-400 transition-colors"
+                      className="p-1.5 rounded-md hover:bg-red-500/20 text-[#A0A0A0] hover:text-red-400 transition-colors cursor-pointer"
                       title="Remove attachment"
                     >
                       <X size={12} />
@@ -294,30 +442,225 @@ const InputBar: React.FC<InputBarProps> = ({
           )}
         </AnimatePresence>
 
-        {/* Input Card — Comfortable Android dp & ChatGPT-like sizing */}
-        <div className="min-h-[64px] sm:min-h-[72px] bg-[#141416] rounded-[32px] px-3 sm:px-4 py-2 flex items-center gap-2 sm:gap-2.5 shadow-2xl border border-[#383838] relative">
-          {/* Add / Attachment Button (48dp Touch Target) */}
+        {/* Input Card + Animated 5-Tool Menu & @ Command Menu */}
+        <div className="min-h-[64px] sm:min-h-[70px] bg-[#141416] rounded-[32px] px-3 sm:px-4 py-2 flex items-center gap-2 sm:gap-2.5 shadow-2xl border border-[#2c2c32] relative">
+          {/* Interactive @ Command Popup */}
+          <AnimatePresence>
+            {isAtMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setIsAtMenuPinnedOpen(false)}
+                />
+                <motion.div
+                  initial={{ opacity: 0, y: 10, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 10, scale: 0.97 }}
+                  transition={{ duration: 0.14 }}
+                  role="listbox"
+                  aria-label="INFRA @ Command Menu"
+                  className="absolute bottom-full left-0 sm:left-3 mb-3 w-[min(92vw,340px)] p-2 rounded-2xl bg-[#141416]/98 backdrop-blur-2xl border border-white/15 shadow-2xl z-50 space-y-1"
+                >
+                  <div className="px-2.5 py-1 flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#8e918f]">
+                      @ Commands
+                    </span>
+                    <span className="text-[10px] font-mono text-[#71717a]">Tap or Enter</span>
+                  </div>
+                  {filteredAtCommands.map((cmd, idx) => {
+                    const isActiveMode =
+                      (cmd.id === 'infra' && composerMode === 'standard' && !thinkHarder) ||
+                      (cmd.id !== 'infra' && composerMode === cmd.mode);
+                    const isHighlighted = idx === atSelectedIndex;
+                    return (
+                      <button
+                        key={cmd.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isActiveMode}
+                        onClick={() => handleSelectAtCommand(cmd)}
+                        onMouseEnter={() => setAtSelectedIndex(idx)}
+                        className={cn(
+                          'w-full min-h-[46px] flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl text-left transition-colors cursor-pointer',
+                          isActiveMode
+                            ? 'bg-[#4285f4]/15 border border-[#4285f4]/35'
+                            : isHighlighted
+                            ? 'bg-white/10'
+                            : 'hover:bg-white/10'
+                        )}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <InfraIcon name={cmd.icon} size="sm" />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-semibold text-white">{cmd.label}</span>
+                              <span className="text-[10px] font-mono text-[#8e918f]">{cmd.tag}</span>
+                            </div>
+                            <div className="text-[11px] text-[#8e918f] truncate">{cmd.description}</div>
+                          </div>
+                        </div>
+                        {isActiveMode && <Check size={14} className="text-[#4285f4] shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </motion.div>
+              </>
+            )}
+          </AnimatePresence>
+
+          {/* Interactive Tools Menu Trigger */}
           <div className="relative shrink-0">
-            <input 
-              type="file" 
-              ref={fileInputRef} 
-              onChange={onFileInputChange} 
-              multiple 
-              accept="image/*,video/*,audio/*,application/pdf,.doc,.docx,.zip,.rar,.txt,.csv,.json,.js,.ts,.tsx,.jsx,.py,.html,.css,.sql,.sh,.md,.yaml,.yml"
-              className="hidden" 
-            />
-            <button 
+            <button
+              type="button"
               onClick={() => {
-                replaceIndexRef.current = null;
-                fileInputRef.current?.click();
+                setIsAtMenuPinnedOpen(false);
+                setIsToolsMenuOpen(!isToolsMenuOpen);
               }}
-              className="w-11 h-11 sm:w-12 sm:h-12 flex items-center justify-center hover:bg-[#242428] rounded-full transition-colors text-[#c4c7c5] hover:text-white cursor-pointer active:scale-95"
-              title="Attach Images, Video, Audio, or Documents"
-              aria-label="Upload file or photo"
+              className={cn(
+                'w-11 h-11 sm:w-12 sm:h-12 flex items-center justify-center rounded-full transition-all cursor-pointer active:scale-95',
+                isToolsMenuOpen
+                  ? 'bg-[#4285f4] text-white rotate-45'
+                  : 'bg-[#1f1f24] hover:bg-[#2a2a30] text-[#c4c7c5] hover:text-white'
+              )}
+              title="Open INFRA Tools (Camera, Photos, Files, Plugins, Think Harder)"
+              aria-label="Open INFRA Tools"
+              aria-expanded={isToolsMenuOpen}
             >
-              <Upload size={22} />
+              <Plus size={20} />
             </button>
+
+            <AnimatePresence>
+              {isToolsMenuOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setIsToolsMenuOpen(false)} />
+                  <motion.div
+                    initial={{ opacity: 0, y: 10, scale: 0.96 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 10, scale: 0.96 }}
+                    transition={{ duration: 0.16 }}
+                    className="absolute bottom-full left-0 mb-3 w-64 p-2 rounded-2xl bg-[#141416]/98 backdrop-blur-2xl border border-white/15 shadow-2xl z-50 space-y-1"
+                  >
+                    <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[#8e918f]">
+                      INFRA Tools
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsToolsMenuOpen(false);
+                        onOpenCamera();
+                      }}
+                      className="w-full min-h-[44px] flex items-center gap-3 px-3 py-2 rounded-xl hover:bg-white/10 text-left transition-colors cursor-pointer"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-[#4285f4]/15 text-[#4285f4] flex items-center justify-center shrink-0">
+                        <Camera size={16} />
+                      </div>
+                      <div>
+                        <div className="text-xs font-semibold text-white">Camera</div>
+                        <div className="text-[10px] text-[#8e918f]">Capture photo directly</div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsToolsMenuOpen(false);
+                        replaceIndexRef.current = null;
+                        photosInputRef.current?.click();
+                      }}
+                      className="w-full min-h-[44px] flex items-center gap-3 px-3 py-2 rounded-xl hover:bg-white/10 text-left transition-colors cursor-pointer"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-pink-500/15 text-pink-400 flex items-center justify-center shrink-0">
+                        <ImageIcon size={16} />
+                      </div>
+                      <div>
+                        <div className="text-xs font-semibold text-white">Photos</div>
+                        <div className="text-[10px] text-[#8e918f]">Upload one or more images</div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsToolsMenuOpen(false);
+                        replaceIndexRef.current = null;
+                        filesInputRef.current?.click();
+                      }}
+                      className="w-full min-h-[44px] flex items-center gap-3 px-3 py-2 rounded-xl hover:bg-white/10 text-left transition-colors cursor-pointer"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center shrink-0">
+                        <FileText size={16} />
+                      </div>
+                      <div>
+                        <div className="text-xs font-semibold text-white">Files</div>
+                        <div className="text-[10px] text-[#8e918f]">PDF, Docs, Code &amp; Archives</div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsToolsMenuOpen(false);
+                        onOpenPlugins();
+                      }}
+                      className="w-full min-h-[44px] flex items-center gap-3 px-3 py-2 rounded-xl hover:bg-white/10 text-left transition-colors cursor-pointer"
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-[#22d3ee]/15 text-[#22d3ee] flex items-center justify-center shrink-0">
+                        <Puzzle size={16} />
+                      </div>
+                      <div>
+                        <div className="text-xs font-semibold text-white">Plugins</div>
+                        <div className="text-[10px] text-[#8e918f]">Toggle active capabilities</div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setThinkHarder(!thinkHarder);
+                        setIsToolsMenuOpen(false);
+                      }}
+                      className={cn(
+                        'w-full min-h-[44px] flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-left transition-colors cursor-pointer',
+                        thinkHarder ? 'bg-[#8b5cf6]/20 border border-[#8b5cf6]/35' : 'hover:bg-white/10'
+                      )}
+                    >
+                      <div className="flex items-center gap-3">
+                        <div className="w-8 h-8 rounded-lg bg-[#8b5cf6]/20 text-[#8b5cf6] flex items-center justify-center shrink-0">
+                          <Sparkles size={16} />
+                        </div>
+                        <div>
+                          <div className="text-xs font-semibold text-white">Think Harder</div>
+                          <div className="text-[10px] text-[#8e918f]">Deep step-by-step reasoning</div>
+                        </div>
+                      </div>
+                      {thinkHarder && <Check size={14} className="text-[#8b5cf6]" />}
+                    </button>
+                  </motion.div>
+                </>
+              )}
+            </AnimatePresence>
           </div>
+
+          {/* @ Command Menu Trigger */}
+          <button
+            type="button"
+            onClick={() => {
+              setIsToolsMenuOpen(false);
+              setIsAtMenuPinnedOpen((prev) => !prev);
+            }}
+            className={cn(
+              'w-10 h-10 sm:w-10 sm:h-10 flex items-center justify-center rounded-full transition-all border shrink-0 cursor-pointer active:scale-95',
+              isAtMenuOpen || activeAtCommand
+                ? 'bg-[#4285f4]/20 border-[#4285f4]/40 text-white'
+                : 'bg-[#1f1f24] hover:bg-[#2a2a30] border-transparent text-[#c4c7c5] hover:text-white'
+            )}
+            title="Open @ Command Menu (Thinking, Deep Research, Study, GitHub, INFRA)"
+            aria-label="Open @ Command Menu"
+            aria-expanded={isAtMenuOpen}
+          >
+            <AtSign size={17} />
+          </button>
 
           {/* Web Research Toggle */}
           {setIsSearchEnabled && (
@@ -325,32 +668,50 @@ const InputBar: React.FC<InputBarProps> = ({
               type="button"
               onClick={() => setIsSearchEnabled(!isSearchEnabled)}
               className={cn(
-                "hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold transition-all border shrink-0 min-h-[36px] cursor-pointer",
-                isSearchEnabled 
-                  ? "bg-white/10 text-white border-white/25" 
-                  : "bg-[#1F1F22] text-[#A0A0A0] border-transparent hover:text-white"
+                'hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold transition-all border shrink-0 min-h-[38px] cursor-pointer',
+                isSearchEnabled
+                  ? 'bg-white/10 text-white border-white/25'
+                  : 'bg-[#1F1F22] text-[#A0A0A0] border-transparent hover:text-white'
               )}
-              title={isSearchEnabled ? "Smart Web Search: ON (runs only when live web info is needed)" : "Smart Web Search: OFF"}
-              aria-label={isSearchEnabled ? "Disable smart web search" : "Enable smart web search"}
+              title={
+                isSearchEnabled
+                  ? 'Smart Web Search: ON (runs automatically when live facts are needed)'
+                  : 'Smart Web Search: OFF'
+              }
+              aria-label={isSearchEnabled ? 'Disable smart web search' : 'Enable smart web search'}
             >
               <Search size={14} />
               <span>Web</span>
-              {isSearchEnabled && <Check size={12} className="text-white" />}
+              {isSearchEnabled && <Check size={12} className="text-[#22d3ee]" />}
             </button>
           )}
 
-          {/* Text Input (16-18sp/px to prevent Android auto-zoom and ensure comfortable reading) */}
-          <input 
-            type="text" 
+          {/* Message Input */}
+          <input
+            ref={inputRef}
+            type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={attachments.some(a => a.type === 'image') ? "Ask about this image..." : "Message INFRA..."}
+            placeholder={
+              attachments.some((a) => a.type === 'image')
+                ? 'Ask about this image...'
+                : activeAtCommand?.id === 'study'
+                ? 'Ask Study Tutor a question or topic...'
+                : activeAtCommand?.id === 'github'
+                ? 'Paste GitHub repo URL or ask about your repos...'
+                : activeAtCommand?.id === 'deep_research'
+                ? 'Enter a topic for Deep Research...'
+                : thinkHarder
+                ? 'Ask INFRA with deep reasoning...'
+                : activeBot && activeBot.id !== 'infra-assistant'
+                ? `Message ${activeBot.name}...`
+                : 'Message INFRA or type @ for commands...'
+            }
             className="flex-1 bg-transparent border-none focus:ring-0 text-[16px] sm:text-[17px] text-white placeholder:text-[#8e918f] py-2 px-1 outline-none min-w-0 font-normal leading-normal"
           />
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {/* Live AI Voice Mode Button */}
             {onOpenLiveVoice && (
               <button
                 type="button"
@@ -359,21 +720,19 @@ const InputBar: React.FC<InputBarProps> = ({
                 title="Open INFRA Live Voice Conversation"
                 aria-label="Open Live Voice Mode"
               >
-                <Mic size={22} />
+                <Mic size={20} />
               </button>
             )}
 
-            {/* Live Voice Intelligence — Microphone Speech-to-Text Button (if live modal not directly used) */}
             {!onOpenLiveVoice && (
               <VoiceInputButton
                 disabled={isLoading}
-                onTranscript={(transcript, isFinal) => {
+                onTranscript={(transcript) => {
                   setInput(input ? `${input.trim()} ${transcript}` : transcript);
                 }}
               />
             )}
 
-            {/* Send or Stop Generating Button (48-52dp Circular Target) */}
             {isLoading && onStop ? (
               <button
                 type="button"
@@ -385,21 +744,20 @@ const InputBar: React.FC<InputBarProps> = ({
                 <Square size={16} className="fill-white" />
               </button>
             ) : (
-              <button 
+              <button
                 type="button"
                 onClick={() => handleSend()}
                 disabled={isLoading || (!input.trim() && attachments.length === 0)}
-                className="w-11 h-11 sm:w-12 sm:h-12 bg-[#9b72cb] text-white rounded-full shadow-lg hover:bg-[#8a5bbd] flex items-center justify-center transition-all disabled:opacity-30 disabled:cursor-not-allowed hover:scale-105 active:scale-95 cursor-pointer shadow-[#9b72cb]/25"
+                className="w-11 h-11 sm:w-12 sm:h-12 bg-[#4285f4] text-white rounded-full shadow-lg hover:bg-[#3b78e7] flex items-center justify-center transition-all disabled:opacity-30 disabled:cursor-not-allowed hover:scale-105 active:scale-95 cursor-pointer"
                 title="Send message"
                 aria-label="Send message"
               >
-                <ArrowUp size={22} />
+                <ArrowUp size={21} />
               </button>
             )}
           </div>
         </div>
 
-        {/* Disclaimer footer */}
         <p className="text-[11px] sm:text-xs text-center text-[#8e918f] mt-2.5 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
           INFRA can make mistakes. Verify important facts, code, and documents.
         </p>

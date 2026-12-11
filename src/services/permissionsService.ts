@@ -1,4 +1,5 @@
 import { auth } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
 import {
   PermissionRecord,
   PermissionScope,
@@ -28,7 +29,7 @@ const EMPTY_RECORD: PermissionRecord = {
 
 export async function getPermissions(): Promise<PermissionsSnapshot> {
   const headers = await getAuthHeaders(false);
-  const res = await fetch('/api/permissions', { headers });
+  const res = await fetch(getApiUrl('/api/permissions'), { headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || `Failed to load permissions (${res.status})`);
@@ -44,7 +45,7 @@ export async function updatePermissions(
   selectedFolders?: string[]
 ): Promise<PermissionRecord> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/permissions', {
+  const res = await fetch(getApiUrl('/api/permissions'), {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -61,7 +62,7 @@ export async function updatePermissions(
 
 export async function revokeAllPermissions(): Promise<PermissionRecord> {
   const headers = await getAuthHeaders(true);
-  const res = await fetch('/api/permissions/revoke-all', {
+  const res = await fetch(getApiUrl('/api/permissions/revoke-all'), {
     method: 'POST',
     headers,
   });

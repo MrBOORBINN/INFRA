@@ -4,8 +4,9 @@
  * READ_FILES, WRITE_FILES, NETWORK_ACCESS, EXECUTE_COMMANDS, DATABASE_ACCESS, EXTERNAL_API_ACCESS.
  */
 
-import { PluginItem, PluginPermission } from '../types';
+import { PluginItem } from '../types';
 import { auth } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
 
 export interface RepoInspectionResult {
   name: string;
@@ -39,7 +40,7 @@ export async function getPlugins(): Promise<PluginItem[]> {
     const headers: Record<string, string> = {};
     if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-    const res = await fetch('/api/plugins', { headers });
+    const res = await fetch(getApiUrl('/api/plugins'), { headers });
     if (!res.ok) throw new Error(`HTTP error ${res.status}`);
     const data = await res.json();
     return data.plugins || [];
@@ -58,7 +59,7 @@ export async function togglePlugin(pluginId: string, isEnabled: boolean): Promis
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-    const res = await fetch('/api/plugins/toggle', {
+    const res = await fetch(getApiUrl('/api/plugins/toggle'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ pluginId, isEnabled })
@@ -80,7 +81,7 @@ export async function installPlugin(plugin: Partial<PluginItem>): Promise<boolea
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-    const res = await fetch('/api/plugins/install', {
+    const res = await fetch(getApiUrl('/api/plugins/install'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ plugin })
@@ -102,7 +103,7 @@ export async function uninstallPlugin(pluginId: string): Promise<boolean> {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-    const res = await fetch('/api/plugins/uninstall', {
+    const res = await fetch(getApiUrl('/api/plugins/uninstall'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ pluginId })
@@ -129,7 +130,7 @@ export async function executePlugin(
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-    const res = await fetch('/api/plugins/execute', {
+    const res = await fetch(getApiUrl('/api/plugins/execute'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ pluginId, action, params })
@@ -166,7 +167,7 @@ export async function inspectGitHubRepository(repoUrl: string): Promise<{ succes
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-    const res = await fetch('/api/repo/inspect', {
+    const res = await fetch(getApiUrl('/api/repo/inspect'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ repoUrl })

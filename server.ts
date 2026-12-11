@@ -36,7 +36,13 @@ import {
   resolveGeminiApiKey,
   resolveOpenAIApiKey,
 } from "./server/aiProviders";
-import { getInfraModelProfile, isValidProviderId, ProviderId } from "./server/infraConfig";
+import {
+  getAllExtendedInfraModelProfiles,
+  getInfraModelProfile,
+  isValidProviderId,
+  ProviderId,
+} from "./server/infraConfig";
+import { INFRA_BOTS } from "./server/infraBots";
 import {
   getInternalRegistryDiagnostics,
   getRecentRouteEvents,
@@ -59,7 +65,9 @@ import {
   revokeAllUserPermissions,
   updateUserPermissions,
 } from "./server/permissionService";
+import { infraCore } from "./server/infraCore";
 import { runInfraChatPipeline } from "./server/infraOrchestrator";
+import { clearTokenOptimizerCache } from "./server/engines/tokenOptimizer";
 import {
   executeInfraPlugin,
   INFRA_PLUGIN_REGISTRY,
@@ -68,6 +76,23 @@ import {
   resolvePluginId,
 } from "./server/infraPlugins";
 import {
+  buildThirdPartyOAuthUrl,
+  completeThirdPartyOAuthCallback,
+  completeTrelloFragmentAuth,
+  connectGoogleWorkspaceToken,
+  deleteUserIntegrations,
+  disconnectIntegration,
+  executeIntegrationQuery,
+  isValidIntegrationId,
+  listIntegrationsForUser,
+  updateIntegrationSettings,
+} from "./server/integrationsHub";
+import { getDatabaseAdapterStatus } from "./server/databaseAdapter";
+import { getStorageAdapterStatus } from "./server/storageAdapter";
+import { workspaceDb } from "./server/core/workspaceSchema";
+import { registerEngineRoutes } from "./server/routes/engineRoutes";
+import {
+  clearInfraUserUsage,
   getAdminUsageOverview,
   getUserUsageLedger,
   resetUserQuotaByAdmin,
@@ -162,11 +187,32 @@ import {
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Math.max(1, Number(process.env.PORT) || 3000);
 
-  app.use(express.json({ limit: '2mb' }));
+  const standardJsonParser = express.json({ limit: '2mb' });
+  const largeBodyParser = express.json({ limit: '35mb' });
+  const LARGE_JSON_PREFIXES = [
+    '/api/chat',
+    '/api/brain/stream',
+    '/api/library',
+    '/api/export/zip',
+    '/api/workspace/file',
+    '/api/workspace/zip/import',
+    '/api/cloud/analyze',
+    '/api/memories/extract',
+    '/api/v1/engine/git/patch/validate',
+    '/api/v1/engine/debugger/analyze',
+    '/api/v1/engine/debugger/diff',
+    '/api/v1/engine/coding/execute',
+  ];
+  app.use((req, res, next) => {
+    const reqPath = (req.originalUrl || req.url || '').split('?')[0];
+    if (LARGE_JSON_PREFIXES.some((prefix) => reqPath === prefix || reqPath.startsWith(`${prefix}/`))) {
+      return largeBodyParser(req, res, next);
+    }
+    return standardJsonParser(req, res, next);
+  });
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
-  const largeBodyParser = express.json({ limit: '20mb' });
 
   app.use(securityHeadersMiddleware);
   app.use(strictCorsMiddleware);
@@ -187,8 +233,20 @@ async function startServer() {
   function requireNonGuest(authUser: VerifiedFirebaseUser, res: express.Response): boolean {
     if (authUser.isAnonymous) {
       res.status(403).json({
-        error: "Guest sessions have chat-only access. Sign in with an account to use workspaces, plugins, connections, and developer tools.",
+        error: "Anonymous or guest sessions are disabled. Please sign in with Google or Email/Password.",
         code: "GUEST_FORBIDDEN",
+      });
+      return false;
+    }
+    return true;
+  }
+
+  function requireVerifiedAccount(authUser: VerifiedFirebaseUser, res: express.Response): boolean {
+    if (!requireNonGuest(authUser, res)) return false;
+    if (authUser.signInProvider === 'password' && authUser.emailVerified !== true) {
+      res.status(403).json({
+        error: "Email verification required. Verify your email address to access INFRA features.",
+        code: "EMAIL_VERIFICATION_REQUIRED",
       });
       return false;
     }
@@ -299,6 +357,7 @@ async function startServer() {
   app.get("/api/account/session-policy", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
     const policy = await resolveServerAgePolicy(toAgePolicyIdentity(authUser));
     if (policy.blocked) {
       return res.status(403).json({
@@ -311,15 +370,17 @@ async function startServer() {
       status: "active",
       mode: policy.teenSafetyMode ? "teen" : "standard",
       isOwner: isVerifiedOwner(authUser),
-      isGuest: Boolean(authUser.isAnonymous),
+      isGuest: false,
+      emailVerified: authUser.emailVerified,
     });
   });
 
-  // GET /api/infra/health & /api/brain/status — Sanitized 4-Provider Readiness (no internal secrets or failure traces)
+  // GET /api/infra/health & /api/brain/status — Sanitized 6-Model & 4-Provider Readiness (no internal secrets or failure traces)
   const handleInfraHealth = (_req: express.Request, res: express.Response) => {
     const avail = getProviderAvailability();
-    const atomProfile = getInfraModelProfile('atom');
-    const voltProfile = getInfraModelProfile('volt');
+    const profiles = (['atom', 'volt', 'core', 'code', 'vision', 'research'] as const).map((m) =>
+      getInfraModelProfile(m)
+    );
     const ready = avail.infra.available;
 
     res.json({
@@ -332,18 +393,17 @@ async function startServer() {
         gemini: { available: avail.gemini.available, keyConfigured: avail.gemini.keyConfigured, modelConfigured: avail.gemini.modelConfigured },
         codex: { available: avail.codex.available, keyConfigured: avail.codex.keyConfigured, modelConfigured: avail.codex.modelConfigured },
       },
-      models: {
-        atom: {
-          id: atomProfile.id,
-          name: atomProfile.displayName,
-          tagline: atomProfile.tagline,
-        },
-        volt: {
-          id: voltProfile.id,
-          name: voltProfile.displayName,
-          tagline: voltProfile.tagline,
-        },
-      },
+      models: Object.fromEntries(
+        profiles.map((p) => [
+          p.id,
+          {
+            id: p.id,
+            name: p.displayName,
+            tagline: p.tagline,
+            description: p.description,
+          },
+        ])
+      ),
       integrations: {
         webSearch: {
           braveConfigured: Boolean(process.env.BRAVE_SEARCH_API_KEY?.trim()),
@@ -356,6 +416,10 @@ async function startServer() {
         news: { newsApiConfigured: Boolean(process.env.NEWS_API_KEY?.trim()), rssFallbackEnabled: true },
       },
       pluginsCount: INFRA_PLUGIN_REGISTRY.length,
+      infrastructure: {
+        database: getDatabaseAdapterStatus(),
+        storage: getStorageAdapterStatus(),
+      },
       message: ready ? 'INFRA AI Engine ready.' : 'INFRA AI Engine is awaiting provider credentials.',
     });
   };
@@ -363,26 +427,35 @@ async function startServer() {
   app.get("/api/infra/health", handleInfraHealth);
   app.get("/api/brain/status", handleInfraHealth);
 
-  // GET /api/brain/models — List active INFRA modes
+  // GET /api/brain/models — List active INFRA models (including fast & deep tiers)
   app.get("/api/brain/models", (_req, res) => {
-    const atomProfile = getInfraModelProfile('atom');
-    const voltProfile = getInfraModelProfile('volt');
+    const profiles = getAllExtendedInfraModelProfiles();
     res.json({
       success: true,
-      models: [
-        {
-          id: 'atom',
-          name: atomProfile.displayName,
-          role: atomProfile.tagline,
-          tier: 'atom',
-        },
-        {
-          id: 'volt',
-          name: voltProfile.displayName,
-          role: voltProfile.tagline,
-          tier: 'volt',
-        },
-      ],
+      models: profiles.map((p) => ({
+        id: p.id,
+        name: p.displayName,
+        role: p.tagline,
+        description: p.description,
+        speedLabel: p.speedLabel,
+        tier: p.id,
+      })),
+    });
+  });
+
+  // GET /api/bots — List specialized real INFRA AI Bots + fast models
+  app.get("/api/bots", (_req, res) => {
+    const profiles = getAllExtendedInfraModelProfiles();
+    res.json({
+      success: true,
+      bots: INFRA_BOTS,
+      models: profiles.map((p) => ({
+        id: p.id,
+        name: p.displayName,
+        tagline: p.tagline,
+        description: p.description,
+        speedLabel: p.speedLabel,
+      })),
     });
   });
 
@@ -398,9 +471,10 @@ async function startServer() {
   app.get("/api/brain/quota", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const summary = getUserQuotaSummary(authUser.uid, {
       email: authUser.emailVerified ? authUser.email : undefined,
-      isAnonymous: authUser.isAnonymous,
+      isAnonymous: false,
     });
     res.json({
       limit: summary.dailyQuotaLimit,
@@ -414,6 +488,7 @@ async function startServer() {
   app.post("/api/youtube/research", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     if (!checkRateLimit(`yt:${authUser.uid}`, 30, 60_000)) {
       return res.status(429).json({ error: "Too many lookup requests. Please wait briefly." });
     }
@@ -432,6 +507,7 @@ async function startServer() {
   app.post("/api/instagram/lookup", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     if (!checkRateLimit(`ig:${authUser.uid}`, 30, 60_000)) {
       return res.status(429).json({ error: "Too many lookup requests. Please wait briefly." });
     }
@@ -450,9 +526,7 @@ async function startServer() {
   app.post("/api/memories/extract", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (authUser.isAnonymous) {
-      return res.json({ extracted: [] });
-    }
+    if (!requireVerifiedAccount(authUser, res)) return;
 
     const { userText, assistantResponse } = req.body || {};
     if (!userText || typeof userText !== 'string' || isTransientQuery(userText) || isSensitive(userText)) {
@@ -470,6 +544,7 @@ async function startServer() {
   app.get("/api/user/preferences", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const preferences = getUserPersonalization(authUser.uid);
     res.json({ success: true, preferences });
   });
@@ -477,7 +552,7 @@ async function startServer() {
   app.post("/api/user/preferences", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const incoming = req.body?.preferences || req.body || {};
     const preferences = saveUserPersonalization(authUser.uid, incoming);
     res.json({ success: true, preferences });
@@ -486,7 +561,7 @@ async function startServer() {
   app.delete("/api/user/preferences", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const preferences = resetUserPersonalization(authUser.uid);
     res.json({ success: true, preferences });
   });
@@ -495,6 +570,7 @@ async function startServer() {
   app.get("/api/agents/:chatId", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const chatId = String(req.params.chatId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
     const title = typeof req.query.title === 'string' ? req.query.title.slice(0, 120) : undefined;
     const agent = getAgentQuotaView(authUser.uid, chatId, title);
@@ -504,6 +580,7 @@ async function startServer() {
   app.post("/api/agents/:chatId/refill", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const chatId = String(req.params.chatId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
     const summary = getUserQuotaSummary(authUser.uid, { email: authUser.emailVerified ? authUser.email : undefined });
     const agent = getAgentQuotaView(authUser.uid, chatId);
@@ -521,6 +598,7 @@ async function startServer() {
   app.post("/api/agent/cross-chat-search", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const uid = authUser.uid;
     const { query = '', currentChatId = '', limit = 5 } = req.body || {};
     const terms = String(query).slice(0, 500).toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
@@ -556,7 +634,7 @@ async function startServer() {
   app.get("/api/library", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const documents = listLibraryDocuments(authUser.uid);
     res.json({ success: true, documents });
   });
@@ -564,7 +642,7 @@ async function startServer() {
   app.post("/api/library", largeBodyParser, async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { name, mimeType, content } = req.body || {};
     if (!name || typeof name !== 'string' || typeof content !== 'string') {
       return res.status(400).json({ error: "Document name and content are required." });
@@ -591,7 +669,7 @@ async function startServer() {
   app.delete("/api/library/:id", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const deleted = deleteLibraryDocument(authUser.uid, req.params.id);
     if (!deleted) {
       return res.status(404).json({ error: "Document not found." });
@@ -638,6 +716,10 @@ async function startServer() {
     deleteUserCloudQuota(uid);
     deleteUserPermissions(uid);
     deleteUserAiConnections(uid);
+    deleteUserIntegrations(uid);
+    clearInfraUserUsage(uid);
+    clearTokenOptimizerCache(uid);
+    workspaceDb.deleteUserRelationalData(uid);
     crossChatIndexCache.delete(uid);
     try {
       const fp = getCrossChatFilePath(uid);
@@ -650,7 +732,7 @@ async function startServer() {
   app.post("/api/export/zip", largeBodyParser, async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     try {
       const agePolicy = await resolveServerAgePolicy(toAgePolicyIdentity(authUser));
       const { projectName = 'infra-project', files } = req.body || {};
@@ -673,7 +755,7 @@ async function startServer() {
   app.get("/api/export/:exportId", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const found = getZipExportForUser(req.params.exportId, authUser.uid);
     if (!found) {
       return res.status(404).json({ error: "ZIP export not found." });
@@ -709,6 +791,7 @@ async function startServer() {
   app.get("/api/credits", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const idToken = extractBearerToken(req.headers.authorization) || undefined;
     const status = await getAuthoritativeCreditStatus(
       authUser.uid,
@@ -721,7 +804,11 @@ async function startServer() {
       creditsAllocated: status.creditsAllocated,
       refillAt: status.creditsRefillAt,
       creditsRefillAt: status.creditsRefillAt,
+      lastRefillAt: status.lastRefillAt,
       refillInMs: status.refillInMs,
+      refillCooldownMs: status.refillCooldownMs,
+      refillAmount: status.refillAmount,
+      totalCreditsSpent: status.summary.totalCreditsSpent,
       exhausted: status.exhausted,
       countdownHHMMSS: status.countdownHHMMSS,
       tier: status.summary.tier,
@@ -734,7 +821,7 @@ async function startServer() {
   app.post("/api/credits/topup", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     try {
       const idToken = extractBearerToken(req.headers.authorization) || undefined;
       const agePolicy = await resolveServerAgePolicy(toAgePolicyIdentity(authUser));
@@ -778,6 +865,7 @@ async function startServer() {
   app.post("/api/fetch-url", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const clientIp = req.ip || 'unknown';
     if (!checkRateLimit(`fetch:${authUser.uid}:${clientIp}`, 30, 60_000)) {
       return res.status(429).json({ error: "Too many URL fetch requests. Please wait briefly." });
@@ -834,14 +922,24 @@ async function startServer() {
     'image/webp',
     'image/gif',
     'application/pdf',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/zip',
+    'application/x-zip-compressed',
+    'application/vnd.rar',
+    'application/x-rar-compressed',
     'text/plain',
     'text/markdown',
     'text/csv',
     'text/html',
     'text/css',
     'text/javascript',
+    'text/xml',
+    'text/yaml',
     'application/json',
     'application/csv',
+    'application/xml',
+    'application/yaml',
     'application/vnd.ms-excel',
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   ]);
@@ -849,6 +947,7 @@ async function startServer() {
   const handleInfraChat = async (req: express.Request, res: express.Response) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const userId = authUser.uid;
     const bearerToken = extractBearerToken(req.headers.authorization) || undefined;
 
@@ -872,6 +971,9 @@ async function startServer() {
       chatId,
       requestId,
       modelType,
+      botId,
+      customBot,
+      thinkHarder,
       providerPreference,
       allowFallback,
       personalization: clientPersonalization,
@@ -892,7 +994,13 @@ async function startServer() {
     }
     for (const att of rawAttachments) {
       const mime = typeof att?.mimeType === 'string' ? att.mimeType.toLowerCase().split(';')[0].trim() : '';
-      if (mime && !mime.startsWith('text/') && !ALLOWED_ATTACHMENT_MIMES.has(mime)) {
+      if (
+        mime &&
+        !mime.startsWith('text/') &&
+        !mime.startsWith('audio/') &&
+        !mime.startsWith('video/') &&
+        !ALLOWED_ATTACHMENT_MIMES.has(mime)
+      ) {
         return res.status(400).json({ error: `Unsupported attachment MIME type: ${mime}` });
       }
       const rawDataLen =
@@ -939,8 +1047,22 @@ async function startServer() {
       ? clientMemories.slice(0, 100)
       : [];
 
+    const rawLoc = clientUserData?.location;
+    const sanitizedLocation =
+      rawLoc && typeof rawLoc === 'object' && rawLoc.shareWithAssistant === true
+        ? {
+            city: typeof rawLoc.city === 'string' ? rawLoc.city.slice(0, 80) : undefined,
+            region: typeof rawLoc.region === 'string' ? rawLoc.region.slice(0, 80) : undefined,
+            country: typeof rawLoc.country === 'string' ? rawLoc.country.slice(0, 80) : undefined,
+            timezone: typeof rawLoc.timezone === 'string' ? rawLoc.timezone.slice(0, 64) : undefined,
+            latitude: typeof rawLoc.latitude === 'number' && Number.isFinite(rawLoc.latitude) ? Number(rawLoc.latitude.toFixed(4)) : undefined,
+            longitude: typeof rawLoc.longitude === 'number' && Number.isFinite(rawLoc.longitude) ? Number(rawLoc.longitude.toFixed(4)) : undefined,
+          }
+        : undefined;
+
     const sanitizedUserData = {
       name: typeof clientUserData?.name === 'string' ? clientUserData.name.slice(0, 80) : undefined,
+      location: sanitizedLocation,
     };
 
     res.writeHead(200, {
@@ -972,7 +1094,7 @@ async function startServer() {
 
     try {
       const verifiedEmail = authUser.emailVerified ? authUser.email : '';
-      const pipelineRes = await runInfraChatPipeline({
+      const pipelineRes = await infraCore.executeRequest({
         uid: userId,
         email: verifiedEmail,
         emailVerified: authUser.emailVerified,
@@ -988,6 +1110,9 @@ async function startServer() {
         userData: sanitizedUserData,
         chatId: typeof chatId === 'string' ? chatId.slice(0, 128) : undefined,
         modelType,
+        botId: typeof botId === 'string' ? botId.slice(0, 64) : undefined,
+        customBot: customBot && typeof customBot === 'object' ? customBot : undefined,
+        thinkHarder: Boolean(thinkHarder),
         providerPreference: providerPreference || clientPersonalization?.provider,
         allowFallback: allowFallback ?? clientPersonalization?.allowFallback,
         composerMode,
@@ -1005,7 +1130,7 @@ async function startServer() {
         },
         abortSignal: reqAbortController.signal,
         emit: emitSse,
-      });
+      }, runInfraChatPipeline);
 
       if (!pipelineRes.handledEarly && pipelineRes.reply && !authUser.isAnonymous) {
         if (chatId && messageText.trim()) {
@@ -1220,7 +1345,7 @@ async function startServer() {
   app.post("/api/ai-connections", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { provider, enabled, apiKey, clearApiKey, baseUrl, modelOverride } = req.body || {};
     if (!isValidProviderId(provider)) {
       return res.status(400).json({ error: "Unsupported AI provider. Allowed: claude, chatgpt, gemini, codex." });
@@ -1243,7 +1368,7 @@ async function startServer() {
   app.post("/api/ai-connections/verify", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { provider } = req.body || {};
     if (!isValidProviderId(provider)) {
       return res.status(400).json({ error: "Unsupported AI provider." });
@@ -1259,7 +1384,7 @@ async function startServer() {
   app.post("/api/ai-connections/routing", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const snapshot = updateTaskRoutingPrefs(authUser.uid, req.body || {});
     res.json({ success: true, ...snapshot });
   });
@@ -1277,7 +1402,7 @@ async function startServer() {
   app.post("/api/permissions", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { scopes, selectedFolders } = req.body || {};
     const record = updateUserPermissions(authUser.uid, {
       scopes: scopes as Partial<Record<PermissionScope, PermissionState>> | undefined,
@@ -1289,7 +1414,7 @@ async function startServer() {
   app.post("/api/permissions/revoke-all", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const record = revokeAllUserPermissions(authUser.uid);
     res.json({ success: true, record });
   });
@@ -1300,6 +1425,7 @@ async function startServer() {
   app.post("/api/search", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const clientIp = req.ip || 'unknown';
     if (!checkRateLimit(`search:${authUser.uid}:${clientIp}`, 30, 60_000)) {
       return res.status(429).json({ error: "Too many search requests. Please wait briefly." });
@@ -1335,6 +1461,7 @@ async function startServer() {
   app.post("/api/browse", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     if (!checkRateLimit(`browse:${authUser.uid}`, 30, 60_000)) {
       return res.status(429).json({ error: "Too many browse requests. Please wait briefly." });
     }
@@ -1369,7 +1496,7 @@ async function startServer() {
   app.get("/api/tasks", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const tasks = [
       ...listAutonomousAgentRuns(authUser.uid).map(agentRunToAgentTask),
       ...listUserTasks(authUser.uid),
@@ -1381,7 +1508,7 @@ async function startServer() {
   app.post("/api/tasks", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { taskId, title, conversationId, conversationTitle, taskType, payload, attachedFiles, approved } = req.body || {};
     const task = createPermissionedTask({
       uid: authUser.uid,
@@ -1400,7 +1527,7 @@ async function startServer() {
   app.post("/api/tasks/:id/approve", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const agentRun = approveAutonomousAgentRun(authUser.uid, req.params.id);
     if (agentRun) {
       return res.json({ success: true, task: agentRunToAgentTask(agentRun), run: agentRun });
@@ -1415,7 +1542,7 @@ async function startServer() {
   app.post("/api/tasks/:id/reject", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const agentRun = rejectAutonomousAgentRun(authUser.uid, req.params.id);
     if (agentRun) {
       return res.json({ success: true, task: agentRunToAgentTask(agentRun), run: agentRun });
@@ -1430,7 +1557,7 @@ async function startServer() {
   app.post("/api/tasks/:id/cancel", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const agentRun = cancelAutonomousAgentRun(authUser.uid, req.params.id);
     if (agentRun) {
       return res.json({
@@ -1456,7 +1583,7 @@ async function startServer() {
   app.get("/api/tasks/:id/logs", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const agentRun = getAutonomousAgentRun(authUser.uid, req.params.id);
     if (agentRun) {
       return res.json({
@@ -1487,7 +1614,7 @@ async function startServer() {
   app.get("/api/tasks/:id/stream", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
 
     const run = getAutonomousAgentRun(authUser.uid, req.params.id);
     const task = run ? null : getUserTask(authUser.uid, req.params.id);
@@ -1540,14 +1667,14 @@ async function startServer() {
   app.get("/api/agent/runs", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     res.json({ success: true, runs: listAutonomousAgentRuns(authUser.uid) });
   });
 
   app.post("/api/agent/run", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { goal, workspaceId = 'default', providerPreference, modelMode, approvedScopes } = req.body || {};
     if (!goal || typeof goal !== 'string' || !goal.trim()) {
       return res.status(400).json({ error: "goal is required to launch the autonomous workspace agent." });
@@ -1570,7 +1697,7 @@ async function startServer() {
   app.post("/api/agent/:id/approve", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const run = approveAutonomousAgentRun(authUser.uid, req.params.id);
     if (!run) return res.status(404).json({ error: "Agent run not found." });
     res.json({ success: true, run });
@@ -1579,7 +1706,7 @@ async function startServer() {
   app.post("/api/agent/:id/reject", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const run = rejectAutonomousAgentRun(authUser.uid, req.params.id);
     if (!run) return res.status(404).json({ error: "Agent run not found." });
     res.json({ success: true, run });
@@ -1588,7 +1715,7 @@ async function startServer() {
   app.post("/api/agent/:id/cancel", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const run = cancelAutonomousAgentRun(authUser.uid, req.params.id);
     if (!run) return res.status(404).json({ error: "Agent run not found." });
     res.json({ success: true, run });
@@ -1625,7 +1752,7 @@ async function startServer() {
   app.post("/api/workspace/install-repo", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     if (!enforceWorkspacePerm(authUser.uid, 'git_operations', res, { approved: req.body?.approved !== false })) return;
     const { repoUrl, workspaceId = 'default' } = req.body || {};
     const result = await installGitHubRepoInWorkspace({ uid: authUser.uid, workspaceId, repoUrl });
@@ -1638,7 +1765,7 @@ async function startServer() {
   app.post("/api/workspace/install-package", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     if (!enforceWorkspacePerm(authUser.uid, 'package_installation', res, { approved: req.body?.approved !== false })) return;
     const { packageName, manager = 'auto', workspaceId = 'default' } = req.body || {};
     const result = await installPackageInWorkspace({ uid: authUser.uid, workspaceId, packageName, manager });
@@ -1651,7 +1778,7 @@ async function startServer() {
   app.post("/api/workspace/uninstall-package", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     if (!enforceWorkspacePerm(authUser.uid, 'package_installation', res, { approved: req.body?.approved !== false })) return;
     const { packageName, workspaceId = 'default' } = req.body || {};
     const result = await uninstallPackageFromWorkspace({ uid: authUser.uid, workspaceId, packageName });
@@ -1662,7 +1789,7 @@ async function startServer() {
   app.get("/api/workspace/packages", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
     res.json({ success: true, packages: listWorkspacePackages(authUser.uid, workspaceId) });
   });
@@ -1670,7 +1797,7 @@ async function startServer() {
   app.get("/api/workspace/files", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
     res.json({ success: true, files: listWorkspaceFiles(authUser.uid, workspaceId) });
   });
@@ -1678,7 +1805,7 @@ async function startServer() {
   app.get("/api/workspace/file", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
     const filePath = typeof req.query.path === 'string' ? req.query.path : '';
     if (!enforceWorkspacePerm(authUser.uid, 'project_files', res, { relativePath: filePath, approved: true })) return;
@@ -1693,7 +1820,7 @@ async function startServer() {
   app.post("/api/workspace/file", largeBodyParser, async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { workspaceId = 'default', path: relPath, content, approved = true } = req.body || {};
     if (!enforceWorkspacePerm(authUser.uid, 'file_modification', res, { relativePath: relPath, approved: Boolean(approved) })) return;
     try {
@@ -1707,7 +1834,7 @@ async function startServer() {
   app.post("/api/workspace/mkdir", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { workspaceId = 'default', path: relPath, approved = true } = req.body || {};
     if (!enforceWorkspacePerm(authUser.uid, 'file_creation', res, { relativePath: relPath, approved: Boolean(approved) })) return;
     try {
@@ -1721,7 +1848,7 @@ async function startServer() {
   app.post("/api/workspace/rename", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { workspaceId = 'default', oldPath, newPath, approved = true } = req.body || {};
     if (!enforceWorkspacePerm(authUser.uid, 'file_modification', res, { relativePath: oldPath, approved: Boolean(approved) })) return;
     try {
@@ -1735,7 +1862,7 @@ async function startServer() {
   app.delete("/api/workspace/entry", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
     const relPath = typeof req.query.path === 'string' ? req.query.path : '';
     const approved = req.query.approved !== 'false';
@@ -1751,7 +1878,7 @@ async function startServer() {
   app.get("/api/workspace/search", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
     const q = typeof req.query.q === 'string' ? req.query.q : '';
     const mode = req.query.mode === 'content' ? 'content' : 'files';
@@ -1761,7 +1888,7 @@ async function startServer() {
   app.get("/api/workspace/file/history", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
     const relPath = typeof req.query.path === 'string' ? req.query.path : '';
     try {
@@ -1774,7 +1901,7 @@ async function startServer() {
   app.post("/api/workspace/file/restore", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { workspaceId = 'default', path: relPath, versionId, approved = true } = req.body || {};
     if (!enforceWorkspacePerm(authUser.uid, 'file_modification', res, { relativePath: relPath, approved: Boolean(approved) })) return;
     try {
@@ -1788,7 +1915,7 @@ async function startServer() {
   app.post("/api/workspace/zip/import", largeBodyParser, async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     if (!enforceWorkspacePerm(authUser.uid, 'file_creation', res, { approved: req.body?.approved !== false })) return;
     const { workspaceId = 'default', base64Zip } = req.body || {};
     try {
@@ -1802,7 +1929,7 @@ async function startServer() {
   app.get("/api/workspace/zip/export", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
     try {
       const exported = await exportWorkspaceZipArchive(authUser.uid, workspaceId);
@@ -1815,7 +1942,7 @@ async function startServer() {
   app.get("/api/workspace/detect", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
     const info = await detectWorkspaceProject(authUser.uid, workspaceId);
     res.json({ success: true, project: info });
@@ -1824,7 +1951,7 @@ async function startServer() {
   app.post("/api/workspace/command", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { workspaceId = 'default', command, approved } = req.body || {};
     if (!enforceWorkspacePerm(authUser.uid, 'terminal_access', res, { approved: Boolean(approved) })) return;
     try {
@@ -1838,7 +1965,7 @@ async function startServer() {
   app.get("/api/workspace/git", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
     const gitStatus = await getGitWorkspaceStatus(authUser.uid, workspaceId);
     res.json({ success: true, git: gitStatus });
@@ -1867,7 +1994,7 @@ async function startServer() {
   app.get("/api/plugins", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const perms = getUserPluginPerms(authUser.uid);
     res.json({ success: true, plugins: listPluginsForUser(perms) });
   });
@@ -1876,7 +2003,7 @@ async function startServer() {
   app.post("/api/plugins/toggle", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { pluginId, isEnabled } = req.body || {};
     const perms = getUserPluginPerms(authUser.uid);
     const resolved = resolvePluginId(String(pluginId || ''));
@@ -1896,7 +2023,7 @@ async function startServer() {
   app.post("/api/plugins/install", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const perms = getUserPluginPerms(authUser.uid);
     res.json({ success: true, plugins: listPluginsForUser(perms) });
   });
@@ -1905,7 +2032,7 @@ async function startServer() {
   app.post("/api/plugins/uninstall", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { pluginId } = req.body || {};
     const perms = getUserPluginPerms(authUser.uid);
     const resolved = resolvePluginId(String(pluginId || ''));
@@ -1920,7 +2047,7 @@ async function startServer() {
   app.post("/api/plugins/execute", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const uid = authUser.uid;
     const { pluginId, params = {} } = req.body || {};
     const perms = getUserPluginPerms(uid);
@@ -1945,11 +2072,193 @@ async function startServer() {
     });
   });
 
+  // =========================================================================
+  // 3B. 13-INTEGRATION EXTERNAL & WORKSPACE OAUTH PLUGINS HUB
+  // =========================================================================
+  function getRequestOrigin(req: express.Request): string | undefined {
+    const proto = (typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0]
+      : req.protocol) || 'http';
+    const host = typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0]
+      : req.get('host');
+    return host ? `${proto}://${host}` : undefined;
+  }
+
+  app.get("/api/integrations", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    const integrations = listIntegrationsForUser(authUser.uid, getRequestOrigin(req));
+    res.json({ success: true, integrations });
+  });
+
+  app.post("/api/integrations/:id/oauth/url", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!isValidIntegrationId(id)) {
+      return res.status(404).json({ error: "Unknown integration." });
+    }
+    try {
+      const result = buildThirdPartyOAuthUrl(authUser.uid, id, getRequestOrigin(req));
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      const status = err?.code === 'CONFIG_REQUIRED' ? 503 : 400;
+      res.status(status).json({
+        success: false,
+        code: err?.code || 'OAUTH_URL_ERROR',
+        error: redactSecrets(err?.message || "Failed to generate OAuth URL."),
+        requiredEnvVars: err?.requiredEnvVars,
+        callbackUrl: err?.callbackUrl,
+      });
+    }
+  });
+
+  app.post("/api/integrations/:id/workspace/connect", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!isValidIntegrationId(id)) {
+      return res.status(404).json({ error: "Unknown integration." });
+    }
+    const headerToken = typeof req.headers['x-google-access-token'] === 'string' ? req.headers['x-google-access-token'] : '';
+    const bodyToken = typeof req.body?.accessToken === 'string' ? req.body.accessToken : '';
+    try {
+      const out = await connectGoogleWorkspaceToken(authUser.uid, id, headerToken || bodyToken);
+      res.json({ success: true, ...out });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || "Workspace connection failed.") });
+    }
+  });
+
+  app.post("/api/integrations/trello/complete", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    try {
+      const out = await completeTrelloFragmentAuth(
+        authUser.uid,
+        String(req.body?.state || ''),
+        String(req.body?.token || '')
+      );
+      res.json({ success: true, ...out });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || "Trello connection failed.") });
+    }
+  });
+
+  app.patch("/api/integrations/:id/settings", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!isValidIntegrationId(id)) {
+      return res.status(404).json({ error: "Unknown integration." });
+    }
+    try {
+      const integrations = updateIntegrationSettings(authUser.uid, id, req.body || {});
+      res.json({ success: true, integrations });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || "Failed to update settings.") });
+    }
+  });
+
+  app.post("/api/integrations/:id/disconnect", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!isValidIntegrationId(id)) {
+      return res.status(404).json({ error: "Unknown integration." });
+    }
+    const integrations = disconnectIntegration(authUser.uid, id);
+    res.json({ success: true, integrations });
+  });
+
+  app.post("/api/integrations/:id/query", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    const id = String(req.params.id || '').trim();
+    if (!isValidIntegrationId(id)) {
+      return res.status(404).json({ error: "Unknown integration." });
+    }
+    const result = await executeIntegrationQuery(
+      authUser.uid,
+      id,
+      typeof req.body?.query === 'string' ? req.body.query.slice(0, 300) : undefined
+    );
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  // OAuth Popup Callback Handler (both /auth/oauth/callback and /auth/oauth/callback/)
+  app.get(["/auth/oauth/callback", "/auth/oauth/callback/"], async (req, res) => {
+    const provider = typeof req.query.provider === 'string' ? req.query.provider : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+
+    const allowedOrigins = (process.env.ALLOWED_ORIGIN || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => /^https?:\/\//i.test(s));
+    const preferredOrigin = allowedOrigins[0] || '';
+    const targetOriginExpr = preferredOrigin ? JSON.stringify(preferredOrigin) : 'window.location.origin';
+
+    if (oauthError) {
+      const safeErr = JSON.stringify(String(oauthError).slice(0, 200));
+      return res.status(400).send(`<!doctype html><html><body style="background:#000;color:#fff;font-family:sans-serif;padding:24px"><script>
+        if (window.opener) { window.opener.postMessage({ type: 'INFRA_PLUGIN_OAUTH_ERROR', error: ${safeErr} }, ${targetOriginExpr}); window.close(); }
+      </script><p>Authentication cancelled or denied.</p></body></html>`);
+    }
+
+    // Trello returns token in URL hash fragment (#token=...)
+    if (provider === 'trello' && state) {
+      const safeState = JSON.stringify(state);
+      return res.send(`<!doctype html><html><body style="background:#000;color:#fff;font-family:sans-serif;padding:24px"><script>
+        (function(){
+          var h = (window.location.hash || '').replace(/^#/, '');
+          var p = new URLSearchParams(h);
+          var token = p.get('token');
+          if (window.opener && token) {
+            window.opener.postMessage({ type: 'INFRA_TRELLO_TOKEN_FRAGMENT', state: ${safeState}, token: token }, ${targetOriginExpr});
+            window.close();
+          }
+        })();
+      </script><p>Completing Trello authorization...</p></body></html>`);
+    }
+
+    try {
+      const done = await completeThirdPartyOAuthCallback({ code, state });
+      const safeId = JSON.stringify(done.integrationId);
+      const safeLabel = JSON.stringify(done.accountLabel);
+      return res.send(`<!doctype html><html><body style="background:#000;color:#fff;font-family:sans-serif;padding:24px"><script>
+        if (window.opener) {
+          window.opener.postMessage({ type: 'INFRA_PLUGIN_OAUTH_SUCCESS', integrationId: ${safeId}, accountLabel: ${safeLabel} }, ${targetOriginExpr});
+          window.close();
+        } else {
+          window.location.href = '/';
+        }
+      </script><p>Connected successfully. You can close this window.</p></body></html>`);
+    } catch (err: any) {
+      const safeMsg = JSON.stringify(redactSecrets(err?.message || 'OAuth callback failed.').slice(0, 220));
+      return res.status(400).send(`<!doctype html><html><body style="background:#000;color:#fff;font-family:sans-serif;padding:24px"><script>
+        if (window.opener) {
+          window.opener.postMessage({ type: 'INFRA_PLUGIN_OAUTH_ERROR', error: ${safeMsg} }, ${targetOriginExpr});
+          window.close();
+        }
+      </script><p>Authentication failed. You can close this window.</p></body></html>`);
+    }
+  });
+
   // POST /api/repo/inspect (GitHub Repo Inspector & Static Security Analyzer)
   app.post("/api/repo/inspect", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     if (!checkRateLimit(`repo:${authUser.uid}`, 20, 60_000)) {
       return res.status(429).json({ error: "Too many repository inspection requests. Please wait briefly." });
     }
@@ -2046,6 +2355,7 @@ async function startServer() {
   app.get("/api/usage", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const bearerToken = extractBearerToken(req.headers.authorization) || undefined;
     const status = await getAuthoritativeCreditStatus(
       authUser.uid,
@@ -2064,6 +2374,7 @@ async function startServer() {
   app.get("/api/usage/ledger", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const limit = Math.min(100, Math.max(1, Number(req.query.limit || 30) || 30));
     res.json({
       success: true,
@@ -2075,6 +2386,7 @@ async function startServer() {
   app.post("/api/usage/track", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { conversationId, tokensUsed = 1 } = req.body || {};
 
     if (!conversationId || typeof conversationId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(conversationId)) {
@@ -2105,7 +2417,7 @@ async function startServer() {
   app.post("/api/cloud/analyze", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const uid = authUser.uid;
     const files = Array.isArray(req.body?.files) ? req.body.files : null;
     if (!files) {
@@ -2157,7 +2469,7 @@ async function startServer() {
   app.post("/api/cloud/search", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const files = Array.isArray(req.body?.files) ? req.body.files : [];
     const criteria = req.body?.criteria || {};
     const matches = searchCloudFiles(files, {
@@ -2174,7 +2486,7 @@ async function startServer() {
   app.post("/api/cloud/integrity", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const expectedSha256 = typeof req.body?.expectedSha256 === "string" ? req.body.expectedSha256.trim() : "";
     const actualSha256 = typeof req.body?.actualSha256 === "string" ? req.body.actualSha256.trim() : "";
     const expectedBytes = Number(req.body?.expectedBytes ?? -1);
@@ -2199,7 +2511,7 @@ async function startServer() {
     if (!authUser) {
       return res.status(401).json({ error: "Unauthorized: Sign in required to view Private Cloud quota." });
     }
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     res.json({
       success: true,
       quotaBytes: MALIK_CLOUD_QUOTA_BYTES,
@@ -2212,7 +2524,7 @@ async function startServer() {
     if (!authUser) {
       return res.status(401).json({ error: "Unauthorized: Sign in required to upload to Private Cloud." });
     }
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     if (!checkRateLimit(`cloud_reserve:${authUser.uid}`, 60, 60_000)) {
       return res.status(429).json({ error: "Too many upload requests. Please wait briefly." });
     }
@@ -2247,7 +2559,7 @@ async function startServer() {
     if (!authUser) {
       return res.status(401).json({ error: "Unauthorized: Sign in required." });
     }
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { reservationId, fileId, size, sha256, storagePath, name, mimeType } = req.body || {};
     if (!fileId || typeof fileId !== 'string') {
       return res.status(400).json({ error: "fileId is required." });
@@ -2286,7 +2598,7 @@ async function startServer() {
     if (!authUser) {
       return res.status(401).json({ error: "Unauthorized: Sign in required." });
     }
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const { reservationId, fileId } = req.body || {};
     const quota = await releaseCloudStorage(authUser.uid, {
       reservationId: typeof reservationId === 'string' ? reservationId : undefined,
@@ -2300,7 +2612,7 @@ async function startServer() {
     if (!authUser) {
       return res.status(401).json({ error: "Unauthorized: Sign in required." });
     }
-    if (!requireNonGuest(authUser, res)) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
     const activeFiles = Array.isArray(req.body?.activeFiles)
       ? req.body.activeFiles
           .filter((f: any) => f && typeof f.id === 'string')
@@ -2316,6 +2628,15 @@ async function startServer() {
       : [];
     const quota = await reconcileCloudStorage(authUser.uid, activeFiles);
     return res.json({ success: true, quota });
+  });
+
+  // =========================================================================
+  // 7. INFRA VOLT v5.0 MODULAR ENGINE ROUTES (Engines 01-20)
+  // =========================================================================
+  registerEngineRoutes(app, {
+    requireAuth,
+    requireVerifiedAccount,
+    largeBodyParser,
   });
 
   // Vite middleware for development
@@ -2396,16 +2717,18 @@ async function startServer() {
           }
           return;
         }
-        if (authUser.isAnonymous) {
+        if (authUser.isAnonymous || (authUser.signInProvider === 'password' && authUser.emailVerified !== true)) {
           if (clientWs.readyState === WebSocket.OPEN) {
             clientWs.send(
               JSON.stringify({
                 type: "error",
-                code: "GUEST_FORBIDDEN",
-                message: "Guest sessions have chat-only access. Sign in for Live Voice.",
+                code: authUser.isAnonymous ? "GUEST_FORBIDDEN" : "EMAIL_VERIFICATION_REQUIRED",
+                message: authUser.isAnonymous
+                  ? "Guest sessions are disabled. Sign in for Live Voice."
+                  : "Email verification required before using Live Voice.",
               })
             );
-            clientWs.close(4003, "Guest forbidden");
+            clientWs.close(4003, "Verification required");
           }
           return;
         }
@@ -2457,12 +2780,22 @@ async function startServer() {
 
   // Global error handler (Redacted — never leak raw stacks/secrets to clients)
   app.use((err: any, _req: any, res: any, _next: any) => {
+    if (err?.type === 'entity.too.large' || err?.status === 413 || err?.name === 'PayloadTooLargeError') {
+      if (!res.headersSent) {
+        res.status(413).json({
+          type: 'error',
+          code: 'PAYLOAD_TOO_LARGE',
+          message: 'Request payload too large. Please keep attachments under 20MB.',
+        });
+      }
+      return;
+    }
     console.error("Express Global Error:", redactSecrets(String(err?.stack || err)));
     if (!res.headersSent) {
       const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
       res.status(status).json({
         type: 'error',
-        message: status === 413 ? "Request payload too large." : "Internal Server Error",
+        message: "Internal Server Error",
       });
     }
   });

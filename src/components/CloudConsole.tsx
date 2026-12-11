@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import { Terminal, Cpu, Database, Cloud, Activity, Shield, Globe, Zap, X } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { getApiUrl } from '../lib/apiBase';
 import { CloudTelemetrySnapshot, infCloudService } from '../services/infCloudService';
 
 interface CloudConsoleProps {
@@ -34,7 +35,7 @@ const CloudConsole: React.FC<CloudConsoleProps> = ({ isOpen, onClose }) => {
     const probeHealth = async () => {
       const t0 = performance.now();
       try {
-        const res = await fetch('/api/brain/status');
+        const res = await fetch(getApiUrl('/api/brain/status'));
         const elapsed = Math.max(1, Math.round(performance.now() - t0));
         setRttMs(elapsed);
         if (res.ok) {

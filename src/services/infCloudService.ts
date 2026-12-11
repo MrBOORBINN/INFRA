@@ -29,6 +29,7 @@ import {
   UploadTask,
 } from 'firebase/storage';
 import { auth, db, handleFirestoreError, OperationType, storage } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
 import { UploadItem } from '../types';
 import {
   CloudActivityRecord,
@@ -230,7 +231,7 @@ class InfCloudService {
     const headers = await this.getAuthHeaders();
     if (headers && this.isOnline) {
       try {
-        const res = await fetch('/api/cloud/quota', { headers });
+        const res = await fetch(getApiUrl('/api/cloud/quota'), { headers });
         if (res.ok) {
           const data = await res.json();
           return {
@@ -265,7 +266,7 @@ class InfCloudService {
     const headers = await this.getAuthHeaders();
     if (!headers || !this.isOnline) return;
     try {
-      await fetch('/api/cloud/release', {
+      await fetch(getApiUrl('/api/cloud/release'), {
         method: 'POST',
         headers,
         body: JSON.stringify(payload),
@@ -442,7 +443,7 @@ class InfCloudService {
       if (this.isOnline) {
         const headers = await this.getAuthHeaders();
         if (headers) {
-          const reserveRes = await fetch('/api/cloud/reserve', {
+          const reserveRes = await fetch(getApiUrl('/api/cloud/reserve'), {
             method: 'POST',
             headers,
             body: JSON.stringify({ fileId: id, bytes: file.size, name: file.name }),
@@ -694,7 +695,7 @@ class InfCloudService {
           // Commit uploaded bytes on server-authoritative quota ledger
           const headers = await this.getAuthHeaders();
           if (headers) {
-            const commitRes = await fetch('/api/cloud/commit', {
+            const commitRes = await fetch(getApiUrl('/api/cloud/commit'), {
               method: 'POST',
               headers,
               body: JSON.stringify({

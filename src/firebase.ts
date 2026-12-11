@@ -5,7 +5,8 @@ import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
@@ -13,6 +14,22 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const calendarGoogleProvider = new GoogleAuthProvider();
 calendarGoogleProvider.addScope('https://www.googleapis.com/auth/calendar');
+
+export const GOOGLE_WORKSPACE_SCOPE_MAP: Record<string, string> = {
+  google_drive: 'https://www.googleapis.com/auth/drive.readonly',
+  gmail: 'https://www.googleapis.com/auth/gmail.readonly',
+  google_calendar: 'https://www.googleapis.com/auth/calendar',
+  google_sheets: 'https://www.googleapis.com/auth/spreadsheets.readonly',
+};
+
+export function createWorkspaceGoogleProvider(scopes: string[]): GoogleAuthProvider {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'consent select_account' });
+  for (const s of scopes) {
+    provider.addScope(s);
+  }
+  return provider;
+}
 
 export enum OperationType {
   CREATE = 'create',

@@ -1,11 +1,12 @@
 /**
  * INF BRAIN Multi-Agent System Service
- * Manages independent AI agent lifecycle, per-chat token accounting (1,000 tokens / 12h refill),
+ * Manages independent AI agent lifecycle, per-chat token accounting (4 to 7h refill cycle),
  * isolated context management, and real-time state synchronization.
  */
 
 import { AgentState } from '../types';
 import { auth } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
 
 export interface AgentTokenStatus {
   chatId: string;
@@ -51,7 +52,7 @@ export class MultiAgentService {
       const headers: Record<string, string> = {};
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-      const res = await fetch(`/api/agents/${encodeURIComponent(chatId)}?title=${encodeURIComponent(chatTitle || 'Chat Agent')}`, {
+      const res = await fetch(getApiUrl(`/api/agents/${encodeURIComponent(chatId)}?title=${encodeURIComponent(chatTitle || 'Chat Agent')}`), {
         headers
       });
 
@@ -78,8 +79,8 @@ export class MultiAgentService {
       status: 'active',
       tokensRemaining: 1000,
       tokensAllocated: 1000,
-      refillAt: Date.now() + 12 * 60 * 60 * 1000,
-      refillInMs: 12 * 60 * 60 * 1000,
+      refillAt: Date.now() + 5 * 60 * 60 * 1000,
+      refillInMs: 5 * 60 * 60 * 1000,
       createdAt: new Date().toISOString(),
       lastActiveAt: new Date().toISOString(),
       installedPackages: []
@@ -116,7 +117,7 @@ export class MultiAgentService {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-      const res = await fetch(`/api/agents/${encodeURIComponent(chatId)}/refill`, {
+      const res = await fetch(getApiUrl(`/api/agents/${encodeURIComponent(chatId)}/refill`), {
         method: 'POST',
         headers
       });

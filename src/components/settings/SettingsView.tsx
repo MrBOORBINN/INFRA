@@ -5,7 +5,6 @@ import {
   Search, 
   ChevronRight, 
   User, 
-  Briefcase, 
   Sparkles, 
   Sliders, 
   Brain, 
@@ -33,57 +32,61 @@ import {
   Camera,
   ExternalLink,
   Zap,
-  Lock,
-  Mail,
   FileText,
   Clock,
   GitBranch,
-  Terminal,
   Play,
-  Cpu,
   Upload,
   FolderOpen,
-  CheckCircle2,
-  Link2,
-  Activity,
-  ShieldAlert,
   LayoutGrid,
-  Wrench
+  CheckCircle2
 } from 'lucide-react';
 import {
   UserSettings,
   Memory,
   UserProfileData,
   Session,
-  UserUsageSummary
+  UserUsageSummary,
+  UsageLedgerEntry
 } from '../../types';
 import { cn } from '../../lib/utils';
 import { sanitizeImageSrc } from '../../utils/safeUrl';
 import { getLocalSettings, updateRemoteSettingsCategory } from '../../services/settingsService';
+import { INFRA_MODEL_CATALOG } from '../../services/infBrainService';
 import { inspectGitHubRepository } from '../../services/pluginService';
 import { workspaceService } from '../../services/workspaceService';
 import { NotificationService } from '../../services/notificationService';
-import { auth } from '../../firebase';
-import { sendPasswordResetEmail, sendEmailVerification } from 'firebase/auth';
+import {
+  fetchIntegrations,
+  connectGoogleWorkspacePlugin,
+  disconnectIntegrationPlugin,
+  updateIntegrationPluginSettings,
+  queryIntegrationPlugin,
+  IntegrationPublicView
+} from '../../services/integrationsService';
+import { auth, db } from '../../firebase';
+import { deleteUser, sendPasswordResetEmail, sendEmailVerification } from 'firebase/auth';
+import { doc, deleteDoc } from 'firebase/firestore';
 import { infCloudService, CloudFileDoc, MALIK_CLOUD_QUOTA_BYTES } from '../../services/infCloudService';
-import { AiConnectionsTab } from './AiConnectionsTab';
-import { PermissionCenterTab } from './PermissionCenterTab';
-import { DeveloperToolsTab } from './DeveloperToolsTab';
-import { ActivityTimelineTab } from './ActivityTimelineTab';
+import { LegalDocType } from '../LegalPages';
+import { PluginsDirectoryPanel } from '../plugins/PluginsDirectoryPanel';
+import { InfraIcon, InfraIconName } from '../icons/InfraIconSystem';
+import { getApiUrl } from '../../lib/apiBase';
 
 export type SettingsPageId = 
   | 'menu'
   | 'account'
   | 'workspace'
-  | 'connections'
-  | 'permissions'
-  | 'devtools'
-  | 'activity'
   | 'premium'
   | 'personalization'
   | 'memory'
   | 'plugins'
-  | 'codex'
+  | 'email'
+  | 'calendar'
+  | 'contacts'
+  | 'wallet'
+  | 'passwords'
+  | 'location'
   | 'general'
   | 'usage'
   | 'notifications'
@@ -113,6 +116,7 @@ interface SettingsViewProps {
   initialPage?: SettingsPageId;
   isGuest?: boolean;
   onOpenWorkspace?: () => void;
+  onOpenLegal?: (page: LegalDocType) => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -122,7 +126,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   profileData,
   setProfileData,
   onSignOut,
-  userCredits = 70,
+  userCredits = 500,
   onOpenTopUp,
   memories = [],
   onDeleteMemory,
@@ -130,8 +134,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   sessions = [],
   onClearAllSessions,
   initialPage,
-  isGuest = false,
-  onOpenWorkspace,
+  onOpenLegal,
 }) => {
   const [activePage, setActivePage] = useState<SettingsPageId>(initialPage || 'menu');
   const [searchQuery, setSearchQuery] = useState('');
@@ -153,12 +156,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onConfirm: () => Promise<void> | void;
   } | null>(null);
 
-  // Usage summary & refill clock state
+  // Usage summary, itemized ledger & refill clock state
   const [usageSummary, setUsageSummary] = useState<UserUsageSummary | null>(null);
+  const [ledgerEntries, setLedgerEntries] = useState<UsageLedgerEntry[]>([]);
   const [refillCountdown, setRefillCountdown] = useState<string>('--:--:--');
   const [realStorageBytes, setRealStorageBytes] = useState<number>(settings.usage.storageUsedBytes);
   const [cloudFilesList, setCloudFilesList] = useState<CloudFileDoc[]>([]);
   const [deletingCloudFileId, setDeletingCloudFileId] = useState<string | null>(null);
+
+  // Connected integrations (Email / Calendar)
+  const [integrationsList, setIntegrationsList] = useState<IntegrationPublicView[]>([]);
+  const [integrationsLoading, setIntegrationsLoading] = useState(false);
+  const [integrationsError, setIntegrationsError] = useState<string | null>(null);
+  const [emailQuery, setEmailQuery] = useState('');
+  const [emailResults, setEmailResults] = useState<Array<{ title: string; subtitle?: string; url?: string }>>([]);
+  const [emailStatusMsg, setEmailStatusMsg] = useState<string | null>(null);
+  const [isEmailBusy, setIsEmailBusy] = useState(false);
+  const [calendarQuery, setCalendarQuery] = useState('');
+  const [calendarResults, setCalendarResults] = useState<Array<{ title: string; subtitle?: string; url?: string }>>([]);
+  const [calendarStatusMsg, setCalendarStatusMsg] = useState<string | null>(null);
+  const [isCalendarBusy, setIsCalendarBusy] = useState(false);
+
+  // Location settings & browser geolocation state
+  const [isDetectingLocation, setIsDetectingLocation] = useState(false);
+  const [locationError, setLocationError] = useState<string | null>(null);
+  const [locationCityDraft, setLocationCityDraft] = useState<string>(settings.location?.city || '');
+  const [locationRegionDraft, setLocationRegionDraft] = useState<string>(settings.location?.region || '');
+  const [locationCountryDraft, setLocationCountryDraft] = useState<string>(settings.location?.country || '');
+
+  // Request deduplication & short cache refs
+  const inFlightUsageRef = useRef<Promise<void> | null>(null);
+  const lastUsageFetchRef = useRef<number>(0);
+  const inFlightIntegrationsRef = useRef<Promise<void> | null>(null);
+  const lastIntegrationsFetchRef = useRef<number>(0);
 
   const refreshCloudStorageView = async () => {
     try {
@@ -206,7 +236,61 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [isInstallingRepo, setIsInstallingRepo] = useState<boolean>(false);
   const [repoInstallLogs, setRepoInstallLogs] = useState<string[]>([]);
 
-  // Poll usage summary + load provider status, safety, age tier, library when opened
+  const loadIntegrationsState = React.useCallback(async (force = false) => {
+    const now = Date.now();
+    if (!force && integrationsList.length > 0 && now - lastIntegrationsFetchRef.current < 10_000) {
+      return;
+    }
+    if (inFlightIntegrationsRef.current) return inFlightIntegrationsRef.current;
+
+    const promise = (async () => {
+      setIntegrationsLoading(true);
+      try {
+        const res = await fetchIntegrations();
+        if (res.error) {
+          setIntegrationsError(res.error);
+        } else {
+          setIntegrationsError(null);
+          setIntegrationsList(res.integrations);
+          lastIntegrationsFetchRef.current = Date.now();
+        }
+      } finally {
+        setIntegrationsLoading(false);
+        inFlightIntegrationsRef.current = null;
+      }
+    })();
+
+    inFlightIntegrationsRef.current = promise;
+    return promise;
+  }, [integrationsList.length]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (activePage === 'email' || activePage === 'calendar' || activePage === 'menu') {
+      void loadIntegrationsState(false);
+    }
+  }, [isOpen, activePage, loadIntegrationsState]);
+
+  // Sync browser geolocation permission when visiting Location tab
+  useEffect(() => {
+    if (!isOpen || activePage !== 'location') return;
+    setLocationCityDraft(settings.location?.city || '');
+    setLocationRegionDraft(settings.location?.region || '');
+    setLocationCountryDraft(settings.location?.country || '');
+    if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: 'geolocation' as PermissionName })
+        .then((perm) => {
+          const stateVal = perm.state === 'granted' || perm.state === 'denied' ? perm.state : 'prompt';
+          if (settings.location?.permissionStatus !== stateVal) {
+            void handleUpdate('location', { permissionStatus: stateVal });
+          }
+        })
+        .catch(() => {});
+    }
+  }, [isOpen, activePage]);
+
+  // Poll usage summary + load ledger, safety & library when opened (deduplicated)
   React.useEffect(() => {
     if (!isOpen) return;
     let isMounted = true;
@@ -217,27 +301,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       return headers;
     };
 
-    const fetchUsage = async () => {
-      try {
-        const headers = await getAuthHeaders();
-        const res = await fetch('/api/usage', { headers });
-        if (res.ok) {
-          const data = await res.json();
-          if (isMounted && data.usage) {
-            setUsageSummary(data.usage);
+    const fetchUsage = async (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastUsageFetchRef.current < 3000) return;
+      if (inFlightUsageRef.current) return inFlightUsageRef.current;
+
+      const reqPromise = (async () => {
+        try {
+          const headers = await getAuthHeaders();
+          const [usageRes, ledgerRes] = await Promise.all([
+            fetch(getApiUrl('/api/usage'), { headers }),
+            activePage === 'wallet' || activePage === 'usage'
+              ? fetch(getApiUrl('/api/usage/ledger?limit=25'), { headers })
+              : Promise.resolve(null),
+          ]);
+          if (usageRes.ok) {
+            const data = await usageRes.json();
+            if (isMounted) {
+              if (data.usage) setUsageSummary(data.usage);
+              if (Array.isArray(data.ledger)) setLedgerEntries(data.ledger);
+            }
           }
+          if (ledgerRes && ledgerRes.ok) {
+            const lData = await ledgerRes.json();
+            if (isMounted && Array.isArray(lData.entries)) {
+              setLedgerEntries(lData.entries);
+            }
+          }
+          lastUsageFetchRef.current = Date.now();
+        } catch (err) {
+          console.warn("[SettingsView] Usage fetch error:", err);
+        } finally {
+          inFlightUsageRef.current = null;
         }
-      } catch (err) {
-        console.warn("[SettingsView] Usage fetch error:", err);
-      }
+      })();
+      inFlightUsageRef.current = reqPromise;
+      return reqPromise;
     };
 
     const fetchPlatformMeta = async () => {
       try {
         const headers = await getAuthHeaders();
         const [safetyRes, libRes] = await Promise.all([
-          fetch('/api/safety/events', { headers }),
-          fetch('/api/library', { headers })
+          fetch(getApiUrl('/api/safety/events'), { headers }),
+          fetch(getApiUrl('/api/library'), { headers })
         ]);
         if (!isMounted) return;
         if (safetyRes.ok) {
@@ -253,20 +360,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
     };
 
-    fetchUsage();
-    fetchPlatformMeta();
-    const interval = setInterval(fetchUsage, 15000);
+    void fetchUsage(false);
+    if (activePage === 'menu' || activePage === 'plugins' || activePage === 'safety' || activePage === 'usage') {
+      void fetchPlatformMeta();
+    }
+    const interval = setInterval(() => void fetchUsage(true), 15000);
     return () => {
       isMounted = false;
       clearInterval(interval);
     };
   }, [isOpen, activePage, user?.uid]);
 
-  // Real-time countdown timer for credit exhaustion cooldown or daily quota refresh
+  // Real-time countdown timer for 500-token refill cycle
   React.useEffect(() => {
-    const isExhausted = (usageSummary?.creditsRemaining ?? userCredits) <= 0;
+    const remainingTokens = usageSummary?.creditsRemaining ?? userCredits;
+    const allocatedTokens = usageSummary?.refillAmount ?? usageSummary?.creditsAllocated ?? 500;
+    const isBelowCap = remainingTokens < allocatedTokens;
     const targetTs =
-      isExhausted && typeof usageSummary?.refillAt === 'number' && usageSummary.refillAt > 0
+      isBelowCap && typeof usageSummary?.refillAt === 'number' && usageSummary.refillAt > 0
         ? usageSummary.refillAt
         : usageSummary?.refillTimestamp;
     if (!targetTs) {
@@ -277,7 +388,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const updateClock = () => {
       const diff = Math.max(0, targetTs - Date.now());
       if (diff <= 0) {
-        setRefillCountdown('Refilling now...');
+        setRefillCountdown(isBelowCap ? 'Refilling now...' : 'Ready (500/500)');
         return;
       }
       const totalSec = Math.ceil(diff / 1000);
@@ -285,7 +396,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const minutes = Math.floor((totalSec % 3600) / 60);
       const seconds = totalSec % 60;
       setRefillCountdown(
-        isExhausted
+        isBelowCap
           ? `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
           : `${String(hours).padStart(2, '0')}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`
       );
@@ -294,7 +405,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     updateClock();
     const timer = setInterval(updateClock, 1000);
     return () => clearInterval(timer);
-  }, [usageSummary?.refillTimestamp, usageSummary?.refillAt, usageSummary?.creditsRemaining, userCredits]);
+  }, [usageSummary?.refillTimestamp, usageSummary?.refillAt, usageSummary?.creditsRemaining, usageSummary?.refillAmount, usageSummary?.creditsAllocated, userCredits]);
 
   const handleInspectRepo = async () => {
     if (!repoUrlInput.trim()) return;
@@ -319,7 +430,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     values: Partial<UserSettings[K]>,
     toastMsg?: string
   ) => {
-    const userId = user?.uid || user?.id || 'guest';
+    const userId = user?.uid || user?.id || '';
     const updated = await updateRemoteSettingsCategory(userId, category, values);
     setSettings(updated);
     if (toastMsg) {
@@ -328,30 +439,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  // Search items registry (8 Customize sections + Account & System Controls)
-  const searchItems = useMemo(() => {
+  // Search items registry (Clean user-facing settings)
+  const searchItems: Array<{
+    id: SettingsPageId;
+    title: string;
+    desc: string;
+    icon: any;
+    iconName: InfraIconName;
+    keywords: string;
+  }> = useMemo(() => {
     return [
-      { id: 'personalization', title: 'Personality', desc: 'Behavior, tone, languages, custom instructions', icon: Sliders, keywords: 'personality style instructions hinglish tone length' },
-      { id: 'memory', title: 'Memory', desc: 'Persistent preferences, project memory, controls', icon: Brain, keywords: 'memory context recall facts remember delete' },
-      { id: 'connections', title: 'AI Connections', desc: 'Claude, ChatGPT, Gemini, Codex & API routing', icon: Link2, keywords: 'ai connections openai anthropic claude gemini codex api key routing fallback' },
-      { id: 'plugins', title: 'Plugins', desc: 'Install, enable, disable & configure plugins', icon: Puzzle, keywords: 'plugins tools web search code sandbox vision library github' },
-      { id: 'workspace', title: 'Files & Workspace', desc: 'User-approved files, workspace IDE & directories', icon: FolderOpen, keywords: 'files workspace directory explorer autosave sync backup' },
-      { id: 'devtools', title: 'Developer Tools', desc: 'Terminal, package manager, project & Git tools', icon: Terminal, keywords: 'developer tools terminal git command runner npm pip build' },
-      { id: 'permissions', title: 'Permissions', desc: '15-scope access & approved folder controls', icon: ShieldAlert, keywords: 'permissions security folders revoke scope access' },
-      { id: 'activity', title: 'Activity', desc: 'Real-time actions, agent logs, tasks & errors', icon: Activity, keywords: 'activity logs agent timeline tasks progress errors' },
-      { id: 'account', title: 'Account Profile', desc: 'Display name, avatar, email, UID', icon: User, keywords: 'name profile picture avatar photo email uid' },
-      { id: 'premium', title: 'INFRA Credits & Plan', desc: 'Credits, tier status, top-up controls', icon: Sparkles, keywords: 'premium pro subscription credits billing plans' },
-      { id: 'codex', title: 'Codex Preferences', desc: 'Default coding language & editor behavior', icon: Code2, keywords: 'codex coding programming typescript python auto run' },
-      { id: 'general', title: 'General & Appearance', desc: 'Fast Answers, surface style, pure black theme', icon: Monitor, keywords: 'theme pure black dark fast answers sound motion' },
-      { id: 'usage', title: 'Usage & Limits', desc: 'Token ledger, quota allowance, credit consumption', icon: BarChart3, keywords: 'usage limits stats metrics credits messages tokens' },
-      { id: 'notifications', title: 'Notifications', desc: 'Chat alerts, security notices, permissions', icon: Bell, keywords: 'notifications alerts push sound web' },
-      { id: 'voice', title: 'Voice & Speech', desc: 'Speech voice, speech rate, preview, microphone', icon: Mic, keywords: 'voice speech audio mic tts speed sound' },
-      { id: 'safety', title: 'Safety Settings', desc: 'Safe Search, prompt injection shield, audit log', icon: Shield, keywords: 'safety content moderation filter guardrails prompt shield' },
-      { id: 'security', title: 'Security & Login', desc: 'Password reset, email verification, active sessions', icon: Key, keywords: 'security password email verify login auth' },
-      { id: 'storage', title: 'File Storage', desc: 'Uploaded files list, 350 MB quota, cache', icon: HardDrive, keywords: 'storage files uploads mb bytes cache' },
-      { id: 'privacy', title: 'Privacy Center', desc: 'Export all data, account deletion request', icon: EyeOff, keywords: 'privacy export json download data delete account' },
-      { id: 'history', title: 'History & Conversations', desc: 'Chat history management, clear conversations', icon: History, keywords: 'history chats export clear' },
-      { id: 'ads', title: 'Ads Controls', desc: '100% ad-free experience guarantee', icon: ShieldCheck, keywords: 'ads tracking privacy advertising free' },
+      { id: 'plugins', title: 'Plugins', desc: 'Enable or disable web search, vision & library tools', icon: Puzzle, iconName: 'plugins', keywords: 'plugins tools web search code sandbox vision library' },
+      { id: 'memory', title: 'Memory', desc: 'Persistent preferences, project memory, controls', icon: Brain, iconName: 'memory', keywords: 'memory context recall facts remember delete' },
+      { id: 'personalization', title: 'Personality', desc: 'Default INFRA model, tone, languages, custom instructions', icon: Sliders, iconName: 'personality', keywords: 'personality model atom volt core code vision research style instructions hinglish tone length' },
+      { id: 'email', title: 'Email', desc: 'Connect Gmail inbox & search recent messages', icon: Bell, iconName: 'email', keywords: 'email gmail inbox mail oauth connect read' },
+      { id: 'calendar', title: 'Calendar', desc: 'Connect Google Calendar events & schedules', icon: Clock, iconName: 'calendar', keywords: 'calendar google schedule events meetings reminders' },
+      { id: 'contacts', title: 'Contacts', desc: 'Coming Soon — contact directory sync', icon: User, iconName: 'contacts', keywords: 'contacts address book people sync coming soon' },
+      { id: 'wallet', title: 'Wallet', desc: '500-token wallet, itemized ledger & refill countdown', icon: Sparkles, iconName: 'wallet', keywords: 'wallet tokens balance 500 refill cost history transactions' },
+      { id: 'passwords', title: 'Passwords', desc: 'Coming Soon — encrypted credential vault', icon: Key, iconName: 'passwords', keywords: 'passwords vault credentials keys security coming soon' },
+      { id: 'location', title: 'Location', desc: 'Device geolocation, city & assistant context sharing', icon: Monitor, iconName: 'location', keywords: 'location gps geolocation city region timezone weather context' },
+      { id: 'workspace', title: 'Workspace Preferences', desc: 'Workspace title, autosave & default export format', icon: FolderOpen, iconName: 'hub', keywords: 'workspace autosave export format markdown json pdf' },
+      { id: 'account', title: 'Account Profile', desc: 'Display name, avatar, email, UID', icon: User, iconName: 'account', keywords: 'name profile picture avatar photo email uid' },
+      { id: 'premium', title: 'INFRA Credits & Plan', desc: 'Tokens, tier status, top-up controls', icon: Sparkles, iconName: 'credits', keywords: 'premium subscription credits tokens billing plans' },
+      { id: 'general', title: 'Appearance & General', desc: 'Fast Answers, surface style, pure black theme', icon: Monitor, iconName: 'general', keywords: 'theme pure black dark fast answers sound motion keyboard' },
+      { id: 'usage', title: 'Usage & Limits', desc: 'Token ledger, quota allowance, credit consumption', icon: BarChart3, iconName: 'wallet', keywords: 'usage limits stats metrics credits messages tokens' },
+      { id: 'notifications', title: 'Notifications', desc: 'Chat alerts, security notices, permissions', icon: Bell, iconName: 'notifications', keywords: 'notifications alerts push sound web' },
+      { id: 'voice', title: 'Voice & Speech', desc: 'Speech voice, speech rate, preview, microphone', icon: Mic, iconName: 'voice', keywords: 'voice speech audio mic tts speed sound' },
+      { id: 'safety', title: 'Safety Settings', desc: 'Safe Search, prompt injection shield, audit log', icon: Shield, iconName: 'security', keywords: 'safety content moderation filter guardrails prompt shield' },
+      { id: 'security', title: 'Security & Login', desc: 'Password reset, email verification, active sessions', icon: Key, iconName: 'security', keywords: 'security password email verify login auth' },
+      { id: 'storage', title: 'File Storage', desc: 'Uploaded files list, 350 MB quota, cache', icon: HardDrive, iconName: 'storage', keywords: 'storage files uploads mb bytes cache' },
+      { id: 'privacy', title: 'Privacy Center', desc: 'Export all data, delete account & data', icon: EyeOff, iconName: 'privacy', keywords: 'privacy export json download data delete account' },
+      { id: 'history', title: 'History & Conversations', desc: 'Chat history management, clear conversations', icon: History, iconName: 'history', keywords: 'history chats export clear' },
+      { id: 'ads', title: 'Ads Controls', desc: '100% ad-free experience guarantee', icon: ShieldCheck, iconName: 'ads', keywords: 'ads tracking privacy advertising free' },
     ];
   }, []);
 
@@ -414,7 +533,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const idToken = await auth.currentUser?.getIdToken().catch(() => null);
       const headers: Record<string, string> = {};
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      const res = await fetch('/api/privacy/export', { method: 'POST', headers });
+      const res = await fetch(getApiUrl('/api/privacy/export'), { method: 'POST', headers });
       if (res.ok) {
         const json = await res.json();
         serverPayload = json.data || null;
@@ -424,7 +543,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const fullData = {
       exportedAt: new Date().toISOString(),
       user: {
-        uid: user?.uid || 'guest',
+        uid: user?.uid || '',
         email: user?.email || profileData.email,
         displayName: profileData.fullName || user?.displayName,
       },
@@ -459,7 +578,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const idToken = await auth.currentUser?.getIdToken().catch(() => null);
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      const res = await fetch('/api/library', {
+      const res = await fetch(getApiUrl('/api/library'), {
         method: 'POST',
         headers,
         body: JSON.stringify({ name: file.name, mimeType: file.type || 'text/plain', content })
@@ -485,7 +604,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const idToken = await auth.currentUser?.getIdToken().catch(() => null);
       const headers: Record<string, string> = {};
       if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      const res = await fetch(`/api/library/${encodeURIComponent(docId)}`, { method: 'DELETE', headers });
+      const res = await fetch(getApiUrl(`/api/library/${encodeURIComponent(docId)}`), { method: 'DELETE', headers });
       if (res.ok) {
         setLibraryDocs(prev => prev.filter(d => d.id !== docId));
         setSaveToast("Removed from Private Library");
@@ -708,7 +827,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {searchQuery.trim() ? (
                 <div className="space-y-1">
                   {filteredItems.map((item) => {
-                    const Icon = item.icon;
                     const active = activePage === item.id;
                     return (
                       <button
@@ -719,7 +837,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           active ? 'bg-[#1c1c20] text-white font-semibold border border-[#26262a]' : 'text-zinc-400 hover:text-white hover:bg-[#141416]'
                         )}
                       >
-                        <Icon size={15} className="shrink-0" />
+                        <InfraIcon name={item.iconName} size="xs" />
                         <span className="truncate">{item.title}</span>
                       </button>
                     );
@@ -729,33 +847,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <>
                   <div className="space-y-1">
                     <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                      Customize Hub
+                      Core Integrations &amp; AI
                     </div>
-                    {[
-                      { id: 'personalization', label: 'Personality', icon: Sliders },
-                      { id: 'memory', label: 'Memory', icon: Brain },
-                      { id: 'connections', label: 'AI Connections', icon: Link2 },
-                      { id: 'plugins', label: 'Plugins', icon: Puzzle },
-                      { id: 'workspace', label: 'Files & Workspace', icon: FolderOpen },
-                      { id: 'devtools', label: 'Developer Tools', icon: Terminal },
-                      { id: 'permissions', label: 'Permissions', icon: ShieldAlert },
-                      { id: 'activity', label: 'Activity', icon: Activity },
-                    ].map((nav) => {
-                      const Icon = nav.icon;
+                    {([
+                      { id: 'plugins', label: 'Plugins', iconName: 'plugins' },
+                      { id: 'memory', label: 'Memory', iconName: 'memory' },
+                      { id: 'personalization', label: 'Personality', iconName: 'personality' },
+                      { id: 'email', label: 'Email', iconName: 'email' },
+                      { id: 'calendar', label: 'Calendar', iconName: 'calendar' },
+                      { id: 'contacts', label: 'Contacts', iconName: 'contacts', badge: 'Soon' },
+                      { id: 'wallet', label: 'Wallet', iconName: 'wallet', badge: `${usageSummary?.creditsRemaining ?? userCredits}` },
+                      { id: 'passwords', label: 'Passwords', iconName: 'passwords', badge: 'Soon' },
+                      { id: 'location', label: 'Location', iconName: 'location' },
+                    ] as Array<{ id: SettingsPageId; label: string; iconName: InfraIconName; badge?: string }>).map((nav) => {
                       const active = activePage === nav.id;
                       return (
                         <button
                           key={nav.id}
-                          onClick={() => setActivePage(nav.id as SettingsPageId)}
+                          onClick={() => setActivePage(nav.id)}
                           className={cn(
-                            'w-full min-h-[40px] px-3 py-2 rounded-xl flex items-center gap-2.5 text-left text-xs transition-colors cursor-pointer',
+                            'w-full min-h-[40px] px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left text-xs transition-colors cursor-pointer',
                             active
                               ? 'bg-[#1c1c20] text-white font-semibold border border-[#26262a]'
                               : 'text-zinc-400 hover:text-white hover:bg-[#141416]'
                           )}
                         >
-                          <Icon size={15} className={active ? 'text-white shrink-0' : 'text-zinc-400 shrink-0'} />
-                          <span className="truncate">{nav.label}</span>
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <InfraIcon name={nav.iconName} size="xs" />
+                            <span className="truncate">{nav.label}</span>
+                          </div>
+                          {nav.badge && (
+                            <span className="px-1.5 py-0.5 rounded-md bg-white/5 border border-white/10 text-[9px] font-mono text-zinc-300 shrink-0">
+                              {nav.badge}
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -763,42 +888,65 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                   <div className="space-y-1 pt-2 border-t border-[#26262a]">
                     <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                      Account & Controls
+                      Workspace &amp; System
                     </div>
-                    {[
-                      { id: 'account', label: 'Account', icon: User },
-                      { id: 'usage', label: 'Usage & Credits', icon: BarChart3 },
-                      { id: 'premium', label: 'Credits & Plan', icon: Sparkles },
-                      { id: 'codex', label: 'Codex Config', icon: Code2 },
-                      { id: 'general', label: 'General & Theme', icon: Monitor },
-                      { id: 'voice', label: 'Voice & Speech', icon: Mic },
-                      { id: 'notifications', label: 'Notifications', icon: Bell },
-                      { id: 'safety', label: 'Safety', icon: Shield },
-                      { id: 'security', label: 'Security & Login', icon: Key },
-                      { id: 'storage', label: 'File Storage', icon: HardDrive },
-                      { id: 'privacy', label: 'Privacy Center', icon: EyeOff },
-                      { id: 'history', label: 'History & Data', icon: History },
-                      { id: 'ads', label: 'Ads Controls', icon: ShieldCheck },
-                    ].map((nav) => {
-                      const Icon = nav.icon;
+                    {([
+                      { id: 'account', label: 'Account', iconName: 'account' },
+                      { id: 'workspace', label: 'Workspace & Export', iconName: 'hub' },
+                      { id: 'general', label: 'Appearance', iconName: 'general' },
+                      { id: 'voice', label: 'Voice & Speech', iconName: 'voice' },
+                      { id: 'usage', label: 'Usage & Limits', iconName: 'credits' },
+                      { id: 'premium', label: 'Tokens & Plan', iconName: 'credits' },
+                      { id: 'notifications', label: 'Notifications', iconName: 'notifications' },
+                      { id: 'safety', label: 'Safety', iconName: 'security' },
+                      { id: 'security', label: 'Security & Login', iconName: 'security' },
+                      { id: 'storage', label: 'File Storage', iconName: 'storage' },
+                      { id: 'privacy', label: 'Privacy Center', iconName: 'privacy' },
+                      { id: 'history', label: 'History & Data', iconName: 'history' },
+                      { id: 'ads', label: 'Ads Controls', iconName: 'ads' },
+                    ] as Array<{ id: SettingsPageId; label: string; iconName: InfraIconName }>).map((nav) => {
                       const active = activePage === nav.id;
                       return (
                         <button
                           key={nav.id}
-                          onClick={() => setActivePage(nav.id as SettingsPageId)}
+                          onClick={() => setActivePage(nav.id)}
                           className={cn(
-                            'w-full min-h-[38px] px-3 py-1.5 rounded-xl flex items-center gap-2.5 text-left text-xs transition-colors cursor-pointer',
+                            'w-full min-h-[38px] px-2.5 py-1.5 rounded-xl flex items-center gap-2.5 text-left text-xs transition-colors cursor-pointer',
                             active
                               ? 'bg-[#1c1c20] text-white font-semibold border border-[#26262a]'
                               : 'text-zinc-400 hover:text-white hover:bg-[#141416]'
                           )}
                         >
-                          <Icon size={14} className="shrink-0" />
+                          <InfraIcon name={nav.iconName} size="xs" />
                           <span className="truncate">{nav.label}</span>
                         </button>
                       );
                     })}
                   </div>
+
+                  {onOpenLegal && (
+                    <div className="space-y-1 pt-2 border-t border-[#26262a]">
+                      <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Legal
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenLegal('privacy')}
+                        className="w-full min-h-[36px] px-2.5 py-1.5 rounded-xl flex items-center gap-2.5 text-left text-xs text-zinc-400 hover:text-white hover:bg-[#141416] transition-colors cursor-pointer"
+                      >
+                        <InfraIcon name="privacy" size="xs" />
+                        <span>Privacy Policy</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenLegal('terms')}
+                        className="w-full min-h-[36px] px-2.5 py-1.5 rounded-xl flex items-center gap-2.5 text-left text-xs text-zinc-400 hover:text-white hover:bg-[#141416] transition-colors cursor-pointer"
+                      >
+                        <InfraIcon name="legal" size="xs" />
+                        <span>Terms &amp; Conditions</span>
+                      </button>
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -820,14 +968,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {activePage !== 'menu' && (
               <div className="md:hidden flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
                 {[
-                  { id: 'personalization', label: 'Personality' },
-                  { id: 'memory', label: 'Memory' },
-                  { id: 'connections', label: 'AI Connections' },
                   { id: 'plugins', label: 'Plugins' },
-                  { id: 'workspace', label: 'Files' },
-                  { id: 'devtools', label: 'DevTools' },
-                  { id: 'permissions', label: 'Permissions' },
-                  { id: 'activity', label: 'Activity' },
+                  { id: 'memory', label: 'Memory' },
+                  { id: 'personalization', label: 'Personality' },
+                  { id: 'email', label: 'Email' },
+                  { id: 'calendar', label: 'Calendar' },
+                  { id: 'contacts', label: 'Contacts' },
+                  { id: 'wallet', label: 'Wallet' },
+                  { id: 'passwords', label: 'Passwords' },
+                  { id: 'location', label: 'Location' },
+                  { id: 'account', label: 'Account' },
+                  { id: 'security', label: 'Security' },
+                  { id: 'general', label: 'Appearance' },
                 ].map((tab) => (
                   <button
                     key={tab.id}
@@ -879,133 +1031,134 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     ) : (
                       <div className="bg-[#141416] border border-[#26262a] rounded-2xl divide-y divide-[#26262a] overflow-hidden">
-                        {filteredItems.map(item => {
-                          const Icon = item.icon;
-                          return (
-                            <button
-                              key={item.id}
-                              onClick={() => {
-                                setActivePage(item.id as SettingsPageId);
-                                setSearchQuery('');
-                              }}
-                              className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between text-left hover:bg-[#1c1c20] transition-colors cursor-pointer"
-                            >
-                              <div className="flex items-center gap-3">
-                                <div className="w-9 h-9 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-white">
-                                  <Icon size={16} />
-                                </div>
-                                <div>
-                                  <div className="text-xs font-semibold text-white">{item.title}</div>
-                                  <div className="text-[11px] text-zinc-400">{item.desc}</div>
-                                </div>
+                        {filteredItems.map(item => (
+                          <button
+                            key={item.id}
+                            onClick={() => {
+                              setActivePage(item.id as SettingsPageId);
+                              setSearchQuery('');
+                            }}
+                            className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between text-left hover:bg-[#1c1c20] transition-colors cursor-pointer"
+                          >
+                            <div className="flex items-center gap-3">
+                              <InfraIcon name={item.iconName} size="sm" />
+                              <div>
+                                <div className="text-xs font-semibold text-white">{item.title}</div>
+                                <div className="text-[11px] text-zinc-400">{item.desc}</div>
                               </div>
-                              <ChevronRight size={16} className="text-zinc-500" />
-                            </button>
-                          );
-                        })}
+                            </div>
+                            <ChevronRight size={16} className="text-zinc-500" />
+                          </button>
+                        ))}
                       </div>
                     )}
                   </div>
                 ) : (
                   <div className="space-y-6">
-                    {/* 8 Core Customize & Integrations Cards Grid */}
+                    {/* User Personalization & Core Integrations Grid */}
                     <div className="space-y-3">
                       <div className="flex items-center justify-between px-1">
                         <div>
-                          <h2 className="text-sm font-bold text-white tracking-tight">Customize & Integrations</h2>
-                          <p className="text-xs text-zinc-400">Configure AI providers, workspace access, developer tools, and assistant behavior.</p>
+                          <h2 className="text-sm font-bold text-white tracking-tight">Customize &amp; Integrations</h2>
+                          <p className="text-xs text-zinc-400">Configure INFRA plugins, memory, personality, email, calendar, wallet, and location.</p>
                         </div>
-                        {onOpenWorkspace && (
-                          <button
-                            onClick={() => {
-                              onClose();
-                              onOpenWorkspace();
-                            }}
-                            className="hidden sm:inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl bg-[#141416] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-semibold text-white transition-colors cursor-pointer"
-                          >
-                            <FolderOpen size={14} />
-                            <span>Open Workspace IDE</span>
-                          </button>
-                        )}
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        {[
-                          {
-                            id: 'personalization',
-                            title: 'Personality',
-                            desc: `${settings.personalization.aiStyle} tone · ${settings.personalization.language}`,
-                            icon: Sliders,
-                          },
-                          {
-                            id: 'memory',
-                            title: 'Memory',
-                            desc: settings.memory.enabled ? `${memories.length} memories active` : 'Memory disabled',
-                            icon: Brain,
-                          },
-                          {
-                            id: 'connections',
-                            title: 'AI Connections',
-                            desc: 'Claude, ChatGPT, Gemini & Codex routing',
-                            icon: Link2,
-                          },
-                          {
-                            id: 'plugins',
-                            title: 'Plugins',
-                            desc: 'Web search, private library & sandboxes',
-                            icon: Puzzle,
-                          },
-                          {
-                            id: 'workspace',
-                            title: 'Files & Workspace',
-                            desc: settings.workspace.name || 'Approved folders & project files',
-                            icon: FolderOpen,
-                          },
-                          {
-                            id: 'devtools',
-                            title: 'Developer Tools',
-                            desc: 'Sandboxed terminal, packages & Git status',
-                            icon: Terminal,
-                          },
-                          {
-                            id: 'permissions',
-                            title: 'Permissions',
-                            desc: 'Review 15 workspace & tool access scopes',
-                            icon: ShieldAlert,
-                          },
-                          {
-                            id: 'activity',
-                            title: 'Activity',
-                            desc: 'Real-time agent execution, logs & errors',
-                            icon: Activity,
-                          },
-                        ].map((card) => {
-                          const Icon = card.icon;
-                          return (
-                            <button
-                              key={card.id}
-                              onClick={() => setActivePage(card.id as SettingsPageId)}
-                              className="min-h-[76px] p-4 rounded-2xl bg-[#141416] hover:bg-[#1a1a1e] border border-[#26262a] hover:border-[#3a3a42] text-left flex items-center justify-between gap-3 transition-colors cursor-pointer group"
-                            >
-                              <div className="flex items-center gap-3.5 min-w-0">
-                                <div className="w-10 h-10 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-zinc-200 group-hover:text-white shrink-0">
-                                  <Icon size={18} />
+                        {(() => {
+                          const gmailInt = integrationsList.find((i) => i.id === 'gmail');
+                          const calInt = integrationsList.find((i) => i.id === 'google_calendar');
+                          const liveTokens = usageSummary?.creditsRemaining ?? userCredits;
+                          const locLabel = settings.location?.city
+                            ? [settings.location.city, settings.location.country].filter(Boolean).join(', ')
+                            : 'Not configured';
+                          return [
+                            {
+                              id: 'plugins',
+                              title: 'Plugins',
+                              desc: 'Connected apps, web search & private library',
+                              iconName: 'plugins' as InfraIconName,
+                            },
+                            {
+                              id: 'memory',
+                              title: 'Memory',
+                              desc: settings.memory.enabled ? `${memories.length} memories active` : 'Memory disabled',
+                              iconName: 'memory' as InfraIconName,
+                            },
+                            {
+                              id: 'personalization',
+                              title: 'Personality',
+                              desc: `${settings.personalization.aiStyle} tone · ${settings.personalization.language}`,
+                              iconName: 'personality' as InfraIconName,
+                            },
+                            {
+                              id: 'email',
+                              title: 'Email',
+                              desc: gmailInt?.connected ? `Connected (${gmailInt.accountLabel || 'Gmail'})` : 'Connect Gmail (read-only)',
+                              iconName: 'email' as InfraIconName,
+                            },
+                            {
+                              id: 'calendar',
+                              title: 'Calendar',
+                              desc: calInt?.connected ? `Connected (${calInt.accountLabel || 'Calendar'})` : 'Connect Google Calendar',
+                              iconName: 'calendar' as InfraIconName,
+                            },
+                            {
+                              id: 'contacts',
+                              title: 'Contacts',
+                              desc: 'Coming Soon',
+                              iconName: 'contacts' as InfraIconName,
+                              badge: 'Coming Soon',
+                            },
+                            {
+                              id: 'wallet',
+                              title: 'Wallet',
+                              desc: `${liveTokens} / 500 tokens available`,
+                              iconName: 'wallet' as InfraIconName,
+                            },
+                            {
+                              id: 'passwords',
+                              title: 'Passwords',
+                              desc: 'Coming Soon',
+                              iconName: 'passwords' as InfraIconName,
+                              badge: 'Coming Soon',
+                            },
+                            {
+                              id: 'location',
+                              title: 'Location',
+                              desc: settings.location?.shareWithAssistant ? `Shared · ${locLabel}` : locLabel,
+                              iconName: 'location' as InfraIconName,
+                            },
+                          ];
+                        })().map((card) => (
+                          <button
+                            key={card.id}
+                            onClick={() => setActivePage(card.id as SettingsPageId)}
+                            className="min-h-[76px] p-4 rounded-2xl bg-[#141416] hover:bg-[#1a1a1e] border border-[#26262a] hover:border-[#3a3a42] text-left flex items-center justify-between gap-3 transition-colors cursor-pointer group"
+                          >
+                            <div className="flex items-center gap-3.5 min-w-0">
+                              <InfraIcon name={card.iconName} size="md" />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-xs font-semibold text-white truncate">{card.title}</span>
+                                  {card.badge && (
+                                    <span className="px-1.5 py-0.5 rounded-md bg-white/5 border border-white/10 text-[9px] font-semibold text-zinc-400 shrink-0">
+                                      {card.badge}
+                                    </span>
+                                  )}
                                 </div>
-                                <div className="min-w-0">
-                                  <div className="text-xs font-semibold text-white truncate">{card.title}</div>
-                                  <div className="text-[11px] text-zinc-400 truncate mt-0.5">{card.desc}</div>
-                                </div>
+                                <div className="text-[11px] text-zinc-400 truncate mt-0.5">{card.desc}</div>
                               </div>
-                              <ChevronRight size={16} className="text-zinc-500 group-hover:text-zinc-300 shrink-0" />
-                            </button>
-                          );
-                        })}
+                            </div>
+                            <ChevronRight size={16} className="text-zinc-500 group-hover:text-zinc-300 shrink-0" />
+                          </button>
+                        ))}
                       </div>
                     </div>
 
                     {/* Account & System Settings Group */}
                     <div className="space-y-2.5">
-                      <div className="text-[11px] font-semibold text-zinc-500 uppercase tracking-wider px-1">Account & System</div>
+                      <div className="text-[11px] font-semibold text-zinc-500 uppercase tracking-wider px-1">Account &amp; System</div>
                       <div className="bg-[#141416] border border-[#26262a] rounded-2xl divide-y divide-[#26262a] overflow-hidden">
                         <button 
                           onClick={() => setActivePage('account')}
@@ -1021,48 +1174,83 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             </div>
                             <div className="min-w-0">
                               <div className="text-xs font-semibold text-white truncate">{profileData.fullName || user?.displayName || settings.account.displayName}</div>
-                              <div className="text-[11px] text-zinc-400 truncate">{user?.email || profileData.email || (isGuest ? 'Guest session' : settings.account.email)}</div>
+                              <div className="text-[11px] text-zinc-400 truncate">{user?.email || profileData.email || settings.account.email || 'Account email'}</div>
                             </div>
                           </div>
                           <ChevronRight size={16} className="text-zinc-500 shrink-0" />
                         </button>
 
-                        {[
-                          { id: 'usage', title: 'Usage & Credits', desc: `${userCredits} credits remaining · server-verified ledger`, icon: BarChart3 },
-                          { id: 'premium', title: 'Plan & Credit Top-Up', desc: `Current tier: ${settings.premium.status}`, icon: Sparkles },
-                          { id: 'codex', title: 'Codex Preferences', desc: `Default language: ${settings.codex.defaultLanguage}`, icon: Code2 },
-                          { id: 'general', title: 'General & Appearance', desc: 'Fast Answers, keyboard & motion', icon: Monitor },
-                          { id: 'voice', title: 'Voice & Speech', desc: `${settings.voice.voiceName} · ${settings.voice.speechRate}x`, icon: Mic },
-                          { id: 'notifications', title: 'Notifications', desc: settings.notifications.enabled ? 'Enabled' : 'Disabled', icon: Bell },
-                          { id: 'safety', title: 'Safety & Guardrails', desc: 'Content protection & audit events', icon: Shield },
-                          { id: 'security', title: 'Security & Login', desc: 'Password reset, email verification', icon: Key },
-                          { id: 'storage', title: 'File Storage', desc: '350 MB private cloud quota', icon: HardDrive },
-                          { id: 'privacy', title: 'Privacy Center', desc: 'Export JSON data & deletion controls', icon: EyeOff },
-                          { id: 'history', title: 'History & Conversations', desc: `${sessions.length} stored conversations`, icon: History },
-                          { id: 'ads', title: 'Ads Controls', desc: 'Zero ads, zero trackers', icon: ShieldCheck },
-                        ].map((row) => {
-                          const Icon = row.icon;
-                          return (
-                            <button
-                              key={row.id}
-                              onClick={() => setActivePage(row.id as SettingsPageId)}
-                              className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between hover:bg-[#1c1c20] transition-colors text-left cursor-pointer"
-                            >
-                              <div className="flex items-center gap-3 min-w-0">
-                                <div className="w-8 h-8 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-zinc-300 shrink-0">
-                                  <Icon size={15} />
-                                </div>
-                                <div className="min-w-0">
-                                  <div className="text-xs font-semibold text-white truncate">{row.title}</div>
-                                  <div className="text-[11px] text-zinc-400 truncate">{row.desc}</div>
-                                </div>
+                        {([
+                          { id: 'workspace', title: 'Workspace & Export', desc: settings.workspace.name || 'Autosave & export preferences', iconName: 'hub' },
+                          { id: 'general', title: 'Appearance & General', desc: 'Pure black theme, Fast Answers & keyboard', iconName: 'general' },
+                          { id: 'voice', title: 'Voice & Speech', desc: `${settings.voice.voiceName} · ${settings.voice.speechRate}x`, iconName: 'voice' },
+                          { id: 'usage', title: 'Usage & Limits', desc: `${usageSummary?.creditsRemaining ?? userCredits} / 500 tokens remaining`, iconName: 'credits' },
+                          { id: 'premium', title: 'Plan & Token Top-Up', desc: `Current tier: ${settings.premium.status}`, iconName: 'credits' },
+                          { id: 'notifications', title: 'Notifications', desc: settings.notifications.enabled ? 'Enabled' : 'Disabled', iconName: 'notifications' },
+                          { id: 'safety', title: 'Safety & Guardrails', desc: 'Content protection & audit events', iconName: 'security' },
+                          { id: 'security', title: 'Security & Login', desc: 'Password reset & email verification', iconName: 'security' },
+                          { id: 'storage', title: 'File Storage', desc: '350 MB private cloud quota', iconName: 'storage' },
+                          { id: 'privacy', title: 'Privacy Center', desc: 'Export JSON data & account deletion', iconName: 'privacy' },
+                          { id: 'history', title: 'History & Conversations', desc: `${sessions.length} stored conversations`, iconName: 'history' },
+                          { id: 'ads', title: 'Ads Controls', desc: 'Zero ads, zero trackers', iconName: 'ads' },
+                        ] as Array<{ id: SettingsPageId; title: string; desc: string; iconName: InfraIconName }>).map((row) => (
+                          <button
+                            key={row.id}
+                            onClick={() => setActivePage(row.id)}
+                            className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between hover:bg-[#1c1c20] transition-colors text-left cursor-pointer"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <InfraIcon name={row.iconName} size="sm" />
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-white truncate">{row.title}</div>
+                                <div className="text-[11px] text-zinc-400 truncate">{row.desc}</div>
                               </div>
-                              <ChevronRight size={16} className="text-zinc-500 shrink-0" />
-                            </button>
-                          );
-                        })}
+                            </div>
+                            <ChevronRight size={16} className="text-zinc-500 shrink-0" />
+                          </button>
+                        ))}
                       </div>
                     </div>
+
+                    {onOpenLegal && (
+                      <div className="space-y-2.5">
+                        <div className="text-[11px] font-semibold text-zinc-500 uppercase tracking-wider px-1">Legal</div>
+                        <div className="bg-[#141416] border border-[#26262a] rounded-2xl divide-y divide-[#26262a] overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() => onOpenLegal('privacy')}
+                            className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between hover:bg-[#1c1c20] transition-colors text-left cursor-pointer"
+                          >
+                            <div className="flex items-center gap-3">
+                              <div className="w-8 h-8 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-zinc-300 shrink-0">
+                                <ShieldCheck size={15} />
+                              </div>
+                              <div>
+                                <div className="text-xs font-semibold text-white">Privacy Policy</div>
+                                <div className="text-[11px] text-zinc-400">How INFRA stores and protects your data</div>
+                              </div>
+                            </div>
+                            <ChevronRight size={16} className="text-zinc-500 shrink-0" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenLegal('terms')}
+                            className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between hover:bg-[#1c1c20] transition-colors text-left cursor-pointer"
+                          >
+                            <div className="flex items-center gap-3">
+                              <div className="w-8 h-8 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-zinc-300 shrink-0">
+                                <FileText size={15} />
+                              </div>
+                              <div>
+                                <div className="text-xs font-semibold text-white">Terms &amp; Conditions</div>
+                                <div className="text-[11px] text-zinc-400">Service usage rules and account responsibilities</div>
+                              </div>
+                            </div>
+                            <ChevronRight size={16} className="text-zinc-500 shrink-0" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Log out button (mobile view / quick access) */}
                     <div className="md:hidden bg-[#141416] border border-[#26262a] rounded-2xl overflow-hidden">
@@ -1088,10 +1276,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             ) : (
               /* Sub-Pages Renderer */
               <div className="space-y-6">
-                {activePage === 'connections' && <AiConnectionsTab isGuest={isGuest} />}
-                {activePage === 'permissions' && <PermissionCenterTab isGuest={isGuest} />}
-                {activePage === 'devtools' && <DeveloperToolsTab isGuest={isGuest} />}
-                {activePage === 'activity' && <ActivityTimelineTab isGuest={isGuest} />}
               {/* ACCOUNT SUB-PAGE */}
               {activePage === 'account' && (
                 <div className="space-y-6">
@@ -1125,10 +1309,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                       <div className="flex-1 min-w-0">
                         <h3 className="text-sm font-bold text-white truncate">{profileData.fullName || user?.displayName || 'User'}</h3>
-                        <p className="text-xs text-[#A0A0A0] truncate">{user?.email || profileData.email || 'guest@infra.ai'}</p>
-                        <span className="inline-block mt-1 text-[10px] bg-[#4285f4]/15 text-[#4285f4] px-2 py-0.5 rounded font-mono">
-                          {user?.uid ? `UID: ${user.uid.slice(0, 10)}...` : 'Guest Session'}
-                        </span>
+                        <p className="text-xs text-[#A0A0A0] truncate">{user?.email || profileData.email || 'No email on file'}</p>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                          <span className="inline-block text-[10px] bg-[#4285f4]/15 text-[#4285f4] px-2 py-0.5 rounded font-mono">
+                            {user?.uid ? `UID: ${user.uid.slice(0, 10)}...` : 'Signed out'}
+                          </span>
+                          {auth.currentUser?.emailVerified && (
+                            <span className="inline-flex items-center gap-1 text-[10px] bg-emerald-500/15 text-emerald-400 px-2 py-0.5 rounded font-semibold">
+                              <CheckCircle2 size={10} />
+                              <span>Verified</span>
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -1160,42 +1352,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
 
-              {/* WORKSPACE & FILES SUB-PAGE */}
+              {/* WORKSPACE PREFERENCES SUB-PAGE */}
               {activePage === 'workspace' && (
                 <div className="space-y-4">
-                  <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div className="space-y-1">
-                      <div className="text-xs font-bold text-white flex items-center gap-2">
-                        <FolderOpen size={16} className="text-blue-400" />
-                        <span>AI Workspace File Explorer & IDE</span>
-                      </div>
-                      <p className="text-[11px] text-zinc-400">
-                        Edit project files, view version diffs, search workspace contents, import/export ZIP archives, and run autonomous agent tasks.
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setActivePage('permissions')}
-                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#0c0c0e] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-semibold text-zinc-200 transition-colors cursor-pointer"
-                      >
-                        Folder Permissions
-                      </button>
-                      {onOpenWorkspace && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onClose();
-                            onOpenWorkspace();
-                          }}
-                          className="min-h-[40px] px-4 py-2 rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-xs font-bold text-white transition-colors cursor-pointer"
-                        >
-                          Open Workspace IDE
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
                   <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
                     <div className="space-y-1">
                       <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Workspace Title</label>
@@ -1312,17 +1471,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div className="space-y-1.5">
-                        <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Default AI Provider Routing</label>
+                        <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Default INFRA Model</label>
                         <select
-                          value={settings.personalization.provider || 'auto'}
-                          onChange={(e) => handleUpdate('personalization', { provider: e.target.value as any }, "Routing profile updated")}
+                          value={settings.personalization.defaultModel || 'atom'}
+                          onChange={(e) => handleUpdate('personalization', { defaultModel: e.target.value as any }, "Default model updated")}
                           className="w-full px-3 py-2 bg-[#0c0c0e] border border-[#26262a] rounded-xl text-xs text-white focus:outline-none"
                         >
-                          <option value="auto">Auto (Intelligent Task Routing)</option>
-                          <option value="claude">Claude (Anthropic)</option>
-                          <option value="chatgpt">ChatGPT (OpenAI)</option>
-                          <option value="gemini">Gemini (Google)</option>
-                          <option value="codex">Codex (OpenAI Coding)</option>
+                          {INFRA_MODEL_CATALOG.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name} — {m.tagline}
+                            </option>
+                          ))}
                         </select>
                       </div>
 
@@ -1363,8 +1522,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                     <div className="flex items-center justify-between pt-1">
                       <div>
-                        <div className="text-xs font-bold text-white">Allow Automatic Engine Failover</div>
-                        <div className="text-[11px] text-[#A0A0A0]">Seamlessly switch to backup INFRA models if the active engine is busy</div>
+                        <div className="text-xs font-bold text-white">Automatic Availability Failover</div>
+                        <div className="text-[11px] text-[#A0A0A0]">Seamlessly keep your conversation running if an engine experiences temporary load</div>
                       </div>
                       <input
                         type="checkbox"
@@ -1484,9 +1643,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {/* PLUGINS & PRIVATE LIBRARY SUB-PAGE */}
               {activePage === 'plugins' && (
                 <div className="space-y-6">
+                  {/* 13-Integration Connected Plugins Directory */}
+                  <PluginsDirectoryPanel
+                    onStatusNotice={(msg) => {
+                      setSaveToast(msg);
+                      setTimeout(() => setSaveToast(null), 2500);
+                    }}
+                  />
+
                   {/* Plugin Directory */}
                   <div className="space-y-2">
-                    <div className="text-xs font-bold text-white uppercase tracking-wider">Tools & Search Grounding</div>
+                    <div className="text-xs font-bold text-white uppercase tracking-wider">Tools &amp; Search Grounding</div>
                     <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl divide-y divide-[#414141] overflow-hidden">
                       {[
                         { key: 'webGrounding', label: 'Live Web Search Grounding', desc: 'Real-time live internet search & verified web citations', icon: ExternalLink },
@@ -1691,55 +1858,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
 
-              {/* CODEX SUB-PAGE */}
-              {activePage === 'codex' && (
-                <div className="space-y-4">
-                  <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl p-5 space-y-4">
-                    <div className="space-y-1.5">
-                      <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Preferred Programming Language</label>
-                      <select 
-                        value={settings.codex.defaultLanguage}
-                        onChange={(e) => handleUpdate('codex', { defaultLanguage: e.target.value }, "Default language set")}
-                        className="w-full px-3 py-2 bg-[#1A1A1A] border border-[#414141] rounded-xl text-xs text-white focus:outline-none"
-                      >
-                        <option value="TypeScript">TypeScript (Modern Typed JS)</option>
-                        <option value="Python">Python (Data, Scripts & AI)</option>
-                        <option value="JavaScript">JavaScript (ESNext)</option>
-                        <option value="C++">C++ (Systems & Games)</option>
-                        <option value="HTML/CSS">HTML5 & Tailwind CSS</option>
-                        <option value="SQL">PostgreSQL / SQL</option>
-                      </select>
-                    </div>
-
-                    <div className="flex items-center justify-between pt-2">
-                      <div>
-                        <div className="text-xs font-bold text-white">Auto-Run Code Sandboxes</div>
-                        <div className="text-[11px] text-[#A0A0A0]">Immediately render preview when code finishes generation</div>
-                      </div>
-                      <input 
-                        type="checkbox" 
-                        checked={settings.codex.autoRunCode} 
-                        onChange={(e) => handleUpdate('codex', { autoRunCode: e.target.checked }, "Code runner preference saved")}
-                        className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
-                      />
-                    </div>
-
-                    <div className="flex items-center justify-between pt-2">
-                      <div>
-                        <div className="text-xs font-bold text-white">Show Code Line Numbers</div>
-                        <div className="text-[11px] text-[#A0A0A0]">Display gutter numbering in code blocks</div>
-                      </div>
-                      <input 
-                        type="checkbox" 
-                        checked={settings.codex.showLineNumbers} 
-                        onChange={(e) => handleUpdate('codex', { showLineNumbers: e.target.checked }, "Line numbers updated")}
-                        className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-
               {/* GENERAL & APPEARANCE SUB-PAGE */}
               {activePage === 'general' && (
                 <div className="space-y-4">
@@ -1813,6 +1931,735 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
 
+              {/* EMAIL (GMAIL) SUB-PAGE */}
+              {activePage === 'email' && (() => {
+                const gmailInt = integrationsList.find((i) => i.id === 'gmail');
+                return (
+                  <div className="space-y-4">
+                    <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <InfraIcon name="email" size="md" />
+                          <div className="min-w-0">
+                            <div className="text-sm font-bold text-white flex items-center gap-2">
+                              <span>Gmail Integration</span>
+                              <span
+                                className={cn(
+                                  'px-2 py-0.5 rounded-full text-[10px] font-semibold border',
+                                  gmailInt?.connected
+                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                    : 'bg-zinc-800 text-zinc-400 border-[#26262a]'
+                                )}
+                              >
+                                {gmailInt?.connected ? 'Connected' : 'Not Connected'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-zinc-400 truncate">
+                              {gmailInt?.connected
+                                ? `Signed in as ${gmailInt.accountEmail || gmailInt.accountLabel || 'Google account'} (read-only scope)`
+                                : 'Connect Gmail with read-only OAuth scope to query threads inside INFRA.'}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {gmailInt?.connected ? (
+                            <button
+                              type="button"
+                              disabled={isEmailBusy}
+                              onClick={async () => {
+                                setIsEmailBusy(true);
+                                const res = await disconnectIntegrationPlugin('gmail');
+                                setIsEmailBusy(false);
+                                if (res.ok && res.integrations) {
+                                  setIntegrationsList(res.integrations);
+                                  setEmailResults([]);
+                                  setSaveToast('Gmail disconnected');
+                                  setTimeout(() => setSaveToast(null), 2500);
+                                } else {
+                                  setActionError(res.error || 'Failed to disconnect Gmail.');
+                                }
+                              }}
+                              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              Disconnect
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isEmailBusy}
+                              onClick={async () => {
+                                setIsEmailBusy(true);
+                                const res = await connectGoogleWorkspacePlugin('gmail');
+                                setIsEmailBusy(false);
+                                if (res.ok) {
+                                  if (res.integrations) setIntegrationsList(res.integrations);
+                                  else await loadIntegrationsState(true);
+                                  setSaveToast(`Connected Gmail (${res.accountLabel || 'Google'})`);
+                                  setTimeout(() => setSaveToast(null), 2500);
+                                } else {
+                                  setActionError(res.message || 'Gmail connection failed.');
+                                }
+                              }}
+                              className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              {isEmailBusy ? 'Connecting...' : 'Connect Gmail'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {integrationsError && (
+                        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200">
+                          {integrationsError}
+                        </div>
+                      )}
+
+                      {gmailInt?.connected && (
+                        <>
+                          <div className="pt-3 border-t border-[#26262a] space-y-3">
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <div className="text-xs font-semibold text-white">Enable Gmail Tool</div>
+                                <div className="text-[11px] text-zinc-400">Allow assistant requests to inspect Gmail when needed</div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(gmailInt.enabled)}
+                                onChange={async (e) => {
+                                  const res = await updateIntegrationPluginSettings('gmail', { enabled: e.target.checked });
+                                  if (res.ok && res.integrations) {
+                                    setIntegrationsList(res.integrations);
+                                    setSaveToast('Gmail plugin state saved');
+                                    setTimeout(() => setSaveToast(null), 2000);
+                                  }
+                                }}
+                                className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <div className="text-xs font-semibold text-white">Auto-Context Grounding</div>
+                                <div className="text-[11px] text-zinc-400">Attach relevant email context on matching queries</div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(gmailInt.settings?.autoContext)}
+                                onChange={async (e) => {
+                                  const res = await updateIntegrationPluginSettings('gmail', { settings: { autoContext: e.target.checked } });
+                                  if (res.ok && res.integrations) {
+                                    setIntegrationsList(res.integrations);
+                                    setSaveToast('Gmail context preference saved');
+                                    setTimeout(() => setSaveToast(null), 2000);
+                                  }
+                                }}
+                                className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="pt-3 border-t border-[#26262a] space-y-2.5">
+                            <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Live Inbox Check</div>
+                            <div className="flex gap-2">
+                              <input
+                                type="text"
+                                value={emailQuery}
+                                onChange={(e) => setEmailQuery(e.target.value)}
+                                placeholder="Filter subjects or senders (optional)..."
+                                className="flex-1 px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#4285f4]"
+                              />
+                              <button
+                                type="button"
+                                disabled={isEmailBusy}
+                                onClick={async () => {
+                                  setIsEmailBusy(true);
+                                  const qRes = await queryIntegrationPlugin('gmail', emailQuery.trim());
+                                  setIsEmailBusy(false);
+                                  setEmailResults(qRes.items || []);
+                                  setEmailStatusMsg(qRes.message || null);
+                                  if (!qRes.ok && qRes.message) setActionError(qRes.message);
+                                }}
+                                className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#1c1c20] hover:bg-[#26262c] border border-[#32323a] text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+                              >
+                                {isEmailBusy ? 'Loading...' : 'Check Inbox'}
+                              </button>
+                            </div>
+                            {emailStatusMsg && <div className="text-[11px] text-zinc-400">{emailStatusMsg}</div>}
+                            {emailResults.length > 0 && (
+                              <div className="bg-[#0c0c0e] border border-[#26262a] rounded-xl divide-y divide-[#26262a] max-h-56 overflow-y-auto custom-scrollbar">
+                                {emailResults.map((item, idx) => (
+                                  <div key={`mail-${idx}`} className="px-3 py-2.5 text-xs">
+                                    <div className="font-semibold text-white truncate">{item.title}</div>
+                                    {item.subtitle && <div className="text-[11px] text-zinc-400 truncate mt-0.5">{item.subtitle}</div>}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* CALENDAR (GOOGLE CALENDAR) SUB-PAGE */}
+              {activePage === 'calendar' && (() => {
+                const calInt = integrationsList.find((i) => i.id === 'google_calendar');
+                return (
+                  <div className="space-y-4">
+                    <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <InfraIcon name="calendar" size="md" />
+                          <div className="min-w-0">
+                            <div className="text-sm font-bold text-white flex items-center gap-2">
+                              <span>Google Calendar</span>
+                              <span
+                                className={cn(
+                                  'px-2 py-0.5 rounded-full text-[10px] font-semibold border',
+                                  calInt?.connected
+                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                    : 'bg-zinc-800 text-zinc-400 border-[#26262a]'
+                                )}
+                              >
+                                {calInt?.connected ? 'Connected' : 'Not Connected'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-zinc-400 truncate">
+                              {calInt?.connected
+                                ? `Synced with ${calInt.accountEmail || calInt.accountLabel || 'Google Calendar'}`
+                                : 'Authorize Google Calendar to inspect upcoming events inside INFRA.'}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {calInt?.connected ? (
+                            <button
+                              type="button"
+                              disabled={isCalendarBusy}
+                              onClick={async () => {
+                                setIsCalendarBusy(true);
+                                const res = await disconnectIntegrationPlugin('google_calendar');
+                                setIsCalendarBusy(false);
+                                if (res.ok && res.integrations) {
+                                  setIntegrationsList(res.integrations);
+                                  setCalendarResults([]);
+                                  setSaveToast('Google Calendar disconnected');
+                                  setTimeout(() => setSaveToast(null), 2500);
+                                } else {
+                                  setActionError(res.error || 'Failed to disconnect Calendar.');
+                                }
+                              }}
+                              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              Disconnect
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isCalendarBusy}
+                              onClick={async () => {
+                                setIsCalendarBusy(true);
+                                const res = await connectGoogleWorkspacePlugin('google_calendar');
+                                setIsCalendarBusy(false);
+                                if (res.ok) {
+                                  if (res.integrations) setIntegrationsList(res.integrations);
+                                  else await loadIntegrationsState(true);
+                                  setSaveToast(`Connected Calendar (${res.accountLabel || 'Google'})`);
+                                  setTimeout(() => setSaveToast(null), 2500);
+                                } else {
+                                  setActionError(res.message || 'Google Calendar connection failed.');
+                                }
+                              }}
+                              className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              {isCalendarBusy ? 'Connecting...' : 'Connect Calendar'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {calInt?.connected && (
+                        <>
+                          <div className="pt-3 border-t border-[#26262a] space-y-3">
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <div className="text-xs font-semibold text-white">Enable Calendar Tool</div>
+                                <div className="text-[11px] text-zinc-400">Allow assistant access to view connected events</div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(calInt.enabled)}
+                                onChange={async (e) => {
+                                  const res = await updateIntegrationPluginSettings('google_calendar', { enabled: e.target.checked });
+                                  if (res.ok && res.integrations) {
+                                    setIntegrationsList(res.integrations);
+                                    setSaveToast('Calendar status saved');
+                                    setTimeout(() => setSaveToast(null), 2000);
+                                  }
+                                }}
+                                className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <div className="text-xs font-semibold text-white">Read-Only Mode</div>
+                                <div className="text-[11px] text-zinc-400">Restrict calendar lookups to read-only schedule reading</div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(calInt.settings?.readOnly)}
+                                onChange={async (e) => {
+                                  const res = await updateIntegrationPluginSettings('google_calendar', { settings: { readOnly: e.target.checked } });
+                                  if (res.ok && res.integrations) {
+                                    setIntegrationsList(res.integrations);
+                                    setSaveToast('Calendar permission updated');
+                                    setTimeout(() => setSaveToast(null), 2000);
+                                  }
+                                }}
+                                className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="pt-3 border-t border-[#26262a] space-y-2.5">
+                            <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Upcoming Events</div>
+                            <div className="flex gap-2">
+                              <input
+                                type="text"
+                                value={calendarQuery}
+                                onChange={(e) => setCalendarQuery(e.target.value)}
+                                placeholder="Search events (optional)..."
+                                className="flex-1 px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#4285f4]"
+                              />
+                              <button
+                                type="button"
+                                disabled={isCalendarBusy}
+                                onClick={async () => {
+                                  setIsCalendarBusy(true);
+                                  const qRes = await queryIntegrationPlugin('google_calendar', calendarQuery.trim());
+                                  setIsCalendarBusy(false);
+                                  setCalendarResults(qRes.items || []);
+                                  setCalendarStatusMsg(qRes.message || null);
+                                  if (!qRes.ok && qRes.message) setActionError(qRes.message);
+                                }}
+                                className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#1c1c20] hover:bg-[#26262c] border border-[#32323a] text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+                              >
+                                {isCalendarBusy ? 'Loading...' : 'Refresh Events'}
+                              </button>
+                            </div>
+                            {calendarStatusMsg && <div className="text-[11px] text-zinc-400">{calendarStatusMsg}</div>}
+                            {calendarResults.length > 0 && (
+                              <div className="bg-[#0c0c0e] border border-[#26262a] rounded-xl divide-y divide-[#26262a] max-h-56 overflow-y-auto custom-scrollbar">
+                                {calendarResults.map((ev, idx) => (
+                                  <div key={`cal-${idx}`} className="px-3 py-2.5 text-xs">
+                                    <div className="font-semibold text-white truncate">{ev.title}</div>
+                                    {ev.subtitle && <div className="text-[11px] text-zinc-400 truncate mt-0.5">{ev.subtitle}</div>}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* CONTACTS SUB-PAGE (GENUINELY UNIMPLEMENTED -> COMING SOON) */}
+              {activePage === 'contacts' && (
+                <div className="space-y-4">
+                  <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-6 space-y-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3.5">
+                        <InfraIcon name="contacts" size="md" />
+                        <div>
+                          <div className="text-sm font-bold text-white flex items-center gap-2">
+                            <span>Contacts Directory Sync</span>
+                            <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[10px] font-bold text-amber-300">
+                              Coming Soon
+                            </span>
+                          </div>
+                          <p className="text-xs text-zinc-400 mt-1">
+                            Read-only Google Contacts and device address book lookup are pending permission scope approval and are not yet active in INFRA.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="p-3.5 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-[11px] text-zinc-400 leading-relaxed">
+                      INFRA does not fabricate contact records or store address books locally without verified OAuth scopes. You will be able to authorize Contacts here once the People API scope is enabled.
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* WALLET (500-TOKEN ECONOMY & ITEMIZED LEDGER) SUB-PAGE */}
+              {activePage === 'wallet' && (() => {
+                const remainingTokens = usageSummary?.creditsRemaining ?? userCredits;
+                const allocatedTokens = usageSummary?.refillAmount ?? usageSummary?.creditsAllocated ?? 500;
+                const cooldownMinutes = Math.max(1, Math.round((usageSummary?.refillCooldownMs || 900000) / 60000));
+                const fillPct = Math.min(100, Math.max(0, Math.round((remainingTokens / Math.max(1, allocatedTokens)) * 100)));
+                return (
+                  <div className="space-y-5">
+                    <div className="p-5 bg-gradient-to-br from-[#1c1c20] via-[#141416] to-[#0c0c0e] border border-[#2e2e36] rounded-2xl space-y-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3.5">
+                          <InfraIcon name="wallet" size="md" />
+                          <div>
+                            <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                              Server-Authoritative Token Wallet
+                            </div>
+                            <div className="text-2xl sm:text-3xl font-extrabold text-white mt-0.5 font-mono">
+                              {remainingTokens}
+                              <span className="text-sm font-normal text-zinc-400 ml-1.5">
+                                / {allocatedTokens} tokens
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {onOpenTopUp && (
+                          <button
+                            onClick={onOpenTopUp}
+                            className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-black font-bold text-xs transition-all cursor-pointer shrink-0"
+                          >
+                            Top Up Tokens
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="w-full bg-white/10 rounded-full h-2.5 overflow-hidden">
+                          <div
+                            className="bg-gradient-to-r from-amber-400 via-orange-400 to-emerald-400 h-full rounded-full transition-all duration-500"
+                            style={{ width: `${Math.max(remainingTokens > 0 ? 4 : 0, fillPct)}%` }}
+                          />
+                        </div>
+                        <div className="flex flex-wrap justify-between text-[11px] text-zinc-400 font-mono gap-2">
+                          <span>Auto-Refill Interval: {cooldownMinutes} min</span>
+                          <span>Total Spent: {usageSummary?.totalCreditsSpent ?? 0} tokens</span>
+                        </div>
+                      </div>
+
+                      <div className="pt-2.5 border-t border-white/10 flex items-center justify-between text-xs">
+                        <div className="flex items-center gap-2 text-zinc-300">
+                          <Clock size={14} className="text-blue-400" />
+                          <span>
+                            {remainingTokens < allocatedTokens
+                              ? `Automatic refill to ${allocatedTokens} tokens in:`
+                              : `Wallet at full ${allocatedTokens}-token capacity`}
+                          </span>
+                        </div>
+                        <span className="font-mono font-bold text-blue-300 text-xs sm:text-sm px-2.5 py-1 rounded-lg bg-blue-500/10 border border-blue-500/20">
+                          {refillCountdown}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Tool & Inference Deduction Schedule */}
+                    <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-4 space-y-2.5">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                        Transparent Usage &amp; Tool Cost Schedule
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+                        {[
+                          { label: 'Deep Research (@research)', cost: '+4 tokens' },
+                          { label: 'Web Search Grounding', cost: '+2 tokens' },
+                          { label: 'GitHub (@github)', cost: '+2 tokens' },
+                          { label: 'YouTube Research', cost: '+2 tokens' },
+                          { label: 'Vision Analysis', cost: '+2 tokens' },
+                          { label: 'URL Reader / Library', cost: '+1 token' },
+                        ].map((item) => (
+                          <div key={item.label} className="p-2.5 rounded-xl bg-[#0c0c0e] border border-[#26262a]">
+                            <div className="text-[11px] text-zinc-400 truncate">{item.label}</div>
+                            <div className="font-mono font-bold text-white mt-0.5">{item.cost}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Itemized Deduction Ledger */}
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between px-1">
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                          Recent Itemized Deductions ({ledgerEntries.length})
+                        </span>
+                      </div>
+                      {ledgerEntries.length === 0 ? (
+                        <div className="p-6 text-center text-xs text-zinc-500 bg-[#141416] border border-[#26262a] rounded-2xl">
+                          No token deductions recorded yet in this session.
+                        </div>
+                      ) : (
+                        <div className="bg-[#141416] border border-[#26262a] rounded-2xl divide-y divide-[#26262a] overflow-hidden max-h-72 overflow-y-auto custom-scrollbar">
+                          {ledgerEntries.slice(0, 20).map((entry) => (
+                            <div key={entry.id} className="px-4 py-3 flex items-center justify-between gap-3 text-xs">
+                              <div className="min-w-0">
+                                <div className="font-semibold text-white truncate">
+                                  INFRA {entry.modelTier?.toUpperCase?.() || 'ATOM'} · {entry.modelId}
+                                </div>
+                                <div className="text-[11px] text-zinc-400 font-mono truncate mt-0.5">
+                                  In: {entry.inputTokenCost ?? 0} · Out: {entry.outputTokenCost ?? 0} · Tools: {entry.toolCost ?? 0}
+                                  {Array.isArray(entry.toolsUsed) && entry.toolsUsed.length > 0 ? ` (${entry.toolsUsed.join(', ')})` : ''}
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <div className="font-mono font-bold text-amber-300">
+                                  -{entry.creditsCharged ?? 0} tokens
+                                </div>
+                                <div className="text-[10px] text-zinc-500 font-mono">
+                                  {new Date(entry.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* PASSWORDS SUB-PAGE (GENUINELY UNIMPLEMENTED -> COMING SOON) */}
+              {activePage === 'passwords' && (
+                <div className="space-y-4">
+                  <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-6 space-y-4">
+                    <div className="flex items-start gap-3.5">
+                      <InfraIcon name="passwords" size="md" />
+                      <div>
+                        <div className="text-sm font-bold text-white flex items-center gap-2">
+                          <span>Passwords &amp; Secrets Vault</span>
+                          <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[10px] font-bold text-amber-300">
+                            Coming Soon
+                          </span>
+                        </div>
+                        <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+                          End-to-end encrypted cross-device credential management is coming soon. Your INFRA account login and email reset controls live in Security &amp; Login.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActivePage('security')}
+                      className="min-h-[38px] px-4 py-2 rounded-xl bg-[#1c1c20] hover:bg-[#26262c] border border-[#32323a] text-xs font-semibold text-white transition-colors cursor-pointer"
+                    >
+                      Open Security &amp; Login
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* LOCATION SUB-PAGE (REAL GEOLOCATION + PERSISTENT SETTINGS) */}
+              {activePage === 'location' && (
+                <div className="space-y-4">
+                  <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3.5">
+                        <InfraIcon name="location" size="md" />
+                        <div>
+                          <div className="text-sm font-bold text-white flex items-center gap-2">
+                            <span>Location &amp; Local Context</span>
+                            <span
+                              className={cn(
+                                'px-2 py-0.5 rounded-full text-[10px] font-semibold border capitalize',
+                                settings.location?.permissionStatus === 'granted'
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                  : settings.location?.permissionStatus === 'denied'
+                                    ? 'bg-red-500/15 text-red-300 border-red-500/30'
+                                    : 'bg-zinc-800 text-zinc-300 border-[#26262a]'
+                              )}
+                            >
+                              {settings.location?.permissionStatus || 'prompt'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-zinc-400 mt-0.5">
+                            Allow INFRA to use your city and timezone when answering local weather, places, or time queries.
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isDetectingLocation}
+                        onClick={() => {
+                          if (typeof navigator === 'undefined' || !navigator.geolocation) {
+                            setLocationError('Browser geolocation is unavailable on this device.');
+                            void handleUpdate('location', { permissionStatus: 'unsupported' });
+                            return;
+                          }
+                          setLocationError(null);
+                          setIsDetectingLocation(true);
+                          navigator.geolocation.getCurrentPosition(
+                            async (pos) => {
+                              const lat = Number(pos.coords.latitude.toFixed(4));
+                              const lon = Number(pos.coords.longitude.toFixed(4));
+                              const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+                              let city = locationCityDraft;
+                              let region = locationRegionDraft;
+                              let country = locationCountryDraft;
+                              try {
+                                const geoRes = await fetch(
+                                  `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}`
+                                );
+                                if (geoRes.ok) {
+                                  const geo = await geoRes.json();
+                                  const addr = geo?.address || {};
+                                  city = addr.city || addr.town || addr.village || addr.county || city;
+                                  region = addr.state || region;
+                                  country = addr.country || country;
+                                }
+                              } catch {
+                                // Keep coordinates + timezone cleanly even if reverse geocode network fails
+                              }
+                              setLocationCityDraft(city || '');
+                              setLocationRegionDraft(region || '');
+                              setLocationCountryDraft(country || '');
+                              setIsDetectingLocation(false);
+                              await handleUpdate(
+                                'location',
+                                {
+                                  enabled: true,
+                                  shareWithAssistant: true,
+                                  city: city || '',
+                                  region: region || '',
+                                  country: country || '',
+                                  latitude: lat,
+                                  longitude: lon,
+                                  timezone: tz,
+                                  permissionStatus: 'granted',
+                                  updatedAt: new Date().toISOString(),
+                                },
+                                'Current location detected & saved'
+                              );
+                            },
+                            (err) => {
+                              setIsDetectingLocation(false);
+                              const denied = err.code === 1;
+                              setLocationError(err.message || 'Could not retrieve current device location.');
+                              void handleUpdate('location', {
+                                permissionStatus: denied ? 'denied' : 'prompt',
+                              });
+                            },
+                            { enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 }
+                          );
+                        }}
+                        className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-white text-xs font-bold transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                      >
+                        {isDetectingLocation ? 'Detecting...' : 'Use Current Location'}
+                      </button>
+                    </div>
+
+                    {locationError && (
+                      <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-300">
+                        {locationError}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between pt-3 border-t border-[#26262a]">
+                      <div>
+                        <div className="text-xs font-semibold text-white">Share Location with INFRA</div>
+                        <div className="text-[11px] text-zinc-400">Include your saved city/region in assistant context</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(settings.location?.shareWithAssistant)}
+                        onChange={(e) =>
+                          handleUpdate(
+                            'location',
+                            { shareWithAssistant: e.target.checked, enabled: e.target.checked || Boolean(settings.location?.enabled) },
+                            'Location sharing updated'
+                          )
+                        }
+                        className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-[#26262a]">
+                      <input
+                        type="text"
+                        value={locationCityDraft}
+                        onChange={(e) => setLocationCityDraft(e.target.value)}
+                        placeholder="City"
+                        className="px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#4285f4]"
+                      />
+                      <input
+                        type="text"
+                        value={locationRegionDraft}
+                        onChange={(e) => setLocationRegionDraft(e.target.value)}
+                        placeholder="Region / State"
+                        className="px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#4285f4]"
+                      />
+                      <input
+                        type="text"
+                        value={locationCountryDraft}
+                        onChange={(e) => setLocationCountryDraft(e.target.value)}
+                        placeholder="Country"
+                        className="px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#4285f4]"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[11px] font-mono text-zinc-400">
+                        {typeof settings.location?.latitude === 'number' && typeof settings.location?.longitude === 'number'
+                          ? `Coords: ${settings.location.latitude}, ${settings.location.longitude}${settings.location.timezone ? ` · ${settings.location.timezone}` : ''}`
+                          : settings.location?.timezone
+                            ? `Timezone: ${settings.location.timezone}`
+                            : 'No coordinates saved'}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLocationCityDraft('');
+                            setLocationRegionDraft('');
+                            setLocationCountryDraft('');
+                            void handleUpdate(
+                              'location',
+                              {
+                                enabled: false,
+                                shareWithAssistant: false,
+                                city: '',
+                                region: '',
+                                country: '',
+                                latitude: undefined,
+                                longitude: undefined,
+                                updatedAt: new Date().toISOString(),
+                              },
+                              'Saved location cleared'
+                            );
+                          }}
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#0c0c0e] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-semibold text-zinc-300 cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdate(
+                              'location',
+                              {
+                                enabled: true,
+                                city: locationCityDraft.trim(),
+                                region: locationRegionDraft.trim(),
+                                country: locationCountryDraft.trim(),
+                                timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || settings.location?.timezone || '',
+                                updatedAt: new Date().toISOString(),
+                              },
+                              'Location details saved'
+                            )
+                          }
+                          className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-xs font-bold text-white cursor-pointer"
+                        >
+                          Save Location
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* USAGE AND LIMITS SUB-PAGE */}
               {activePage === 'usage' && (
                 <div className="space-y-5">
@@ -1822,12 +2669,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <div>
                         <div className="text-[11px] font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
                           <Zap size={13} className="fill-amber-400" />
-                          <span>User Credit & Daily Quota</span>
+                          <span>User Token &amp; Daily Quota</span>
                         </div>
                         <div className="text-2xl sm:text-3xl font-extrabold text-white mt-1 font-mono">
                           {usageSummary ? usageSummary.creditsRemaining : userCredits}
                           <span className="text-sm font-normal text-white/50 ml-1.5">
-                            / {usageSummary ? usageSummary.creditsAllocated : Math.max(70, userCredits)} credits
+                            / {usageSummary ? usageSummary.creditsAllocated : Math.max(500, userCredits)} tokens
                           </span>
                         </div>
                       </div>
@@ -1839,7 +2686,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-black font-bold text-xs transition-all shadow-md flex items-center gap-1.5 cursor-pointer"
                         >
                           <Zap size={13} className="fill-black" />
-                          <span>Top Up Credits</span>
+                          <span>Top Up Tokens</span>
                         </button>
                       )}
                     </div>
@@ -1860,14 +2707,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     </div>
 
-                    {/* User Quota / Credit Refill Countdown Clock */}
+                    {/* User Quota / AI Token Refill Countdown Clock */}
                     <div className="pt-2 border-t border-white/10 flex items-center justify-between text-xs">
                       <div className="flex items-center gap-2 text-white/70">
                         <Clock size={14} className="text-blue-400" />
                         <span>
-                          {(usageSummary?.creditsRemaining ?? userCredits) <= 0
-                            ? 'Credit Refill In:'
-                            : 'Next Quota Allowance Refresh:'}
+                          AI Token Auto-Refill ({Math.max(1, Math.round((usageSummary?.refillCooldownMs || 900000) / 60000))} min interval):
                         </span>
                       </div>
                       <span className="font-mono font-bold text-blue-300 text-xs sm:text-sm px-2.5 py-1 rounded-lg bg-blue-500/10 border border-blue-500/20">
@@ -2126,17 +2971,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {activePage === 'security' && (
                 <div className="space-y-4">
                   <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl p-5 space-y-4">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
-                        <div className="text-xs font-bold text-white">Email Address</div>
-                        <div className="text-[11px] text-[#A0A0A0]">{user?.email || profileData.email || 'Not verified'}</div>
+                        <div className="text-xs font-bold text-white flex items-center gap-2">
+                          <span>Email Address</span>
+                          <span className={cn(
+                            'px-2 py-0.5 rounded-full text-[10px] font-semibold',
+                            auth.currentUser?.emailVerified
+                              ? 'bg-emerald-500/15 text-emerald-400'
+                              : 'bg-amber-500/15 text-amber-300'
+                          )}>
+                            {auth.currentUser?.emailVerified ? 'Verified' : 'Verification Pending'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#A0A0A0] mt-0.5">{user?.email || profileData.email || 'Not set'}</div>
                       </div>
-                      <button 
-                        onClick={handleSendVerification}
-                        className="px-3 py-1.5 bg-[#1A1A1A] hover:bg-[#383838] border border-[#414141] text-xs font-bold text-white rounded-xl transition-colors"
-                      >
-                        Verify Email
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {!auth.currentUser?.emailVerified && (
+                          <button 
+                            type="button"
+                            onClick={handleSendVerification}
+                            className="min-h-[36px] px-3 py-1.5 bg-[#1A1A1A] hover:bg-[#383838] border border-[#414141] text-xs font-bold text-white rounded-xl transition-colors cursor-pointer"
+                          >
+                            Verify Email
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await auth.currentUser?.reload();
+                              setSaveToast(
+                                auth.currentUser?.emailVerified
+                                  ? 'Email verification confirmed.'
+                                  : 'Verification still pending.'
+                              );
+                              setTimeout(() => setSaveToast(null), 2500);
+                            } catch (err: any) {
+                              setActionError(err?.message || 'Failed to refresh verification status.');
+                            }
+                          }}
+                          className="min-h-[36px] px-3 py-1.5 bg-[#1A1A1A] hover:bg-[#383838] border border-[#414141] text-xs font-semibold text-zinc-200 rounded-xl transition-colors cursor-pointer"
+                        >
+                          Refresh Status
+                        </button>
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-between pt-2 border-t border-[#414141]">
@@ -2146,7 +3025,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                       <button 
                         onClick={handleSendPasswordReset}
-                        className="px-3 py-1.5 bg-[#4285f4] hover:bg-[#3b78e7] text-white text-xs font-bold rounded-xl transition-colors"
+                        className="min-h-[36px] px-3 py-1.5 bg-[#4285f4] hover:bg-[#3b78e7] text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
                       >
                         Reset Password
                       </button>
@@ -2155,7 +3034,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="pt-2 border-t border-[#414141]">
                       <div className="text-[10px] font-bold text-[#A0A0A0] uppercase mb-1">Session Information</div>
                       <div className="text-xs text-[#A0A0A0] font-mono">
-                        Provider: {user?.providerData?.[0]?.providerId || 'password / firebase'}
+                        Provider: {user?.providerData?.[0]?.providerId || 'firebase'}
                       </div>
                     </div>
                   </div>
@@ -2247,32 +3126,64 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <p className="text-[11px] text-[#A0A0A0] mt-0.5">Download a complete JSON export of your profile, library records, safety audit summary, preferences, memories, and chat sessions.</p>
                       <button 
                         onClick={handleExportAllData}
-                        className="mt-3 px-4 py-2 bg-[#1A1A1A] hover:bg-[#383838] border border-[#414141] text-xs font-bold text-white rounded-xl transition-colors flex items-center gap-2"
+                        className="mt-3 px-4 py-2 bg-[#1A1A1A] hover:bg-[#383838] border border-[#414141] text-xs font-bold text-white rounded-xl transition-colors flex items-center gap-2 cursor-pointer"
                       >
                         <Download size={15} />
                         <span>Export All Data (JSON)</span>
                       </button>
                     </div>
 
+                    {onOpenLegal && (
+                      <div className="pt-3 border-t border-[#414141] flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onOpenLegal('privacy')}
+                          className="min-h-[38px] px-3.5 py-2 rounded-xl bg-[#1A1A1A] hover:bg-[#383838] border border-[#414141] text-xs font-semibold text-white transition-colors cursor-pointer"
+                        >
+                          Read Privacy Policy
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenLegal('terms')}
+                          className="min-h-[38px] px-3.5 py-2 rounded-xl bg-[#1A1A1A] hover:bg-[#383838] border border-[#414141] text-xs font-semibold text-white transition-colors cursor-pointer"
+                        >
+                          Read Terms &amp; Conditions
+                        </button>
+                      </div>
+                    )}
+
                     <div className="pt-3 border-t border-[#414141]">
                       <h3 className="text-xs font-bold text-red-400">Account Deletion</h3>
-                      <p className="text-[11px] text-[#A0A0A0] mt-0.5">Permanently erase your memories, library documents, exports, conversations, and account records from the server.</p>
+                      <p className="text-[11px] text-[#A0A0A0] mt-0.5">Permanently erase your memories, library documents, exports, conversations, profile record, and authentication account.</p>
                       <button 
                         onClick={() => {
                           setConfirmModal({
-                            title: 'Delete All Account Data?',
-                            description: 'This permanently erases your server-side records, library files, memories, and local conversations. This cannot be undone.',
+                            title: 'Delete Account & All Data?',
+                            description: 'This permanently erases your server-side records, library files, memories, conversations, and authentication account. This cannot be undone.',
                             confirmLabel: 'Delete Permanently',
                             onConfirm: async () => {
+                              const currentUid = auth.currentUser?.uid || user?.uid;
                               try {
                                 const idToken = await auth.currentUser?.getIdToken().catch(() => null);
                                 const headers: Record<string, string> = {};
                                 if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-                                await fetch('/api/privacy/account', { method: 'DELETE', headers });
+                                await fetch(getApiUrl('/api/privacy/account'), { method: 'DELETE', headers });
                               } catch {}
-                              localStorage.clear();
                               await onClearAllMemories?.();
                               await onClearAllSessions?.();
+                              if (currentUid) {
+                                await deleteDoc(doc(db, 'users', currentUid)).catch(() => {});
+                              }
+                              localStorage.clear();
+                              if (auth.currentUser) {
+                                try {
+                                  await deleteUser(auth.currentUser);
+                                } catch (delErr: any) {
+                                  if (delErr?.code === 'auth/requires-recent-login') {
+                                    setActionError('Your account data has been cleared. For security, please sign in once more and retry to finish removing your authentication login.');
+                                  }
+                                }
+                              }
                               onClose();
                               onSignOut();
                             }
@@ -2280,7 +3191,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         }}
                         className="mt-3 px-4 py-2 bg-red-600/20 hover:bg-red-600 border border-red-500/40 text-xs font-bold text-red-300 hover:text-white rounded-xl transition-colors cursor-pointer"
                       >
-                        Delete Account Data
+                        Delete Account Permanently
                       </button>
                     </div>
                   </div>
@@ -2400,7 +3311,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <p className="text-xs text-[#A0A0A0] mt-1 font-mono">Pure Black Workspace Edition</p>
               </div>
               <p className="text-xs text-[#A0A0A0] leading-relaxed">
-                Multi-provider AI orchestration across Claude, ChatGPT, Gemini, and Codex with encrypted credentials, isolated workspaces, permission controls, and live voice.
+                INFRA AI Workspace — Powered by specialized INFRA Atom, Volt, Core, Code, Vision, and Research intelligence modes with private memory, plugins, and live voice.
               </p>
               <button 
                 onClick={() => setInfoModalOpen(false)}

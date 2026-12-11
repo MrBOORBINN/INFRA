@@ -72,6 +72,10 @@ export interface Message {
   };
   provider?: string;
   model?: string;
+  modelTier?: 'atom' | 'volt' | 'turbo' | 'core' | 'code' | 'vision' | 'research' | 'apex' | string;
+  botId?: string;
+  botName?: string;
+  thinkHarder?: boolean;
   fallbackUsed?: boolean;
   fallbackFrom?: string;
   suggestedProvider?: string;
@@ -79,7 +83,14 @@ export interface Message {
   canRetry?: boolean;
 }
 
-export type ComposerMode = 'standard' | 'browsing' | 'deep_research' | 'reasoning' | 'building_workflow';
+export type ComposerMode =
+  | 'standard'
+  | 'browsing'
+  | 'deep_research'
+  | 'reasoning'
+  | 'building_workflow'
+  | 'study'
+  | 'github';
 
 export type SnippetColor = 'amber' | 'emerald' | 'sky' | 'purple' | 'rose';
 
@@ -198,7 +209,7 @@ export interface UserSettings {
     codeFirst: boolean;
     provider?: 'auto' | 'claude' | 'chatgpt' | 'gemini' | 'codex';
     allowFallback?: boolean;
-    defaultModel?: 'atom' | 'volt';
+    defaultModel?: 'atom' | 'volt' | 'turbo' | 'core' | 'code' | 'vision' | 'research' | 'apex';
   };
   memory: {
     enabled: boolean;
@@ -248,6 +259,18 @@ export interface UserSettings {
     filterLevel: 'standard' | 'strict';
     safeSearch: boolean;
     promptInjectionShield: boolean;
+  };
+  location?: {
+    enabled: boolean;
+    shareWithAssistant: boolean;
+    city: string;
+    region: string;
+    country: string;
+    latitude?: number;
+    longitude?: number;
+    timezone?: string;
+    permissionStatus: 'prompt' | 'granted' | 'denied' | 'unsupported';
+    updatedAt?: string;
   };
 }
 
@@ -438,6 +461,9 @@ export interface UserUsageSummary {
   userId: string;
   creditsRemaining: number;
   creditsAllocated: number;
+  refillAmount?: number;
+  refillCooldownMs?: number;
+  totalCreditsSpent?: number;
   dailyQuotaLimit: number;
   dailyQuotaUsed: number;
   dailyQuotaRemaining: number;
@@ -464,6 +490,30 @@ export interface UserUsageSummary {
   lastProvider?: string;
   lastModel?: string;
   lastLatencyMs?: number;
+}
+
+export interface UsageLedgerEntry {
+  id: string;
+  uid: string;
+  provider: string;
+  modelId: string;
+  modelTier: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  creditsCharged?: number;
+  inputTokenCost?: number;
+  outputTokenCost?: number;
+  toolCost?: number;
+  toolsUsed?: string[];
+  ttftMs: number;
+  latencyMs: number;
+  estimatedCostUsd: number;
+  usedVision: boolean;
+  usedTools: boolean;
+  conversationId?: string;
+  requestId?: string;
+  timestamp: number;
 }
 
 export type PluginPermission =

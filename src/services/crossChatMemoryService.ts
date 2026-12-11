@@ -5,6 +5,7 @@
  */
 
 import { auth } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
 import { CrossChatSearchResult } from '../types';
 
 export const CROSS_CHAT_TRIGGERS = [
@@ -55,7 +56,7 @@ export async function searchCrossChatHistory(
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
 
-    const res = await fetch('/api/agent/cross-chat-search', {
+    const res = await fetch(getApiUrl('/api/agent/cross-chat-search'), {
       method: 'POST',
       headers,
       body: JSON.stringify({

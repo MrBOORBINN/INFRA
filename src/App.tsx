@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { 
-  Sparkles, 
   X, 
   Zap, 
   AlertTriangle,
@@ -9,14 +8,27 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from './lib/utils';
+import { getApiUrl } from './lib/apiBase';
 import { 
   getChatResponseStream, 
+  InfraModelId,
   ModelType, 
   normalizeClientModelType,
   summarizeContent, 
   generateChatTitle,
   fetchAccountSessionPolicy
 } from './services/infBrainService';
+import {
+  DEFAULT_INFRA_BOT_ID,
+  deleteCustomBot,
+  fetchServerBotsCatalog,
+  INFRA_BOT_CATALOG,
+  InfraBotMeta,
+  loadActiveBotId,
+  loadCustomBots,
+  persistActiveBotId,
+  saveCustomBot,
+} from './services/infraBots';
 import { 
   collection, 
   doc, 
@@ -35,6 +47,7 @@ import {
   onAuthStateChanged, 
   signOut 
 } from 'firebase/auth';
+import { clearWorkspaceTokens } from './services/authService';
 import {
   Message,
   Attachment,
@@ -46,9 +59,7 @@ import {
   AgentState,
   UserPreferenceProfile,
   ComposerMode,
-  UserSettings,
-  ProviderId,
-  ProviderPreference
+  UserSettings
 } from './types';
 import { 
   deleteMemory, 
@@ -59,6 +70,12 @@ import Header from './components/Header';
 import Sidebar from './components/Sidebar';
 import InputBar from './components/InputBar';
 import AuthScreen from './components/AuthScreen';
+import EmailVerificationScreen from './components/EmailVerificationScreen';
+import SplashScreen from './components/SplashScreen';
+import LegalPages, { LegalDocType } from './components/LegalPages';
+import { CameraCaptureModal } from './components/CameraCaptureModal';
+import { ChatPluginsModal } from './components/chat/ChatPluginsModal';
+import InfraLogo from './components/InfraLogo';
 import LiquidBackground from './components/LiquidBackground';
 import { 
   HelpModal, 
@@ -70,9 +87,11 @@ import { CodePreviewModal } from './components/CodePreviewModal';
 import CloudConsole from './components/CloudConsole';
 import { SettingsView } from './components/settings/SettingsView';
 import { ChatMessageItem } from './components/chat/ChatMessageItem';
+import { BotLauncherView, BotsDirectoryModal } from './components/chat/BotLauncherView';
 import { UploadQueueBar } from './components/chat/UploadQueueBar';
 import { UploadItem } from './types';
 import { infCloudService } from './services/infCloudService';
+import { processUploadedFile } from './utils/fileProcessor';
 import { PersonalAssistant } from './types';
 import { initializePersonalAssistant } from './services/paipService';
 import { getUserKnowledgeGraph, queryKnowledgeGraph, formatKnowledgeForContext } from './services/personalBrainService';
@@ -83,7 +102,7 @@ import { NotificationService } from './services/notificationService';
 import { multiAgentService } from './services/multiAgentService';
 import { userPreferenceService } from './services/userPreferenceService';
 import { isCrossChatRetrievalIntent, extractCrossChatQuery, searchCrossChatHistory, formatCrossChatContext } from './services/crossChatMemoryService';
-import { getLocalSettings, syncSettingsWithFirestore } from './services/settingsService';
+import { getLocalSettings, syncSettingsWithFirestore, updateRemoteSettingsCategory } from './services/settingsService';
 import { CreditTopUpModal } from './components/CreditTopUpModal';
 import { determineTaskStatusSteps, isSimpleGreetingOrCasual } from './utils/statusIndicators';
 import { classifySearchIntent } from './utils/searchIntent';
@@ -243,17 +262,121 @@ export function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [modelType, setModelType] = useState<ModelType>(() =>
-    normalizeClientModelType(getLocalSettings().personalization.defaultModel || 'volt')
+    normalizeClientModelType(getLocalSettings().personalization.defaultModel || 'atom')
   );
+  const [thinkHarder, setThinkHarder] = useState<boolean>(false);
   const [isSearchEnabled, setIsSearchEnabled] = useState<boolean>(() => getLocalSettings().plugins.webGrounding);
-  const [isLibrarySearchEnabled, setIsLibrarySearchEnabled] = useState<boolean>(() => getLocalSettings().plugins.librarySearch);
+
+  // Legal pages route state (/privacy, /terms)
+  const [legalPage, setLegalPage] = useState<LegalDocType | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const p = window.location.pathname.toLowerCase();
+    if (p === '/privacy' || p === '/privacy-policy') return 'privacy';
+    if (p === '/terms' || p === '/terms-of-service') return 'terms';
+    return null;
+  });
+
+  const navigateLegal = useCallback((page: LegalDocType | null) => {
+    setLegalPage(page);
+    if (typeof window !== 'undefined') {
+      const target = page === 'privacy' ? '/privacy' : page === 'terms' ? '/terms' : '/';
+      if (window.location.pathname !== target) {
+        window.history.pushState({}, '', target);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const p = window.location.pathname.toLowerCase();
+      if (p === '/privacy' || p === '/privacy-policy') setLegalPage('privacy');
+      else if (p === '/terms' || p === '/terms-of-service') setLegalPage('terms');
+      else setLegalPage(null);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Real Specialist Bots State
+  const [serverBots, setServerBots] = useState<InfraBotMeta[]>(INFRA_BOT_CATALOG);
+  const [customBots, setCustomBots] = useState<InfraBotMeta[]>(() => loadCustomBots());
+  const [activeBotId, setActiveBotId] = useState<string>(() => loadActiveBotId());
+  const [isBotsModalOpen, setIsBotsModalOpen] = useState(false);
+
+  const allBots = useMemo(() => [...customBots, ...serverBots], [customBots, serverBots]);
+  const activeBot = useMemo(
+    () => allBots.find((b) => b.id === activeBotId) || allBots[0] || INFRA_BOT_CATALOG[0],
+    [allBots, activeBotId]
+  );
+
+  useEffect(() => {
+    void fetchServerBotsCatalog().then((bots) => {
+      if (bots.length > 0) setServerBots(bots);
+    });
+  }, []);
+
+  const handleSelectBot = useCallback((bot: InfraBotMeta) => {
+    setActiveBotId(bot.id);
+    persistActiveBotId(bot.id);
+    setModelType(bot.defaultModel);
+    setThinkHarder(Boolean(bot.thinkHarder));
+    if (bot.webSearchRecommended) {
+      setIsSearchEnabled(true);
+    }
+  }, []);
+
+  const handleCreateCustomBot = useCallback(
+    (draft: {
+      name: string;
+      tagline: string;
+      defaultModel: InfraModelId;
+      systemDirective: string;
+      thinkHarder?: boolean;
+    }) => {
+      const updated = saveCustomBot({
+        name: draft.name,
+        shortName: draft.name.slice(0, 14),
+        tagline: draft.tagline,
+        description: draft.systemDirective.slice(0, 140),
+        category: 'general',
+        defaultModel: draft.defaultModel,
+        thinkHarder: draft.thinkHarder,
+        accentHex: '#4285F4',
+        icon: 'sparkles',
+        starterPrompts: [],
+        systemDirective: draft.systemDirective,
+      });
+      setCustomBots(updated);
+      if (updated[0]) {
+        handleSelectBot(updated[0]);
+      }
+      showToast(`Created bot "${draft.name}".`, 'success');
+    },
+    [handleSelectBot]
+  );
+
+  const handleDeleteCustomBot = useCallback(
+    (botId: string) => {
+      const updated = deleteCustomBot(botId);
+      setCustomBots(updated);
+      if (activeBotId === botId) {
+        const fallback = INFRA_BOT_CATALOG[0];
+        setActiveBotId(DEFAULT_INFRA_BOT_ID);
+        persistActiveBotId(DEFAULT_INFRA_BOT_ID);
+        setModelType(fallback.defaultModel);
+      }
+    },
+    [activeBotId]
+  );
 
   // UI state
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
   const [isToolsMenuOpen, setIsToolsMenuOpen] = useState(false);
-  const [isPlusMenuOpen, setIsPlusMenuOpen] = useState(false);
-  const [isVoiceEnabled, setIsVoiceEnabled] = useState(false);
+  const [isCameraOpen, setIsCameraOpen] = useState(false);
+  const [isPluginsModalOpen, setIsPluginsModalOpen] = useState(false);
+  const [, setAuthRefreshTick] = useState(0);
+  const [isVoiceEnabled] = useState(false);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const isSendingRef = useRef<boolean>(false);
@@ -271,8 +394,7 @@ export function App() {
   const [isBackgroundModalOpen, setIsBackgroundModalOpen] = useState(false);
   const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
   const [isCloudConsoleOpen, setIsCloudConsoleOpen] = useState(false);
-  const [isFeedbackModalOpen, setIsFeedbackModalOpen] = useState(false);
-  const [userCredits, setUserCredits] = useState<number>(70);
+  const [userCredits, setUserCredits] = useState<number>(500);
   const [creditRefillAt, setCreditRefillAt] = useState<number>(0);
   const [refillCountdownText, setRefillCountdownText] = useState<string>('');
   const [isTopUpModalOpen, setIsTopUpModalOpen] = useState(false);
@@ -282,7 +404,7 @@ export function App() {
   const [sessionPolicyMode, setSessionPolicyMode] = useState<'standard' | 'teen'>('standard');
   const [authBlockedError, setAuthBlockedError] = useState<string | null>(null);
 
-  // INFRA Personal AI Network & INF PIRATE State
+  // INFRA Personal AI Network State
   const [personalAssistant, setPersonalAssistant] = useState<PersonalAssistant | null>(null);
   const [isWorkspaceOpen, setIsWorkspaceOpen] = useState(false);
   const [isMasterControlOpen, setIsMasterControlOpen] = useState(false);
@@ -297,13 +419,8 @@ export function App() {
   const [isUserScrolledUp, setIsUserScrolledUp] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
 
-  // Server-authoritative ownership & guest isolation (zero hardcoded emails)
+  // Server-authoritative ownership & strictly non-guest auth
   const [isSystemOwner, setIsSystemOwner] = useState(false);
-  const [isGuestUser, setIsGuestUser] = useState(false);
-  const [providerPreference, setProviderPreference] = useState<ProviderPreference>(
-    () => (getLocalSettings().personalization.provider as ProviderPreference) || 'auto'
-  );
-  const [suggestedProvider, setSuggestedProvider] = useState<ProviderId | null>(null);
   const isRegisteredUser = isRegisteredFirebaseUser(user);
 
   const persistSessionDoc = useCallback(async (sessionId: string, payload: Record<string, any>, merge: boolean = false) => {
@@ -388,7 +505,7 @@ export function App() {
     if (userCredits >= 20) {
       setIsLowCreditDismissed(false);
     }
-    if (userCredits > 0) {
+    if (userCredits >= 500) {
       setCreditRefillAt(0);
       setRefillCountdownText('');
     }
@@ -396,7 +513,7 @@ export function App() {
 
   const syncCreditsFromServer = useCallback(async () => {
     if (!user) {
-      setUserCredits(70);
+      setUserCredits(500);
       setCreditRefillAt(0);
       return;
     }
@@ -408,7 +525,7 @@ export function App() {
       const headers: Record<string, string> = {
         'Authorization': `Bearer ${idToken}`,
       };
-      const res = await fetch('/api/credits', { headers });
+      const res = await fetch(getApiUrl('/api/credits'), { headers });
       if (res.ok) {
         const data = await res.json();
         if (typeof data.credits === 'number') {
@@ -427,9 +544,9 @@ export function App() {
     void syncCreditsFromServer();
   }, [syncCreditsFromServer]);
 
-  // Live exhaustion countdown ticker + automatic wallet refresh on cooldown completion
+  // Live refill countdown ticker + automatic wallet refresh on cooldown completion
   useEffect(() => {
-    if (userCredits > 0 || !creditRefillAt) {
+    if (userCredits >= 500 || !creditRefillAt) {
       setRefillCountdownText('');
       return;
     }
@@ -457,8 +574,8 @@ export function App() {
       const detail = (ev as CustomEvent<UserSettings>).detail;
       if (detail) {
         setSettings(detail);
-        if (detail.personalization?.provider) {
-          setProviderPreference(detail.personalization.provider as ProviderPreference);
+        if (typeof detail.plugins?.webGrounding === 'boolean') {
+          setIsSearchEnabled(detail.plugins.webGrounding);
         }
       }
     };
@@ -579,8 +696,23 @@ export function App() {
           if (!mounted) return;
           authResolved = true;
           clearTimeout(safetyTimer);
+          if (currentUser?.isAnonymous) {
+            console.warn('[Auth] Rejecting anonymous/guest Firebase session.');
+            await signOut(auth).catch(() => {});
+            if (mounted) {
+              setUser(null);
+              setIsSystemOwner(false);
+              setPersonalAssistant(null);
+              setUserKnowledge([]);
+              setSessionPolicyMode('standard');
+              setAuthBlockedError('Guest access is disabled. Please sign in with Google or Email & Password.');
+              setIsAuthChecking(false);
+            }
+            return;
+          }
+
           const effectiveUser = currentUser;
-          console.info('[Auth] Auth state resolved:', effectiveUser ? (effectiveUser.isAnonymous ? `anon:${effectiveUser.uid}` : `user:${effectiveUser.uid}`) : 'signed-out');
+          console.info('[Auth] Auth state resolved:', effectiveUser ? `user:${effectiveUser.uid}` : 'signed-out');
 
           if (currentUser) {
             try {
@@ -593,7 +725,6 @@ export function App() {
                   if (mounted) {
                     setUser(null);
                     setIsSystemOwner(false);
-                    setIsGuestUser(false);
                     setAuthBlockedError(policyData.error || 'Account activation is unavailable due to age eligibility requirements.');
                     setIsAuthChecking(false);
                   }
@@ -601,23 +732,19 @@ export function App() {
                 }
                 if (mounted) {
                   setSessionPolicyMode(policyData.mode === 'teen' ? 'teen' : 'standard');
-                  setIsSystemOwner(Boolean(policyData.isOwner) && !currentUser.isAnonymous);
-                  setIsGuestUser(Boolean(policyData.isGuest ?? currentUser.isAnonymous));
+                  setIsSystemOwner(Boolean(policyData.isOwner));
                 }
               } else if (mounted) {
                 setIsSystemOwner(false);
-                setIsGuestUser(Boolean(currentUser.isAnonymous));
               }
             } catch (policyErr) {
               console.warn('[Auth] Session policy check non-blocking warning:', policyErr);
               if (mounted) {
                 setIsSystemOwner(false);
-                setIsGuestUser(Boolean(currentUser.isAnonymous));
               }
             }
           } else if (mounted) {
             setIsSystemOwner(false);
-            setIsGuestUser(false);
           }
 
           if (!mounted) return;
@@ -634,13 +761,20 @@ export function App() {
               .then((nodes) => { if (mounted) setUserKnowledge(nodes); })
               .catch((err) => console.warn('[PersonalBrain] Knowledge load warning:', err));
 
-            if (!effectiveUser.isAnonymous) {
-              syncSettingsWithFirestore(effectiveUser.uid, getLocalSettings())
-                .then((synced) => {
-                  if (mounted) setSettings(synced);
-                })
-                .catch((err) => console.warn('[Settings] Firestore sync warning:', err));
-            }
+            syncSettingsWithFirestore(effectiveUser.uid, getLocalSettings())
+              .then((synced) => {
+                if (mounted) {
+                  setSettings(synced);
+                  if (synced.personalization?.defaultModel) {
+                    setModelType((prev) =>
+                      prev === normalizeClientModelType(getLocalSettings().personalization.defaultModel)
+                        ? normalizeClientModelType(synced.personalization.defaultModel)
+                        : prev
+                    );
+                  }
+                }
+              })
+              .catch((err) => console.warn('[Settings] Firestore sync warning:', err));
           } else {
             setPersonalAssistant(null);
             setUserKnowledge([]);
@@ -1077,6 +1211,11 @@ export function App() {
       return;
     }
 
+    if (!user?.uid) {
+      showToast('Please sign in to send messages to INFRA.', 'error');
+      return;
+    }
+
     isSendingRef.current = true;
     let sessionId = currentSessionId;
 
@@ -1084,7 +1223,7 @@ export function App() {
       sessionId = `session-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`;
       const newSessionData = {
         id: sessionId,
-        userId: user?.uid || 'guest',
+        userId: user.uid,
         title: trimmedText.slice(0, 30) || 'New Conversation',
         createdAt: Date.now(),
         updatedAt: Date.now()
@@ -1146,6 +1285,7 @@ export function App() {
     const assistantTimestamp = userTimestamp + 50;
     const assistantMessageId = `assistant-${assistantTimestamp}-${Math.random().toString(36).substr(2, 6)}`;
     const perfStart = performance.now();
+    const activeTier = normalizeClientModelType(modelType);
     const assistantMessage: Message = {
       id: assistantMessageId,
       role: 'assistant',
@@ -1153,6 +1293,10 @@ export function App() {
       timestamp: assistantTimestamp,
       perfStartTime: perfStart,
       sources: [],
+      modelTier: activeTier,
+      botId: activeBot.id,
+      botName: activeBot.name,
+      thinkHarder,
       status: initialStatus,
       statusLabel: initialStatus.text
     };
@@ -1311,6 +1455,7 @@ export function App() {
 
       const userDataPayload = {
         name: profileData.fullName || user?.displayName || (user?.email ? user.email.split('@')[0] : 'Friend'),
+        location: settings.location?.shareWithAssistant ? settings.location : undefined,
         memories: settings.memory.enabled ? memories.map(m => ({ id: m.id, fact: m.memory, category: m.category })) : [],
         knowledge: userKnowledge,
         customInstructions: effectiveInstructions,
@@ -1318,7 +1463,6 @@ export function App() {
         userPreferences
       };
 
-      setSuggestedProvider(null);
       const stream = getChatResponseStream(
         promptText,
         historyMessages,
@@ -1335,10 +1479,21 @@ export function App() {
         userPreferences,
         {
           composerMode,
+          botId: activeBot.id,
+          customBot: activeBot.isCustom
+            ? {
+                id: activeBot.id,
+                name: activeBot.name,
+                defaultModel: activeBot.defaultModel,
+                systemDirective: activeBot.systemDirective || '',
+                thinkHarder: activeBot.thinkHarder,
+              }
+            : undefined,
+          thinkHarder: Boolean(assistantMessageTemplate.thinkHarder ?? thinkHarder),
           fastAnswers: Boolean(settings.general.fastAnswers),
           webSearchEnabled: isSearchEnabled,
-          librarySearchEnabled: isLibrarySearchEnabled,
-          providerPreference: providerPreference || settings.personalization.provider || 'auto',
+          librarySearchEnabled: settings.plugins.librarySearch,
+          providerPreference: settings.personalization.provider || 'auto',
           allowFallback: settings.personalization.allowFallback !== false,
           personalization: {
             ...settings.personalization,
@@ -1356,6 +1511,8 @@ export function App() {
 
       let activeProvider: string | undefined;
       let activeModel: string | undefined;
+      let activeModelTier: ModelType = normalizeClientModelType(assistantMessageTemplate.modelTier || modelType);
+      const activeThinkHarder = Boolean(assistantMessageTemplate.thinkHarder ?? thinkHarder);
       let activeFallbackUsed = false;
       let activeFallbackFrom: string | undefined;
       let lastUpdateTime = Date.now();
@@ -1423,20 +1580,18 @@ export function App() {
         } else if (chunk.type === 'provider' || chunk.type === 'meta') {
           activeProvider = chunk.provider || activeProvider;
           activeModel = chunk.model || activeModel;
+          if (chunk.modelTier) activeModelTier = normalizeClientModelType(chunk.modelTier);
           if (chunk.fallbackUsed) activeFallbackUsed = true;
           if (typeof chunk.fallbackFrom === 'string' && chunk.fallbackFrom) activeFallbackFrom = chunk.fallbackFrom;
-          const nextSuggested = chunk.suggestedProvider as ProviderId | undefined;
-          if (nextSuggested) {
-            setSuggestedProvider(nextSuggested);
-          }
           setMessages(prev =>
             prev.map(m => m.id === assistantMessageId ? {
               ...m,
               provider: activeProvider,
               model: activeModel,
+              modelTier: activeModelTier,
+              thinkHarder: activeThinkHarder,
               fallbackUsed: activeFallbackUsed || m.fallbackUsed,
               fallbackFrom: activeFallbackFrom || m.fallbackFrom,
-              suggestedProvider: nextSuggested || m.suggestedProvider,
             } : m)
           );
         } else if (chunk.type === 'text' && chunk.content) {
@@ -1490,6 +1645,8 @@ export function App() {
           canRetry: isEmptyStreamError,
           provider: activeProvider || m.provider,
           model: activeModel || m.model,
+          modelTier: activeModelTier,
+          thinkHarder: activeThinkHarder,
           fallbackUsed: activeFallbackUsed || m.fallbackUsed,
           fallbackFrom: activeFallbackFrom || m.fallbackFrom,
           generationTimeMs: genTime
@@ -1506,6 +1663,8 @@ export function App() {
           canRetry: isEmptyStreamError,
           provider: activeProvider || null,
           model: activeModel || null,
+          modelTier: activeModelTier,
+          thinkHarder: activeThinkHarder,
           generationTimeMs: genTime
         });
       }
@@ -1608,6 +1767,8 @@ export function App() {
       isError: false,
       canRetry: false,
       sources: [],
+      modelTier: normalizeClientModelType(modelType),
+      thinkHarder,
       status: thinkingStatus,
       statusLabel: thinkingStatus.text,
       perfStartTime: perfStart,
@@ -1624,7 +1785,7 @@ export function App() {
       sessionId: currentSessionId,
       perfStart,
     });
-  }, [isLoading, messages, currentSessionId]);
+  }, [isLoading, messages, currentSessionId, modelType, thinkHarder]);
 
   // Inline Edit User Message & Re-send from that turn
   const handleEditUserMessage = useCallback((userMsgId: string, newContent: string) => {
@@ -1656,6 +1817,8 @@ export function App() {
       timestamp: getMessageTimestamp(targetUser) + 50,
       perfStartTime: perfStart,
       sources: [],
+      modelTier: normalizeClientModelType(modelType),
+      thinkHarder,
       status: thinkingStatus,
       statusLabel: thinkingStatus.text,
     };
@@ -1676,7 +1839,7 @@ export function App() {
       sessionId: currentSessionId,
       perfStart,
     });
-  }, [isLoading, messages, currentSessionId, user]);
+  }, [isLoading, messages, currentSessionId, user, modelType, thinkHarder]);
 
   // Retry failed response in-place
   const handleRetry = useCallback((assistantMsgId: string) => {
@@ -1717,7 +1880,7 @@ export function App() {
         'Authorization': `Bearer ${idToken}`,
       };
 
-      const res = await fetch('/api/export/zip', {
+      const res = await fetch(getApiUrl('/api/export/zip'), {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1791,10 +1954,10 @@ export function App() {
 
   // Save Notebook snippet
   const handleSaveSnippet = async (text: string, color: SnippetColor = 'amber', tag?: string, note?: string) => {
-    if (!text.trim()) return;
+    if (!text.trim() || !user?.uid) return;
     const currentSession = sessions.find(s => s.id === currentSessionId);
     const newSnippetData = {
-      userId: user?.uid || 'guest-user',
+      userId: user.uid,
       text: text.trim(),
       color,
       tag: tag?.trim() || undefined,
@@ -1887,32 +2050,65 @@ export function App() {
     });
   }, []);
 
-  if (isAuthChecking) {
+  const handleCameraCaptureFile = useCallback(async (file: File) => {
+    try {
+      const result = await processUploadedFile(file);
+      if (result.error || !result.attachment) {
+        const errMsg = result.error || 'Failed to process captured photo.';
+        showToast(errMsg, 'error');
+        throw new Error(errMsg);
+      }
+      const uploadRec = await infCloudService.enqueueUpload(file, {
+        sessionId: currentSessionId || undefined,
+      });
+      const attachment: Attachment = {
+        ...result.attachment,
+        cloudFileId: uploadRec.id,
+        storagePath: uploadRec.storagePath,
+        downloadUrl: uploadRec.downloadUrl,
+        sizeBytes: file.size,
+      };
+      setAttachments((prev) => [...prev, attachment]);
+      showToast('Photo attached from camera.', 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to attach camera capture.', 'error');
+      throw err;
+    }
+  }, [currentSessionId]);
+
+  if (legalPage) {
     return (
-      <div className="min-h-screen bg-[#131314] flex items-center justify-center text-white">
-        <div className="flex flex-col items-center gap-4">
-          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#4285f4] to-[#9b72cb] flex items-center justify-center animate-pulse">
-            <Sparkles size={24} className="text-white" />
-          </div>
-          <span className="text-sm font-semibold tracking-wider text-[#8e918f]">Loading INFRA...</span>
-        </div>
-      </div>
+      <LegalPages
+        activePage={legalPage}
+        onNavigate={(page) => navigateLegal(page)}
+        onBack={() => navigateLegal(null)}
+      />
     );
+  }
+
+  if (isAuthChecking) {
+    return <SplashScreen />;
   }
 
   if (!user) {
     return (
       <AuthScreen
         externalError={authBlockedError}
-        onGuestLogin={(guestUser) => {
-          setAuthBlockedError(null);
-          setUser(guestUser);
-          initializePersonalAssistant(guestUser)
-            .then((asst) => setPersonalAssistant(asst))
-            .catch(() => {});
-          getUserKnowledgeGraph(guestUser.uid)
-            .then((nodes) => setUserKnowledge(nodes))
-            .catch(() => {});
+        onOpenLegal={navigateLegal}
+      />
+    );
+  }
+
+  const usesPasswordAuth = Boolean(user?.providerData?.some((p: any) => p.providerId === 'password'));
+  const isEmailVerified = Boolean(auth.currentUser?.emailVerified ?? user?.emailVerified);
+  if (usesPasswordAuth && !isEmailVerified) {
+    return (
+      <EmailVerificationScreen
+        user={user}
+        onOpenLegal={navigateLegal}
+        onVerified={() => {
+          setAuthRefreshTick((t) => t + 1);
+          showToast('Email verified! Welcome to INFRA.', 'success');
         }}
       />
     );
@@ -1961,6 +2157,8 @@ export function App() {
         onOpenHelp={() => setIsHelpModalOpen(true)}
         onOpenNotebook={() => setIsNotebookOpen(true)}
         notebookCount={notebookSnippets.length}
+        onOpenBots={() => setIsBotsModalOpen(true)}
+        activeBotName={activeBot.shortName}
         onAction={handleAction}
         user={user}
       />
@@ -1986,8 +2184,10 @@ export function App() {
           onOpenTopUp={() => setIsTopUpModalOpen(true)}
           onOpenWorkspace={() => setIsWorkspaceOpen(true)}
           onOpenMasterControl={() => setIsMasterControlOpen(true)}
-          isOwner={isSystemOwner && !isGuestUser}
+          isOwner={isSystemOwner}
           activeAgent={activeAgent}
+          onOpenBots={() => setIsBotsModalOpen(true)}
+          activeBot={activeBot}
         />
 
         {/* Warning notification when user's credit balance drops below 20 credits, suggesting a top-up */}
@@ -2055,7 +2255,17 @@ export function App() {
         >
           <div className="max-w-3xl mx-auto py-6">
             {displayMessages.length === 0 ? (
-              <div className="min-h-[40vh] flex items-center justify-center" />
+              <BotLauncherView
+                userName={
+                  (profileData?.fullName && profileData.fullName !== 'Explorer'
+                    ? profileData.fullName
+                    : '') ||
+                  user?.displayName ||
+                  user?.email?.split('@')[0] ||
+                  profileData?.fullName ||
+                  ''
+                }
+              />
             ) : (
               <div className="space-y-6">
                 {isVirtualized && (
@@ -2156,28 +2366,21 @@ export function App() {
           setAttachments={setAttachments}
           isToolsMenuOpen={isToolsMenuOpen}
           setIsToolsMenuOpen={setIsToolsMenuOpen}
-          isPlusMenuOpen={isPlusMenuOpen}
-          setIsPlusMenuOpen={setIsPlusMenuOpen}
           isSearchEnabled={isSearchEnabled}
           setIsSearchEnabled={setIsSearchEnabled}
-          isLibrarySearchEnabled={isLibrarySearchEnabled}
-          setIsLibrarySearchEnabled={setIsLibrarySearchEnabled}
+          thinkHarder={thinkHarder}
+          setThinkHarder={setThinkHarder}
           composerMode={composerMode}
           setComposerMode={setComposerMode}
+          onOpenCamera={() => setIsCameraOpen(true)}
+          onOpenPlugins={() => setIsPluginsModalOpen(true)}
           enterSendsMessage={settings.general.enterSendsMessage}
-          isVoiceEnabled={isVoiceEnabled}
-          setIsVoiceEnabled={setIsVoiceEnabled}
-          setIsNotebookOpen={setIsNotebookOpen}
-          handleAction={handleAction}
-          handleSummarizeChat={handleSummarizeChat}
-          setIsFeedbackModalOpen={setIsFeedbackModalOpen}
           currentSessionId={currentSessionId}
           onOpenLiveVoice={() => setIsLiveVoiceOpen(true)}
           onStop={handleStopGeneration}
           onError={(msg) => showToast(msg, 'error')}
-          providerPreference={providerPreference}
-          setProviderPreference={setProviderPreference}
-          suggestedProvider={suggestedProvider}
+          activeBot={activeBot}
+          onResetBot={() => handleSelectBot(INFRA_BOT_CATALOG[0])}
         />
       </main>
 
@@ -2237,15 +2440,37 @@ export function App() {
         }}
         userCredits={userCredits}
         onOpenTopUp={() => setIsTopUpModalOpen(true)}
-        isGuest={isGuestUser}
+        isGuest={false}
         onOpenWorkspace={() => {
           setIsProfileModalOpen(false);
           setIsWorkspaceOpen(true);
         }}
+        onOpenLegal={(page) => {
+          setIsProfileModalOpen(false);
+          navigateLegal(page);
+        }}
         onSignOut={async () => {
           setUser(null);
+          clearWorkspaceTokens();
           await signOut(auth).catch(() => {});
           setIsProfileModalOpen(false);
+        }}
+      />
+
+      <CameraCaptureModal
+        isOpen={isCameraOpen}
+        onClose={() => setIsCameraOpen(false)}
+        onCaptureFile={handleCameraCaptureFile}
+      />
+
+      <ChatPluginsModal
+        isOpen={isPluginsModalOpen}
+        onClose={() => setIsPluginsModalOpen(false)}
+        settings={settings}
+        onUpdatePluginSetting={(patch) => {
+          void updateRemoteSettingsCategory(user.uid, 'plugins', patch).then((updated) => {
+            setSettings(updated);
+          });
         }}
       />
 
@@ -2270,14 +2495,14 @@ export function App() {
         <PrivateWorkspaceDrawer
           assistant={personalAssistant}
           userId={user.uid}
-          isGuest={isGuestUser}
+          isGuest={false}
           onClose={() => setIsWorkspaceOpen(false)}
           onUpdateAssistant={(updated) => setPersonalAssistant(updated)}
         />
       )}
 
       {/* Owner Operations & Security Telemetry Dashboard (server-verified owner only) */}
-      {isMasterControlOpen && isSystemOwner && !isGuestUser && (
+      {isMasterControlOpen && isSystemOwner && (
         <OwnerDashboardModal
           onClose={() => setIsMasterControlOpen(false)}
         />
@@ -2289,6 +2514,17 @@ export function App() {
         onClose={() => setIsLiveVoiceOpen(false)}
         userDisplayName={profileData?.fullName}
         strictTeenMode={sessionPolicyMode === 'teen'}
+      />
+
+      {/* INFRA Specialist Bots Directory & Custom Bot Builder */}
+      <BotsDirectoryModal
+        isOpen={isBotsModalOpen}
+        onClose={() => setIsBotsModalOpen(false)}
+        bots={allBots}
+        activeBotId={activeBot.id}
+        onSelectBot={handleSelectBot}
+        onCreateCustomBot={handleCreateCustomBot}
+        onDeleteCustomBot={handleDeleteCustomBot}
       />
     </div>
   );

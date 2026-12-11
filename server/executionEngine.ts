@@ -1,9 +1,11 @@
 import { execFile } from 'child_process';
+import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
 import { Worker } from 'node:worker_threads';
 import JSZip from 'jszip';
+import { infraEventBus } from './core/eventBus';
 import {
   AgentTask,
   AgentTaskStatus,
@@ -336,11 +338,44 @@ function getFileHistoryDir(uid: string, workspaceId: string, relPath: string): s
   return dir;
 }
 
+export function loadWorkspaceIgnoreRules(uid: string, workspaceId: string = 'default'): string[] {
+  const defaults = ['node_modules', '.git', '.infra_history', '.py_packages', 'dist', '.cache'];
+  try {
+    const wsRoot = getWorkspaceRootForUser(uid, workspaceId);
+    const ignoreFile = path.join(wsRoot, '.gitignore');
+    if (!fs.existsSync(ignoreFile)) return defaults;
+    const custom = fs
+      .readFileSync(ignoreFile, 'utf-8')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#') && !l.startsWith('!'))
+      .map((l) => l.replace(/^\/+|\/+$/g, ''))
+      .filter(Boolean);
+    return Array.from(new Set([...defaults, ...custom]));
+  } catch {
+    return defaults;
+  }
+}
+
+export function isPathIgnoredByRules(relPath: string, ignoreRules: string[]): boolean {
+  const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const segments = norm.split('/');
+  for (const rule of ignoreRules) {
+    if (rule.includes('*')) {
+      const escaped = rule.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+      if (new RegExp(`(^|/)${escaped}$`).test(norm)) return true;
+    } else if (norm === rule || norm.startsWith(`${rule}/`) || segments.includes(rule)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function readWorkspaceFile(
   uid: string,
   workspaceId: string,
   relPath: string
-): { path: string; content: string; size: number; modifiedAt: string } {
+): { path: string; content: string; size: number; modifiedAt: string; sha256: string } {
   const fullPath = resolveSafeWorkspacePath(uid, workspaceId, relPath);
   if (!fs.existsSync(fullPath)) {
     throw new Error(`File "${relPath}" not found.`);
@@ -352,11 +387,14 @@ export function readWorkspaceFile(
   if (st.size > 1_048_576) {
     throw new Error(`File "${relPath}" exceeds 1MB editor read limit.`);
   }
+  const content = fs.readFileSync(fullPath, 'utf-8');
+  const sha256 = crypto.createHash('sha256').update(content, 'utf-8').digest('hex');
   return {
     path: relPath,
-    content: fs.readFileSync(fullPath, 'utf-8'),
+    content,
     size: st.size,
     modifiedAt: st.mtime.toISOString(),
+    sha256,
   };
 }
 
@@ -364,11 +402,13 @@ export function saveWorkspaceFile(
   uid: string,
   workspaceId: string,
   relPath: string,
-  content: string
+  content: string,
+  options?: { expectedSha256?: string; correlationId?: string }
 ): {
   path: string;
   size: number;
   modifiedAt: string;
+  sha256: string;
   diff: { added: number; removed: number; preview: string };
   versionId?: string;
 } {
@@ -381,13 +421,21 @@ export function saveWorkspaceFile(
   const fullPath = resolveSafeWorkspacePath(uid, workspaceId, relPath);
   fs.mkdirSync(path.dirname(fullPath), { recursive: true });
 
-  const previous = fs.existsSync(fullPath) && !fs.statSync(fullPath).isDirectory()
-    ? fs.readFileSync(fullPath, 'utf-8')
-    : '';
+  const exists = fs.existsSync(fullPath) && !fs.statSync(fullPath).isDirectory();
+  const previous = exists ? fs.readFileSync(fullPath, 'utf-8') : '';
+  if (options?.expectedSha256) {
+    const currentHash = exists
+      ? crypto.createHash('sha256').update(previous, 'utf-8').digest('hex')
+      : '';
+    if (currentHash !== options.expectedSha256) {
+      throw new Error(`Concurrent modification conflict on "${relPath}": expected sha256 ${options.expectedSha256}, found ${currentHash || 'none'}.`);
+    }
+  }
+
   const diff = computeLineDiffSummary(previous, content);
 
   let versionId: string | undefined;
-  if (fs.existsSync(fullPath) && previous !== content) {
+  if (exists && previous !== content) {
     const histDir = getFileHistoryDir(uid, workspaceId, relPath);
     versionId = `v_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const snapshot = {
@@ -397,10 +445,12 @@ export function saveWorkspaceFile(
       size: Buffer.byteLength(previous, 'utf-8'),
       content: previous,
     };
-    fs.writeFileSync(path.join(histDir, `${versionId}.json`), JSON.stringify(snapshot), 'utf-8');
+    const snapTmp = path.join(histDir, `.${versionId}.tmp-${crypto.randomBytes(3).toString('hex')}`);
+    fs.writeFileSync(snapTmp, JSON.stringify(snapshot), 'utf-8');
+    fs.renameSync(snapTmp, path.join(histDir, `${versionId}.json`));
     // Keep up to 20 versions per file
     try {
-      const files = fs.readdirSync(histDir).sort();
+      const files = fs.readdirSync(histDir).filter((f) => f.endsWith('.json')).sort();
       if (files.length > 20) {
         for (const old of files.slice(0, files.length - 20)) {
           fs.unlinkSync(path.join(histDir, old));
@@ -409,15 +459,88 @@ export function saveWorkspaceFile(
     } catch {}
   }
 
-  fs.writeFileSync(fullPath, content, 'utf-8');
+  // Atomic temp+rename write to prevent file corruption on crash
+  const tmpTarget = path.join(path.dirname(fullPath), `.infra-tmp-${crypto.randomBytes(4).toString('hex')}`);
+  fs.writeFileSync(tmpTarget, content, 'utf-8');
+  fs.renameSync(tmpTarget, fullPath);
+
   const st = fs.statSync(fullPath);
+  const sha256 = crypto.createHash('sha256').update(content, 'utf-8').digest('hex');
+
+  void infraEventBus
+    .publish({
+      domain: 'workspace.file',
+      eventType: exists ? 'workspace.file.updated' : 'workspace.file.created',
+      uid,
+      workspaceId,
+      correlationId: options?.correlationId,
+      payload: {
+        path: relPath,
+        size: st.size,
+        sha256,
+        added: diff.added,
+        removed: diff.removed,
+      },
+    })
+    .catch(() => {});
+
   return {
     path: relPath,
     size: st.size,
     modifiedAt: st.mtime.toISOString(),
+    sha256,
     diff,
     versionId,
   };
+}
+
+export function batchSaveWorkspaceFiles(
+  uid: string,
+  workspaceId: string,
+  files: Array<{ path: string; content: string; expectedSha256?: string }>,
+  options?: { correlationId?: string }
+): {
+  ok: boolean;
+  saved: Array<{
+    path: string;
+    size: number;
+    modifiedAt: string;
+    sha256: string;
+    diff: { added: number; removed: number; preview: string };
+    versionId?: string;
+  }>;
+  error?: string;
+} {
+  if (!Array.isArray(files) || files.length === 0 || files.length > 50) {
+    throw new Error('files must be a non-empty array of up to 50 file entries.');
+  }
+
+  // Pre-validate every path, size, and SHA-256 expectation before writing any file
+  for (const item of files) {
+    if (!item || typeof item.path !== 'string' || typeof item.content !== 'string') {
+      throw new Error('Each batch entry must include string path and content.');
+    }
+    if (Buffer.byteLength(item.content, 'utf-8') > 2 * 1024 * 1024) {
+      throw new Error(`File "${item.path}" exceeds 2MB batch limit.`);
+    }
+    const resolved = resolveSafeWorkspacePath(uid, workspaceId, item.path);
+    if (item.expectedSha256) {
+      const exists = fs.existsSync(resolved) && !fs.statSync(resolved).isDirectory();
+      const prev = exists ? fs.readFileSync(resolved, 'utf-8') : '';
+      const currentHash = exists ? crypto.createHash('sha256').update(prev, 'utf-8').digest('hex') : '';
+      if (currentHash !== item.expectedSha256) {
+        throw new Error(`Concurrent modification conflict on "${item.path}".`);
+      }
+    }
+  }
+
+  const saved = files.map((item) =>
+    saveWorkspaceFile(uid, workspaceId, item.path, item.content, {
+      expectedSha256: item.expectedSha256,
+      correlationId: options?.correlationId,
+    })
+  );
+  return { ok: true, saved };
 }
 
 export function listFileHistory(
@@ -503,6 +626,15 @@ export function deleteWorkspaceEntry(uid: string, workspaceId: string, relPath: 
     throw new Error(`Entry "${relPath}" not found.`);
   }
   fs.rmSync(target, { recursive: true, force: true });
+  void infraEventBus
+    .publish({
+      domain: 'workspace.file',
+      eventType: 'workspace.file.deleted',
+      uid,
+      workspaceId,
+      payload: { path: relPath },
+    })
+    .catch(() => {});
   return { deleted: relPath };
 }
 
@@ -641,7 +773,7 @@ export async function exportWorkspaceZipArchive(
   };
 }
 
-async function checkBinaryAvailable(bin: string, versionArg = '--version'): Promise<boolean> {
+export async function checkBinaryAvailable(bin: string, versionArg = '--version'): Promise<boolean> {
   try {
     await execFileAsync(bin, [versionArg], { timeout: 2500, env: buildSanitizedChildEnv() });
     return true;
@@ -1072,6 +1204,64 @@ export async function runWorkspaceDevCommand(
       error: err?.message || 'Command failed.',
     };
   }
+}
+
+export async function inspectWorkspaceBuildErrors(
+  uid: string,
+  workspaceId: string = 'default'
+): Promise<{
+  ok: boolean;
+  checkedCommand: string | null;
+  projectTypes: string[];
+  errors: Array<{ file?: string; line?: number; message: string }>;
+  rawOutput: string;
+}> {
+  const info = await detectWorkspaceProject(uid, workspaceId);
+  const wsRoot = getWorkspaceRootForUser(uid, workspaceId);
+
+  let commandToRun: string | null = null;
+  if (fs.existsSync(path.join(wsRoot, 'tsconfig.json')) && (await checkBinaryAvailable('npx'))) {
+    commandToRun = 'npx tsc --noEmit';
+  } else if (info.scripts?.typecheck && info.availableTools?.npm) {
+    commandToRun = 'npm run typecheck';
+  } else if (info.scripts?.build && info.availableTools?.npm) {
+    commandToRun = 'npm run build';
+  } else {
+    const pyFiles = listWorkspaceFiles(uid, workspaceId).filter((f) => !f.isDirectory && f.path.endsWith('.py'));
+    if (pyFiles.length > 0 && info.availableTools?.python3) {
+      commandToRun = `python3 -m py_compile ${pyFiles[0].path}`;
+    }
+  }
+
+  if (!commandToRun) {
+    return {
+      ok: true,
+      checkedCommand: null,
+      projectTypes: info.projectTypes,
+      errors: [],
+      rawOutput: 'No build/typecheck script or compiler configuration detected in workspace.',
+    };
+  }
+
+  const res = await runWorkspaceDevCommand(uid, workspaceId, commandToRun, 25_000);
+  const combined = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
+  const parsedErrors: Array<{ file?: string; line?: number; message: string }> = [];
+  for (const line of combined.split(/\r?\n/)) {
+    const tsMatch = /^([^\s:(]+)\((\d+),\d+\):\s*error\s+(TS\d+:\s*.+)$/.exec(line.trim());
+    if (tsMatch) {
+      parsedErrors.push({ file: tsMatch[1], line: Number(tsMatch[2]), message: tsMatch[3] });
+    } else if (/error\b|SyntaxError|ReferenceError|TypeError/i.test(line) && parsedErrors.length < 25) {
+      parsedErrors.push({ message: line.trim().slice(0, 300) });
+    }
+  }
+
+  return {
+    ok: res.success,
+    checkedCommand: commandToRun,
+    projectTypes: info.projectTypes,
+    errors: parsedErrors.slice(0, 30),
+    rawOutput: combined.slice(0, 12_000),
+  };
 }
 
 export async function getGitWorkspaceStatus(

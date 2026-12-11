@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { X, Zap, Sparkles, Check, ShieldCheck, CreditCard, ArrowRight, AlertTriangle } from 'lucide-react';
 
 import { auth } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
 
 interface CreditTopUpModalProps {
   isOpen: boolean;
@@ -46,7 +47,7 @@ export const CreditTopUpModal: React.FC<CreditTopUpModalProps> = ({
         'Authorization': `Bearer ${idToken}`,
       };
 
-      const res = await fetch('/api/credits/topup', {
+      const res = await fetch(getApiUrl('/api/credits/topup'), {
         method: 'POST',
         headers,
         body: JSON.stringify({ amount: selectedAmount })
@@ -106,7 +107,7 @@ export const CreditTopUpModal: React.FC<CreditTopUpModalProps> = ({
               </div>
               <div>
                 <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                  Top Up INFRA Credits
+                  Top Up INFRA Tokens
                 </h3>
                 <p className="text-xs text-[#8e918f]">
                   Power high-performance reasoning, real-time web retrieval, and multimodal analysis.
@@ -122,7 +123,7 @@ export const CreditTopUpModal: React.FC<CreditTopUpModalProps> = ({
                   <span className={userCredits < 20 ? "text-amber-400" : "text-emerald-400"}>
                     {userCredits}
                   </span>
-                  <span className="text-xs font-normal text-white/60">Credits</span>
+                  <span className="text-xs font-normal text-white/60">Tokens</span>
                 </div>
               </div>
               {userCredits < 20 && (

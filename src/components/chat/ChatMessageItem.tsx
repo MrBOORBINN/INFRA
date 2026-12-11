@@ -30,6 +30,7 @@ import { DynamicWidget } from './DynamicWidget';
 import { ChatStatusIndicator } from './ChatStatusIndicator';
 import { ZipExportCard } from './ZipExportCard';
 import { sanitizeExternalHref, sanitizeImageSrc } from '../../utils/safeUrl';
+import { getInfraModelDisplayLabel } from '../../services/infBrainService';
 
 interface ChatMessageItemProps {
   msg: Message;
@@ -398,11 +399,10 @@ const ChatMessageItemBase: React.FC<ChatMessageItemProps> = ({
         {msg.role === 'assistant' && msg.content && !isStreaming && (
           <div className="mt-3 pt-2.5 border-t border-white/5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8e918f] select-none">
             <div className="flex flex-wrap items-center gap-2.5">
-              {msg.provider && (
-                <span className="font-mono text-zinc-400 capitalize" title={msg.model || msg.provider}>
-                  {msg.provider}
-                  {msg.model ? ` · ${msg.model}` : ''}
-                  {msg.fallbackUsed && msg.fallbackFrom ? ` (fallback from ${msg.fallbackFrom})` : ''}
+              {(msg.modelTier || msg.provider) && (
+                <span className="font-mono text-zinc-300 tracking-wide">
+                  {getInfraModelDisplayLabel(msg.modelTier)}
+                  {msg.thinkHarder ? ' · Deep Reasoning' : ''}
                 </span>
               )}
 

@@ -1,0 +1,61 @@
+name: INFRA CI/CD & Multi-Host Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check client and server
+        run: |
+          npx tsc --noEmit
+          npx tsc -p tsconfig.server.json --noEmit
+
+      - name: Run INFRA security and integration verification suite
+        run: npx tsx tests/verification.test.ts
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Verify zero sourcemaps in production output
+        run: |
+          MAPS=$(find dist -name "*.map" | wc -l)
+          if [ "$MAPS" -ne 0 ]; then
+            echo "Found unexpected sourcemap files in dist/"
+            exit 1
+          fi
+
+  deploy-cloud-run:
+    needs: verify-and-build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.GCP_PROJECT_ID != '' && secrets.GCP_WORKLOAD_IDENTITY_PROVIDER != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ vars.CLOUD_RUN_SERVICE || 'infra-app' }}
+          region: ${{ vars.GCP_REGION || 'asia-east1' }}
+          source: .

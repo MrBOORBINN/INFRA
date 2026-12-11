@@ -35,7 +35,16 @@
         "role": { "type": "string", "enum": ["user", "assistant"] },
         "content": { "type": "string", "description": "Message content" },
         "timestamp": { "type": "number", "description": "Message timestamp" },
-        "reaction": { "type": "string", "description": "User reaction / feedback", "enum": ["thumbs_up", "thumbs_down", "heart"] }
+        "reaction": { "type": "string", "description": "User reaction / feedback", "enum": ["thumbs_up", "thumbs_down", "heart"] },
+        "modelTier": { "type": "string", "description": "Selected INFRA model mode (atom, volt, core, code, vision, research)" },
+        "thinkHarder": { "type": "boolean", "description": "Whether deep reasoning boost was enabled" },
+        "provider": { "type": "string", "description": "Server-side execution provider" },
+        "model": { "type": "string", "description": "Server-side model identifier" },
+        "fallbackUsed": { "type": "boolean" },
+        "fallbackFrom": { "type": "string" },
+        "suggestedProvider": { "type": "string" },
+        "isError": { "type": "boolean" },
+        "canRetry": { "type": "boolean" }
       },
       "required": ["sessionId", "userId", "role", "content", "timestamp"]
     },

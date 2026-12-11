@@ -174,3 +174,68 @@ export function getAgentQuotaView(uid: string, chatId: string, chatTitle?: strin
     installedPackages: [],
   };
 }
+
+export interface WorkspaceResourceBudget {
+  uid: string;
+  workspaceId: string;
+  commandsExecuted: number;
+  maxCommandsPerHour: number;
+  jobsQueued: number;
+  maxJobsPerHour: number;
+  estimatedStorageBytes: number;
+  maxStorageBytes: number;
+  windowStartedAt: number;
+}
+
+const workspaceResourceMap = new Map<string, WorkspaceResourceBudget>();
+const ONE_HOUR_MS = 60 * 60 * 1000;
+
+export function getWorkspaceResourceBudget(uid: string, workspaceId: string = 'default'): WorkspaceResourceBudget {
+  const key = `${uid}:${workspaceId}`;
+  const now = Date.now();
+  let rec = workspaceResourceMap.get(key);
+  if (!rec || now - rec.windowStartedAt > ONE_HOUR_MS) {
+    rec = {
+      uid,
+      workspaceId,
+      commandsExecuted: 0,
+      maxCommandsPerHour: 120,
+      jobsQueued: 0,
+      maxJobsPerHour: 80,
+      estimatedStorageBytes: rec?.estimatedStorageBytes ?? 0,
+      maxStorageBytes: 350 * 1024 * 1024,
+      windowStartedAt: now,
+    };
+    workspaceResourceMap.set(key, rec);
+  }
+  return { ...rec };
+}
+
+export function checkAndConsumeWorkspaceBudget(
+  uid: string,
+  workspaceId: string,
+  kind: 'command' | 'job' | 'storage',
+  deltaBytes = 0
+): { allowed: boolean; reason?: string; budget: WorkspaceResourceBudget } {
+  const key = `${uid}:${workspaceId}`;
+  const rec = getWorkspaceResourceBudget(uid, workspaceId);
+  if (kind === 'command') {
+    if (rec.commandsExecuted >= rec.maxCommandsPerHour) {
+      return { allowed: false, reason: 'Hourly workspace command budget exceeded.', budget: rec };
+    }
+    rec.commandsExecuted += 1;
+  } else if (kind === 'job') {
+    if (rec.jobsQueued >= rec.maxJobsPerHour) {
+      return { allowed: false, reason: 'Hourly workspace background job budget exceeded.', budget: rec };
+    }
+    rec.jobsQueued += 1;
+  } else if (kind === 'storage') {
+    if (rec.estimatedStorageBytes + deltaBytes > rec.maxStorageBytes) {
+      return { allowed: false, reason: 'Workspace storage ceiling (350 MB) exceeded.', budget: rec };
+    }
+    rec.estimatedStorageBytes = Math.max(0, rec.estimatedStorageBytes + deltaBytes);
+  }
+  workspaceResourceMap.set(key, rec);
+  return { allowed: true, budget: { ...rec } };
+}
+
