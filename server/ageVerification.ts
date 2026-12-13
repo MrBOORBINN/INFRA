@@ -15,9 +15,10 @@ export interface AgePolicyRecord {
   updatedAt: string;
 }
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-const AGE_TIERS_FILE = path.join(DATA_DIR, 'user_age_tiers.json');
+import { resolveDataDir, resolveDataFile } from './runtimePaths';
+
+const DATA_DIR = resolveDataDir();
+const AGE_TIERS_FILE = resolveDataFile('user_age_tiers.json');
 
 const agePolicyCache = new Map<string, AgePolicyRecord>();
 

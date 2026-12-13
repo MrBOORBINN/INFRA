@@ -125,6 +125,24 @@ import {
   getOsTemplate,
   listOsTemplates,
 } from '../engines/osTemplatesEngine';
+import {
+  buildGodotProjectFiles,
+  exportGodotProjectZip,
+  GodotGenre,
+  scaffoldGodotProjectToWorkspace,
+  validateGodotWorkspaceProject,
+} from '../engines/godotEngine';
+import {
+  commitGitHubFiles,
+  createGitHubBranch,
+  createGitHubPullRequest,
+  inspectGitHubFailedRunLogs,
+  inspectGitHubRepository,
+  listGitHubBranches,
+  listGitHubWorkflowRuns,
+  readGitHubFile,
+  searchGitHubCode,
+} from '../engines/gitHubApiEngine';
 import { getProviderAvailability } from '../aiProviders';
 import { VerifiedFirebaseUser } from '../firebaseAdmin';
 import { checkRateLimit, isVerifiedOwner } from '../httpSecurity';
@@ -1503,6 +1521,231 @@ export function registerEngineRoutes(app: express.Express, deps: EngineRouteDeps
       res.status(out.ok ? 200 : 404).json({ ...out });
     } catch (err: any) {
       res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Failed to apply template.') });
+    }
+  });
+
+  // Godot 4.x Game Development Engine
+  app.post('/api/v1/engine/godot/preview', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    const genre = (req.body?.genre as GodotGenre) || 'platformer_2d';
+    const projectName = typeof req.body?.projectName === 'string' ? req.body.projectName : 'INFRA Godot Game';
+    const preview = buildGodotProjectFiles({
+      projectName,
+      genre,
+      includeMultiplayer: Boolean(req.body?.includeMultiplayer),
+      includeMobileControls: Boolean(req.body?.includeMobileControls),
+      includeEnemyAi: req.body?.includeEnemyAi !== false,
+    });
+    res.json({ success: true, ...preview });
+  });
+
+  app.post('/api/v1/engine/godot/scaffold', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : 'default';
+    if (!enforceOpPerm(authUser.uid, 'file_creation', res, { workspaceId, approved: req.body?.approved === true })) return;
+    try {
+      const result = await scaffoldGodotProjectToWorkspace({
+        uid: authUser.uid,
+        workspaceId,
+        projectName: typeof req.body?.projectName === 'string' ? req.body.projectName : 'INFRA Godot Game',
+        genre: (req.body?.genre as GodotGenre) || 'platformer_2d',
+        includeMultiplayer: Boolean(req.body?.includeMultiplayer),
+        includeMobileControls: Boolean(req.body?.includeMobileControls),
+        includeEnemyAi: req.body?.includeEnemyAi !== false,
+        approved: req.body?.approved === true,
+      });
+      res.status(result.ok ? 200 : 422).json({ success: result.ok, ...result });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Godot project scaffold failed.') });
+    }
+  });
+
+  app.post('/api/v1/engine/godot/validate', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : 'default';
+    const report = await validateGodotWorkspaceProject(authUser.uid, workspaceId);
+    res.status(report.ok ? 200 : 422).json({ success: report.ok, report });
+  });
+
+  app.post('/api/v1/engine/godot/export-zip', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    try {
+      const exported = await exportGodotProjectZip({
+        uid: authUser.uid,
+        workspaceId: typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : 'default',
+        projectName: typeof req.body?.projectName === 'string' ? req.body.projectName : undefined,
+      });
+      res.json({
+        success: true,
+        metadata: exported.metadata,
+        downloadUrl: `/api/projects/export/${exported.metadata.exportId}`,
+      });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Godot ZIP export failed.') });
+    }
+  });
+
+  // Real GitHub REST API Engineering Engine
+  app.post('/api/v1/engine/github/inspect', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    if (!validateRequiredStringFields(req.body, ['repo'], res)) return;
+    try {
+      const out = await inspectGitHubRepository({
+        uid: authUser.uid,
+        repo: req.body.repo,
+        ref: typeof req.body?.ref === 'string' ? req.body.ref : undefined,
+      });
+      res.status(out.ok ? 200 : out.status || 400).json({ success: out.ok, ...out });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'GitHub inspect failed.') });
+    }
+  });
+
+  app.post('/api/v1/engine/github/branches', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    if (!validateRequiredStringFields(req.body, ['repo'], res)) return;
+    try {
+      const out = await listGitHubBranches({ uid: authUser.uid, repo: req.body.repo });
+      res.status(out.ok ? 200 : 400).json({ success: out.ok, ...out });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Failed listing branches.') });
+    }
+  });
+
+  app.post('/api/v1/engine/github/file', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    if (!validateRequiredStringFields(req.body, ['repo', 'filePath'], res)) return;
+    try {
+      const out = await readGitHubFile({
+        uid: authUser.uid,
+        repo: req.body.repo,
+        filePath: req.body.filePath,
+        ref: typeof req.body?.ref === 'string' ? req.body.ref : undefined,
+      });
+      res.status(out.ok ? 200 : 404).json({ success: out.ok, ...out });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Failed reading file.') });
+    }
+  });
+
+  app.post('/api/v1/engine/github/search', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    if (!validateRequiredStringFields(req.body, ['repo', 'query'], res)) return;
+    try {
+      const out = await searchGitHubCode({
+        uid: authUser.uid,
+        repo: req.body.repo,
+        query: req.body.query,
+        limit: typeof req.body?.limit === 'number' ? req.body.limit : undefined,
+      });
+      res.status(out.ok ? 200 : 400).json({ success: out.ok, ...out });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'GitHub code search failed.') });
+    }
+  });
+
+  app.post('/api/v1/engine/github/branch', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    if (!validateRequiredStringFields(req.body, ['repo', 'newBranch'], res)) return;
+    try {
+      const out = await createGitHubBranch({
+        uid: authUser.uid,
+        repo: req.body.repo,
+        newBranch: req.body.newBranch,
+        fromBranch: typeof req.body?.fromBranch === 'string' ? req.body.fromBranch : undefined,
+      });
+      res.status(out.ok ? 200 : out.errorCode === 'GITHUB_AUTH_REQUIRED' ? 401 : out.errorCode === 'GITHUB_READ_ONLY' ? 403 : 400).json({
+        success: out.ok,
+        ...out,
+      });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Branch creation failed.') });
+    }
+  });
+
+  app.post('/api/v1/engine/github/commit', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    if (!validateRequiredStringFields(req.body, ['repo', 'branch', 'message'], res)) return;
+    try {
+      const out = await commitGitHubFiles({
+        uid: authUser.uid,
+        repo: req.body.repo,
+        branch: req.body.branch,
+        message: req.body.message,
+        files: Array.isArray(req.body?.files) ? req.body.files : [],
+      });
+      res.status(out.ok ? 200 : out.errorCode === 'GITHUB_AUTH_REQUIRED' ? 401 : out.errorCode === 'GITHUB_READ_ONLY' ? 403 : 400).json({
+        success: out.ok,
+        ...out,
+      });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'GitHub commit failed.') });
+    }
+  });
+
+  app.post('/api/v1/engine/github/pr', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    if (!validateRequiredStringFields(req.body, ['repo', 'title', 'head', 'base'], res)) return;
+    try {
+      const out = await createGitHubPullRequest({
+        uid: authUser.uid,
+        repo: req.body.repo,
+        title: req.body.title,
+        body: typeof req.body?.body === 'string' ? req.body.body : undefined,
+        head: req.body.head,
+        base: req.body.base,
+        draft: Boolean(req.body?.draft),
+      });
+      res.status(out.ok ? 200 : out.errorCode === 'GITHUB_AUTH_REQUIRED' ? 401 : out.errorCode === 'GITHUB_READ_ONLY' ? 403 : 400).json({
+        success: out.ok,
+        ...out,
+      });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Pull request creation failed.') });
+    }
+  });
+
+  app.post('/api/v1/engine/github/workflows', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    if (!validateRequiredStringFields(req.body, ['repo'], res)) return;
+    try {
+      const out = await listGitHubWorkflowRuns({
+        uid: authUser.uid,
+        repo: req.body.repo,
+        branch: typeof req.body?.branch === 'string' ? req.body.branch : undefined,
+        limit: typeof req.body?.limit === 'number' ? req.body.limit : undefined,
+      });
+      res.status(out.ok ? 200 : 400).json({ success: out.ok, ...out });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Workflow listing failed.') });
+    }
+  });
+
+  app.post('/api/v1/engine/github/workflows/:runId/diagnose', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    if (!validateRequiredStringFields(req.body, ['repo'], res)) return;
+    try {
+      const out = await inspectGitHubFailedRunLogs({
+        uid: authUser.uid,
+        repo: req.body.repo,
+        runId: req.params.runId,
+      });
+      res.status(out.ok ? 200 : 400).json({ success: out.ok, ...out });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Workflow log diagnosis failed.') });
     }
   });
 }

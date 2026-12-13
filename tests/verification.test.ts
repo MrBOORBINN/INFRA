@@ -1382,8 +1382,8 @@ async function runTests() {
       clearInfraUserUsage(uid);
     }
 
-    const serverSrc = fs.readFileSync("server.ts", "utf-8");
-    assert(serverSrc.includes("runInfraChatPipeline"), "server.ts must route chat through unified runInfraChatPipeline");
+    const serverSrc = fs.readFileSync("server.ts", "utf-8") + "\n" + fs.readFileSync("server/createApp.ts", "utf-8");
+    assert(serverSrc.includes("runInfraChatPipeline"), "server.ts/createApp.ts must route chat through unified runInfraChatPipeline");
   });
 
   // Scenario 47: Server-Authoritative 350 MB Private Cloud Quota Atomic Lifecycle
@@ -2919,8 +2919,11 @@ async function runTests() {
       assert(!text.includes("clientSideFallbackStream"), `Forbidden clientSideFallbackStream found in ${f}`);
     }
 
-    const serverSrc = fs.readFileSync(path.join(process.cwd(), "server.ts"), "utf-8");
-    assert(serverSrc.includes("requireNonGuest"), "server.ts must enforce requireNonGuest middleware on workspace/plugin/connection routes");
+    const serverSrc =
+      fs.readFileSync(path.join(process.cwd(), "server.ts"), "utf-8") +
+      "\n" +
+      fs.readFileSync(path.join(process.cwd(), "server/createApp.ts"), "utf-8");
+    assert(serverSrc.includes("requireNonGuest"), "server.ts/createApp.ts must enforce requireNonGuest middleware on workspace/plugin/connection routes");
   });
 
   // Scenario 82: Isolated Worker JavaScript sandbox blocks process/require/globalThis and terminates runaway scripts
@@ -3221,14 +3224,14 @@ async function runTests() {
   // Scenario 91: Mandatory Email Verification Gate (UI, Server API, Firestore Rules & Storage Rules)
   await test("Scenario 91: Email verification blocks unverified password signups on APIs, Firestore, Storage, and UI", async () => {
     const fs = await import("node:fs");
-    const serverSrc = fs.readFileSync("server.ts", "utf8");
+    const serverSrc = fs.readFileSync("server.ts", "utf8") + "\n" + fs.readFileSync("server/createApp.ts", "utf8");
     const verifyScreenSrc = fs.readFileSync("src/components/EmailVerificationScreen.tsx", "utf8");
     const appSrc = fs.readFileSync("src/App.tsx", "utf8");
     const rulesSrc = fs.readFileSync("firestore.rules", "utf8");
     const storageRulesSrc = fs.readFileSync("storage.rules", "utf8");
 
-    assert(serverSrc.includes("requireVerifiedAccount"), "server.ts must enforce requireVerifiedAccount on protected routes");
-    assert(serverSrc.includes("EMAIL_VERIFICATION_REQUIRED"), "server.ts must return EMAIL_VERIFICATION_REQUIRED error code");
+    assert(serverSrc.includes("requireVerifiedAccount"), "server.ts/createApp.ts must enforce requireVerifiedAccount on protected routes");
+    assert(serverSrc.includes("EMAIL_VERIFICATION_REQUIRED"), "server.ts/createApp.ts must return EMAIL_VERIFICATION_REQUIRED error code");
     assert(verifyScreenSrc.includes("applyActionCode") && verifyScreenSrc.includes("sendEmailVerification"), "EmailVerificationScreen must support verification links and resends");
     assert(verifyScreenSrc.includes("COOLDOWN_SECONDS") || verifyScreenSrc.includes("cooldown"), "EmailVerificationScreen must enforce resend cooldown");
     assert(appSrc.includes("EmailVerificationScreen") && appSrc.includes("usesPasswordAuth") && appSrc.includes("isEmailVerified"), "App.tsx must gate unverified password accounts with EmailVerificationScreen");
@@ -5342,6 +5345,391 @@ async function runTests() {
       ["verified", "iam_permission_required"].includes(report.checks.firebaseAdminFirestore.status),
       `Admin Firestore check unexpected status: ${report.checks.firebaseAdminFirestore.status}`
     );
+  });
+
+  // Scenario 126: Serverless Runtime Path Resolution & EROFS Tmpdir Fallback
+  await test("Scenario 126: runtimePaths detects serverless environments and resolves writable tmpdir paths cleanly", async () => {
+    const os = await import("node:os");
+    const pathMod = await import("node:path");
+    const {
+      isServerlessRuntime,
+      getWritableRuntimeRoot,
+      resolveDataDir,
+      resolveWorkspacesRoot,
+      resetRuntimePathsCacheForTests,
+    } = await import("../server/runtimePaths");
+
+    const prevNetlify = process.env.NETLIFY;
+    const prevTaskRoot = process.env.LAMBDA_TASK_ROOT;
+    try {
+      process.env.NETLIFY = "true";
+      resetRuntimePathsCacheForTests();
+      assert(isServerlessRuntime() === true, "NETLIFY=true must activate serverless runtime detection");
+      const root = getWritableRuntimeRoot();
+      assert(root.startsWith(os.tmpdir()), `Serverless writable root must use os.tmpdir(), got ${root}`);
+      const dataDir = resolveDataDir("unit_test_subdir");
+      assert(dataDir.startsWith(os.tmpdir()) && dataDir.endsWith(pathMod.join("data", "unit_test_subdir")), `resolveDataDir must route into tmpdir on serverless: ${dataDir}`);
+      const wsDir = resolveWorkspacesRoot();
+      assert(wsDir.startsWith(os.tmpdir()) && wsDir.endsWith("workspaces"), `resolveWorkspacesRoot must route into tmpdir on serverless: ${wsDir}`);
+    } finally {
+      if (prevNetlify === undefined) delete process.env.NETLIFY;
+      else process.env.NETLIFY = prevNetlify;
+      if (prevTaskRoot === undefined) delete process.env.LAMBDA_TASK_ROOT;
+      else process.env.LAMBDA_TASK_ROOT = prevTaskRoot;
+      resetRuntimePathsCacheForTests();
+    }
+  });
+
+  // Scenario 127: Netlify Functions & netlify.toml API Parity
+  await test("Scenario 127: Netlify functions api/chat/credits/fetch-url handle Web Request/Response, CORS, auth gating, and netlify.toml routes", async () => {
+    const fsMod = await import("node:fs");
+    const pathMod = await import("node:path");
+
+    const netlifyToml = fsMod.readFileSync(pathMod.join(process.cwd(), "netlify.toml"), "utf8");
+    assert(netlifyToml.includes('node_bundler = "esbuild"'), "netlify.toml must configure esbuild bundler");
+    assert(netlifyToml.includes('to = "/.netlify/functions/api"'), "netlify.toml must route /api/* catch-all to /.netlify/functions/api");
+    assert(netlifyToml.includes('to = "/.netlify/functions/chat"'), "netlify.toml must route /api/brain/stream to /.netlify/functions/chat");
+
+    const { default: apiFn } = await import("../netlify/functions/api");
+    const { default: chatFn } = await import("../netlify/functions/chat");
+    const { default: creditsFn } = await import("../netlify/functions/credits");
+    const { default: fetchUrlFn } = await import("../netlify/functions/fetch-url");
+
+    const healthRes = await apiFn(new Request("https://infra.netlify.app/api/infra/health", { method: "GET" }));
+    assert(healthRes.status === 200, `Netlify api function /api/infra/health expected 200, got ${healthRes.status}`);
+    const healthJson: any = await healthRes.json();
+    assert(
+      healthJson.engine === "INFRA Unified AI Orchestrator" && healthJson.pluginsCount === 15 && Boolean(healthJson.providers),
+      `Health payload must match Express /api/infra/health, got ${JSON.stringify(healthJson)}`
+    );
+
+    const preflightRes = await chatFn(
+      new Request("https://infra.netlify.app/api/brain/stream", {
+        method: "OPTIONS",
+        headers: { Origin: "https://preview--infra.netlify.app" },
+      })
+    );
+    assert(preflightRes.status === 204, "Chat function OPTIONS preflight must return 204");
+
+    const unauthChat = await chatFn(
+      new Request("https://infra.netlify.app/api/brain/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Hello" }),
+      })
+    );
+    assert(unauthChat.status === 401, `Unauthenticated chat request must return 401, got ${unauthChat.status}`);
+    const unauthChatJson: any = await unauthChat.json();
+    assert(
+      Boolean(unauthChatJson.code || unauthChatJson.errorCode),
+      "Unauthenticated chat response must include diagnostic code"
+    );
+
+    const unauthCredits = await creditsFn(new Request("https://infra.netlify.app/api/credits", { method: "GET" }));
+    assert(unauthCredits.status === 401, "Unauthenticated credits request must return 401");
+
+    const unauthFetch = await fetchUrlFn(
+      new Request("https://infra.netlify.app/api/fetch-url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "https://example.com" }),
+      })
+    );
+    assert(unauthFetch.status === 401, "Unauthenticated fetch-url request must return 401");
+  });
+
+  // Scenario 128: Model Registry Gemini-4-Hydrogen Fallback & OpenAI Compatibility
+  await test("Scenario 128: Model registry registers gemini-4-hydrogen backup fallback cleanly while keeping existing defaults", async () => {
+    const { getDefaultUpstreamModel } = await import("../server/infraConfig");
+    const {
+      getInternalRegistryDiagnostics,
+      routeInfraModels,
+      resetModelRegistryHealthForTests,
+    } = await import("../server/modelRegistry");
+
+    resetModelRegistryHealthForTests();
+    assert(getDefaultUpstreamModel("gemini", "volt") === "gemini-3.5-flash-lite", "volt default must remain unchanged");
+    const diag = getInternalRegistryDiagnostics();
+    assert(diag.some((m) => m.modelId === "gemini-4-hydrogen"), "Registry diagnostics must include gemini-4-hydrogen backup model");
+    await withServerTestEnv(
+      {
+        geminiApiKey: "AIzaSyTestGeminiKeyForRegistry128",
+        openAiApiKey: "sk-test-openai-key-registry-128",
+        geminiModel: null,
+        geminiVoltModel: null,
+      },
+      () => {
+        const route = routeInfraModels({
+          requestedTier: "atom",
+          prompt: "Explain distributed systems cleanly",
+          providerPreference: "gemini",
+          allowFallback: true,
+        });
+        assert(route.candidates.some((c) => c.modelId === "gemini-4-hydrogen"), "Fallback chain must include gemini-4-hydrogen");
+        assert(
+          route.candidates.some((c) => c.provider === "chatgpt" || c.provider === "codex"),
+          "Fallback chain must include OpenAI provider (chatgpt/codex)"
+        );
+      }
+    );
+  });
+
+  // Scenario 129: Godot 4.x Game Development Engine & GDScript 4 Debugger
+  await test("Scenario 129: Godot 4 engine scaffolds valid Godot 4.3+ projects, detects Godot 3 errors, exports ZIP, and debugger parses GDScript stack traces", async () => {
+    const JSZip = (await import("jszip")).default;
+    const { deleteAllUserTasksAndWorkspace } = await import("../server/executionEngine");
+    const {
+      buildGodotProjectFiles,
+      exportGodotProjectZip,
+      scaffoldGodotProjectToWorkspace,
+      validateGodotFilesStatic,
+    } = await import("../server/engines/godotEngine");
+    const { analyzeStackTraceInWorkspace } = await import("../server/engines/debuggerEngine");
+    const { deleteUserZipExports } = await import("../server/zipBuilder");
+
+    const uid = `sc129-${Date.now()}`;
+    const wsId = "godot-platformer";
+    try {
+      const scaffold = await scaffoldGodotProjectToWorkspace({
+        uid,
+        workspaceId: wsId,
+        projectName: "Cyber Runner 2D",
+        genre: "platformer_2d",
+        includeMobileControls: true,
+        includeMultiplayer: true,
+        approved: true,
+      });
+      assert(scaffold.ok === true && scaffold.validation.ok === true, `Godot 4 scaffold must pass validation cleanly: ${JSON.stringify(scaffold.validation.errors)}`);
+      assert(scaffold.writtenFiles.some((f) => f.path === "project.godot"), "project.godot must be written");
+      assert(scaffold.writtenFiles.some((f) => f.path === "scripts/PlayerController.gd"), "PlayerController.gd must be written");
+      assert(scaffold.writtenFiles.some((f) => f.path === "scripts/MultiplayerManager.gd"), "MultiplayerManager.gd must be written when includeMultiplayer=true");
+      assert(scaffold.writtenFiles.some((f) => f.path === "export_presets.cfg"), "export_presets.cfg must be generated");
+
+      // Catch invalid Godot 3 legacy script cleanly
+      const brokenPreview = buildGodotProjectFiles({ projectName: "Broken", genre: "topdown_action_2d" });
+      const badRes = validateGodotFilesStatic([
+        ...brokenPreview.files.filter((f) => f.path !== "scripts/PlayerController.gd"),
+        {
+          path: "scripts/PlayerController.gd",
+          content: "extends KinematicBody2D\nexport var speed = 100\nfunc _physics_process(_d):\n\tmove_and_slide(Vector2.ZERO)\n",
+        },
+      ]);
+      assert(!badRes.ok && badRes.errors.length >= 3, "Godot 4 validator must flag KinematicBody2D, export var, and move_and_slide(arg)");
+
+      // ZIP export round-trip integrity check
+      const zipOut = await exportGodotProjectZip({ uid, workspaceId: wsId, projectName: "Cyber Runner 2D" });
+      const loadedZip = await JSZip.loadAsync(zipOut.buffer);
+      assert(Boolean(loadedZip.file("project.godot")), "Exported Godot ZIP must include project.godot");
+      assert(Boolean(loadedZip.file("scenes/Main.tscn")), "Exported Godot ZIP must include scenes/Main.tscn");
+
+      // GDScript stack trace parsing resolves res://scripts/PlayerController.gd snippet
+      const trace = await analyzeStackTraceInWorkspace({
+        uid,
+        workspaceId: wsId,
+        stackTrace: "SCRIPT ERROR: Invalid get index 'scale' on base: 'null instance'\n   at: _physics_process (res://scripts/PlayerController.gd:48)",
+      });
+      assert(trace.language === "gdscript", `Expected gdscript language, got ${trace.language}`);
+      assert(trace.frames.length >= 1 && trace.relevantSnippets.some((s) => s.file === "scripts/PlayerController.gd"), "Debugger must resolve res:// frame snippet from workspace");
+    } finally {
+      deleteAllUserTasksAndWorkspace(uid);
+      deleteUserZipExports(uid);
+    }
+  });
+
+  // Scenario 130: Real GitHub Engineering Engine against Mock HTTP Server + Unauth Fail-Closed Check
+  await test("Scenario 130: GitHub API engine inspects repos, branches, commits files atomically, opens PRs, diagnoses CI logs, and fails closed without auth", async () => {
+    const http = await import("node:http");
+    const {
+      commitGitHubFiles,
+      createGitHubBranch,
+      createGitHubPullRequest,
+      inspectGitHubFailedRunLogs,
+      inspectGitHubRepository,
+      readGitHubFile,
+    } = await import("../server/engines/gitHubApiEngine");
+
+    const requestsSeen: string[] = [];
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url || "").split("?")[0];
+      requestsSeen.push(`${req.method} ${urlPath}`);
+      let rawBody = "";
+      req.on("data", (c) => (rawBody += c));
+      req.on("end", () => {
+        if (urlPath === "/repos/acme/godot-demo") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ full_name: "acme/godot-demo", description: "Godot Demo", private: false, stargazers_count: 12, forks_count: 3, default_branch: "main", language: "GDScript" }));
+          return;
+        }
+        if (urlPath === "/repos/acme/godot-demo/git/trees/main") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ tree: [{ path: "project.godot", type: "blob", size: 200 }, { path: "scripts/Player.gd", type: "blob", size: 420 }] }));
+          return;
+        }
+        if (urlPath === "/repos/acme/godot-demo/languages") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ GDScript: 12000 }));
+          return;
+        }
+        if (urlPath === "/repos/acme/godot-demo/contents/scripts/Player.gd") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ path: "scripts/Player.gd", sha: "blob123", size: 24, encoding: "base64", content: Buffer.from("extends CharacterBody2D\n").toString("base64") }));
+          return;
+        }
+        if (
+          urlPath === "/repos/acme/godot-demo/git/ref/heads/main" ||
+          urlPath === "/repos/acme/godot-demo/git/ref/heads/feat%2Ffix" ||
+          urlPath === "/repos/acme/godot-demo/git/ref/heads/feat/fix" ||
+          urlPath === "/repos/acme/godot-demo/git/refs/heads/feat%2Ffix" ||
+          urlPath === "/repos/acme/godot-demo/git/refs/heads/feat/fix"
+        ) {
+          if (req.method === "PATCH") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ref: "refs/heads/feat/fix", object: { sha: "commit_new_1" } }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ object: { sha: "base_commit_sha_1" } }));
+          return;
+        }
+        if (urlPath === "/repos/acme/godot-demo/git/refs" && req.method === "POST") {
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ref: "refs/heads/feat/fix", object: { sha: "base_commit_sha_1" } }));
+          return;
+        }
+        if (urlPath === "/repos/acme/godot-demo/git/commits/base_commit_sha_1") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ sha: "base_commit_sha_1", tree: { sha: "base_tree_1" } }));
+          return;
+        }
+        if (urlPath === "/repos/acme/godot-demo/git/blobs" && req.method === "POST") {
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ sha: "new_blob_sha_1" }));
+          return;
+        }
+        if (urlPath === "/repos/acme/godot-demo/git/trees" && req.method === "POST") {
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ sha: "new_tree_sha_1" }));
+          return;
+        }
+        if (urlPath === "/repos/acme/godot-demo/git/commits" && req.method === "POST") {
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ sha: "commit_new_1" }));
+          return;
+        }
+        if (urlPath === "/repos/acme/godot-demo/pulls" && req.method === "POST") {
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ number: 42, html_url: "https://github.com/acme/godot-demo/pull/42" }));
+          return;
+        }
+        if (urlPath === "/repos/acme/godot-demo/actions/runs/9001/jobs") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jobs: [{ id: 777, name: "build-and-test", conclusion: "failure", steps: [{ name: "Run tests", conclusion: "failure" }] }] }));
+          return;
+        }
+        if (urlPath === "/repos/acme/godot-demo/actions/jobs/777/logs") {
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("TypeError: Cannot read properties of undefined (reading 'uid')\n    at handleChat (server/createApp.ts:120:5)");
+          return;
+        }
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "Not Found" }));
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as any;
+    const prevBase = process.env.INFRA_GITHUB_API_BASE;
+    const prevTok = process.env.GITHUB_TOKEN;
+    try {
+      process.env.INFRA_GITHUB_API_BASE = `http://127.0.0.1:${addr.port}`;
+      delete process.env.GITHUB_TOKEN;
+
+      // Fail closed on write without token
+      const unauthBranch = await createGitHubBranch({ repo: "acme/godot-demo", newBranch: "feat/noauth" });
+      assert(!unauthBranch.ok && unauthBranch.errorCode === "GITHUB_AUTH_REQUIRED", "Branch creation without token must fail closed with GITHUB_AUTH_REQUIRED");
+
+      // Now configure server token and verify full workflow
+      process.env.GITHUB_TOKEN = "ghp_test_token_12345";
+      const inspected = await inspectGitHubRepository({ repo: "https://github.com/acme/godot-demo" });
+      assert(inspected.ok && inspected.repo?.frameworks.includes("Godot 4"), "inspectGitHubRepository must detect Godot 4 framework");
+
+      const fileRes = await readGitHubFile({ repo: "acme/godot-demo", filePath: "scripts/Player.gd" });
+      assert(fileRes.ok && fileRes.content?.includes("CharacterBody2D"), "readGitHubFile must decode base64 contents");
+
+      const branchRes = await createGitHubBranch({ repo: "acme/godot-demo", newBranch: "feat/fix", fromBranch: "main" });
+      assert(branchRes.ok && branchRes.baseSha === "base_commit_sha_1", "createGitHubBranch must succeed");
+
+      const commitRes = await commitGitHubFiles({
+        repo: "acme/godot-demo",
+        branch: "feat/fix",
+        message: "Fix PlayerController speed",
+        files: [{ path: "scripts/Player.gd", content: "extends CharacterBody2D\nvar speed := 300.0\n" }],
+      });
+      assert(commitRes.ok && commitRes.commitSha === "commit_new_1", "commitGitHubFiles must commit atomically via Git Data API");
+
+      const prRes = await createGitHubPullRequest({
+        repo: "acme/godot-demo",
+        title: "Fix PlayerController",
+        head: "feat/fix",
+        base: "main",
+      });
+      assert(prRes.ok && prRes.number === 42, "createGitHubPullRequest must return PR number");
+
+      const ciRes = await inspectGitHubFailedRunLogs({ repo: "acme/godot-demo", runId: 9001 });
+      assert(ciRes.ok && ciRes.failedJobs[0]?.classification?.classification === "null_deref", "CI failure log inspector must classify failed job logs");
+      assert(requestsSeen.length >= 8, "Mock GitHub HTTP server must have received real API calls");
+    } finally {
+      server.close();
+      if (prevBase === undefined) delete process.env.INFRA_GITHUB_API_BASE;
+      else process.env.INFRA_GITHUB_API_BASE = prevBase;
+      if (prevTok === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevTok;
+    }
+  });
+
+  // Scenario 131: Multi-Agent Engineering Workflow Godot Auto-Verify + Engineering Plugin Schemas
+  await test("Scenario 131: Multi-agent coding workflow validates Godot 4 projects and infraPlugins registers engineering tools cleanly", async () => {
+    const { deleteAllUserTasksAndWorkspace } = await import("../server/executionEngine");
+    const { executeAutonomousCodingWorkflow } = await import("../server/engines/multiAgentEngine");
+    const { buildGodotProjectFiles } = await import("../server/engines/godotEngine");
+    const { listOsTemplates } = await import("../server/engines/osTemplatesEngine");
+    const { getGeminiFunctionDeclarations } = await import("../server/infraPlugins");
+    const { workspaceDb } = await import("../server/core/workspaceSchema");
+
+    const uid = `sc131-${Date.now()}`;
+    const wsId = "multiagent-godot";
+    try {
+      const tplList = listOsTemplates();
+      assert(tplList.some((t) => t.id === "godot4_platformer_controller"), "OS templates must expose godot4_platformer_controller");
+
+      const decls = getGeminiFunctionDeclarations({ codeSandbox: true, webGrounding: true });
+      const declNames = decls.map((d) => d.name);
+      assert(
+        declNames.includes("godot_generate_project") && declNames.includes("workspace_read_file") && declNames.includes("github_inspect_repo"),
+        "Gemini function declarations must include engineering & Godot tools when permitted"
+      );
+
+      const built = buildGodotProjectFiles({ projectName: "Arena 2D", genre: "topdown_action_2d" });
+      const wf = await executeAutonomousCodingWorkflow({
+        uid,
+        workspaceId: wsId,
+        goal: "Build and verify 2D Top-Down Godot 4 arena game",
+        approved: true,
+        verifyMode: "godot_validate",
+        edits: built.files.map((f) => ({ relativePath: f.path, content: f.content })),
+      });
+      assert(wf.ok === true && wf.executedVerified === true, `Workflow godot_validate must succeed, got: ${JSON.stringify(wf.testOutcome)}`);
+      assert(wf.architecture.frameworks.includes("Godot 4"), "Architecture scan must identify Godot 4 framework");
+    } finally {
+      deleteAllUserTasksAndWorkspace(uid);
+      if (typeof (workspaceDb as any).deleteAllForUser === "function") {
+        (workspaceDb as any).deleteAllForUser(uid);
+      } else if (typeof workspaceDb.gitSnapshots?.listByUid === "function") {
+        for (const s of workspaceDb.gitSnapshots.listByUid(uid)) {
+          workspaceDb.gitSnapshots.delete(s.id);
+        }
+      }
+    }
   });
 
   console.log("==================================================");

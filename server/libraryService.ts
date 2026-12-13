@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { sanitizeUntrustedContext } from './safetyEngine';
+import { ensureDirSafe, resolveWorkspacesRoot } from './runtimePaths';
 
 export interface LibraryDocument {
   id: string;
@@ -20,7 +21,7 @@ export interface LibrarySearchHit {
   createdAt: string;
 }
 
-const WORKSPACES_ROOT = path.join(process.cwd(), 'workspaces');
+const WORKSPACES_ROOT = resolveWorkspacesRoot();
 
 function sanitizeUid(uid: string): string {
   return (uid || 'guest').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -29,10 +30,7 @@ function sanitizeUid(uid: string): string {
 function getUserLibraryDir(uid: string): string {
   const safeUid = sanitizeUid(uid);
   const dir = path.join(WORKSPACES_ROOT, safeUid, 'library');
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  return dir;
+  return ensureDirSafe(dir);
 }
 
 function getUserLibraryIndexPath(uid: string): string {

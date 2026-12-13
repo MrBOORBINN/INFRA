@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { redactSecrets } from './safetyEngine';
+import { resolveDataDir, resolveDataFile } from './runtimePaths';
 
 export type IntegrationId =
   | 'google_drive'
@@ -269,11 +270,8 @@ interface PendingOAuthState {
   createdAt: number;
 }
 
-const DATA_DIR = path.join(process.cwd(), 'data', 'user_integrations');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-const INTEGRATION_KEY_FILE = path.join(process.cwd(), 'data', '.integration_key');
+const DATA_DIR = resolveDataDir('user_integrations');
+const INTEGRATION_KEY_FILE = resolveDataFile('.integration_key');
 
 let cachedEncryptionKey: Buffer | null = null;
 const pendingStates = new Map<string, PendingOAuthState>();
@@ -480,6 +478,32 @@ export function markIntegrationAttention(
   existing.lastError = lastError.slice(0, 240);
   file.records[integrationId] = existing;
   saveUserFile(uid, file);
+}
+
+export function getUserIntegrationAccessToken(
+  uid: string,
+  integrationId: IntegrationId
+): { accessToken: string; readOnly: boolean; enabled: boolean } | null {
+  if (!uid) return null;
+  const file = loadUserFile(uid);
+  const rec = file.records[integrationId];
+  if (!rec || !rec.encryptedSecret) return null;
+  if (rec.enabled === false) return null;
+  if (rec.expiresAt && rec.expiresAt <= Date.now()) return null;
+  const raw = decryptSecret(rec.encryptedSecret);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    const accessToken = typeof parsed?.accessToken === 'string' ? parsed.accessToken.trim() : '';
+    if (!accessToken) return null;
+    return {
+      accessToken,
+      readOnly: rec.settings?.readOnly !== false,
+      enabled: rec.enabled !== false,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function updateIntegrationSettings(

@@ -3,6 +3,7 @@ import path from 'path';
 import crypto from 'crypto';
 import JSZip from 'jszip';
 import { evaluateInputSafety } from './safetyEngine';
+import { resolveDataDir, resolveDataFile } from './runtimePaths';
 
 export interface ZipInputFile {
   path: string;
@@ -21,10 +22,9 @@ export interface ZipExportMetadata {
   createdAt: string;
 }
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-const EXPORTS_DIR = path.join(DATA_DIR, 'exports');
-if (!fs.existsSync(EXPORTS_DIR)) fs.mkdirSync(EXPORTS_DIR, { recursive: true });
-const EXPORT_INDEX_FILE = path.join(DATA_DIR, 'zip_exports_index.json');
+const DATA_DIR = resolveDataDir();
+const EXPORTS_DIR = resolveDataDir('exports');
+const EXPORT_INDEX_FILE = resolveDataFile('zip_exports_index.json');
 
 const exportIndex = new Map<string, ZipExportMetadata>();
 

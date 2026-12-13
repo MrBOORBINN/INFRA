@@ -24,11 +24,10 @@ export interface MemoryCommandResult {
   rule?: ExplicitPreferenceRule;
 }
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-const PERSONALIZATION_FILE = path.join(DATA_DIR, 'personalization_memories.json');
+import { resolveDataDir, resolveDataFile } from './runtimePaths';
+
+const DATA_DIR = resolveDataDir();
+const PERSONALIZATION_FILE = resolveDataFile('personalization_memories.json');
 
 const store = new Map<string, PersistedUserPersonalization>();
 

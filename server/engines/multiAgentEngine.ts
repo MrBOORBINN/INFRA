@@ -19,6 +19,7 @@ import { retrieveSemanticProjectContext, syncWorkspaceProjectIndex } from './mem
 import { scanFileContentSecurity, SecurityFinding } from './securityScannerEngine';
 import { executeStreamingCommand } from './terminalEngine';
 import { detectWorkspaceTestFrameworks, runWorkspaceTestSuite, SupportedTestFramework } from './testingEngine';
+import { validateGodotFilesStatic, validateGodotWorkspaceProject } from './godotEngine';
 
 export const INFRA_EIGHT_AGENTS = [
   'PlannerAgent',
@@ -56,7 +57,7 @@ export interface AutonomousCodingWorkflowInput {
   goal: string;
   edits?: WorkspaceFileEdit[];
   approved?: boolean;
-  verifyMode?: 'ts_syntax' | 'sandbox_js' | 'workspace_suite' | 'none';
+  verifyMode?: 'ts_syntax' | 'sandbox_js' | 'workspace_suite' | 'godot_validate' | 'none';
   verifyScriptRelativePath?: string;
   testFramework?: SupportedTestFramework;
   maxAutoFixIterations?: number;
@@ -107,9 +108,17 @@ function detectFileLanguage(relPath: string): string {
   if (ext === '.ts' || ext === '.tsx') return 'TypeScript';
   if (ext === '.js' || ext === '.jsx' || ext === '.mjs' || ext === '.cjs') return 'JavaScript';
   if (ext === '.py') return 'Python';
+  if (ext === '.gd') return 'GDScript';
+  if (ext === '.tscn' || ext === '.tres') return 'Godot Scene';
+  if (ext === '.cs') return 'C#';
+  if (ext === '.cpp' || ext === '.cc' || ext === '.cxx' || ext === '.h' || ext === '.hpp') return 'C++';
+  if (ext === '.c') return 'C';
   if (ext === '.go') return 'Go';
   if (ext === '.rs') return 'Rust';
   if (ext === '.java') return 'Java';
+  if (ext === '.sql') return 'SQL';
+  if (ext === '.yaml' || ext === '.yml') return 'YAML';
+  if (ext === '.sh' || ext === '.bash') return 'Bash';
   if (ext === '.json') return 'JSON';
   if (ext === '.css' || ext === '.scss') return 'CSS';
   if (ext === '.html') return 'HTML';
@@ -135,10 +144,18 @@ export async function scanProjectArchitecture(
     if (['index.ts', 'index.js', 'server.ts', 'main.ts', 'app.tsx', 'main.py', 'app.py'].includes(base)) {
       entryPoints.push(f.path);
     }
+    if (base === 'project.godot') {
+      frameworks.add('Godot 4');
+    }
     if (base === 'package-lock.json') packageManagers.add('npm');
     if (base === 'yarn.lock') packageManagers.add('yarn');
     if (base === 'pnpm-lock.yaml') packageManagers.add('pnpm');
-    if (base === 'requirements.txt' || base === 'pyproject.toml') packageManagers.add('pip');
+    if (base === 'requirements.txt' || base === 'pyproject.toml') {
+      packageManagers.add('pip');
+      frameworks.add('Python');
+    }
+    if (base === 'cargo.toml') frameworks.add('Rust');
+    if (base === 'go.mod') frameworks.add('Go');
 
     if (base === 'package.json') {
       packageManagers.add('npm');
@@ -161,6 +178,17 @@ export async function scanProjectArchitecture(
         const raw = fs.readFileSync(resolveSafeWorkspacePath(uid, workspaceId, f.path), 'utf-8');
         const importMatches = raw.matchAll(/(?:import\s+[\s\S]*?from\s+|require\s*\(\s*)['"](\.[^'"]+)['"]/g);
         for (const m of importMatches) {
+          dependencyEdges.push({ from: f.path, to: m[1] });
+          if (dependencyEdges.length >= 250) break;
+        }
+      } catch {}
+    }
+
+    if (/\.(gd|tscn)$/.test(f.path) && f.size < 256 * 1024) {
+      try {
+        const raw = fs.readFileSync(resolveSafeWorkspacePath(uid, workspaceId, f.path), 'utf-8');
+        const resMatches = raw.matchAll(/res:\/\/([^"'\s)]+)/g);
+        for (const m of resMatches) {
           dependencyEdges.push({ from: f.path, to: m[1] });
           if (dependencyEdges.length >= 250) break;
         }
@@ -335,7 +363,7 @@ export async function executeAutonomousCodingWorkflow(
       return out;
     }
     for (const f of listWorkspaceFiles(params.uid, workspaceId)) {
-      if (!f.isDirectory && /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(f.path) && f.size < 256 * 1024) {
+      if (!f.isDirectory && /\.(ts|tsx|js|jsx|mjs|cjs|gd|tscn|godot|py|cfg)$/i.test(f.path) && f.size < 256 * 1024) {
         try {
           out.push({
             relativePath: f.path,
@@ -355,12 +383,21 @@ export async function executeAutonomousCodingWorkflow(
   let reviewFindings: SecurityFinding[] = [];
   let testOutcome: AutonomousCodingWorkflowResult['testOutcome'] = undefined;
 
-  const verifyMode = params.verifyMode || 'ts_syntax';
+  const verifyMode = params.verifyMode || (architecture.frameworks.includes('Godot 4') ? 'godot_validate' : 'ts_syntax');
 
   const runReviewAndTestPass = async (): Promise<{ passed: boolean; errors: string[] }> => {
     if (!agentsInvoked.includes('ReviewAgent')) agentsInvoked.push('ReviewAgent');
     const targetFiles = gatherWorkspaceCodeFiles();
     syntaxErrors = checkTypeScriptSyntax(targetFiles);
+    const godotFiles = targetFiles.filter((tf) => /\.(gd|tscn|godot)$/i.test(tf.relativePath));
+    if (godotFiles.length > 0 && (verifyMode === 'godot_validate' || godotFiles.some((gf) => gf.relativePath === 'project.godot'))) {
+      const godotStatic = validateGodotFilesStatic(
+        godotFiles.map((gf) => ({ path: gf.relativePath, content: gf.content }))
+      );
+      for (const ge of godotStatic.errors) {
+        syntaxErrors.push(`${ge.file}${ge.line ? `:${ge.line}` : ''} [${ge.code}] ${ge.message}`);
+      }
+    }
     reviewFindings = targetFiles.flatMap((tf) => scanFileContentSecurity(tf.relativePath, tf.content));
 
     if (syntaxErrors.length > 0) {
@@ -380,6 +417,19 @@ export async function executeAutonomousCodingWorkflow(
     }
 
     if (!agentsInvoked.includes('TestingAgent')) agentsInvoked.push('TestingAgent');
+
+    if (verifyMode === 'godot_validate') {
+      const report = await validateGodotWorkspaceProject(params.uid, workspaceId);
+      const errMsgs = report.errors.map((e) => `${e.file}${e.line ? `:${e.line}` : ''} (${e.code}) ${e.message}`);
+      testOutcome = {
+        ran: true,
+        passed: report.ok,
+        exitCode: report.ok ? 0 : 1,
+        stdout: `Godot 4 validation passed (${report.checkedFiles} files, native CLI: ${report.nativeGodotChecked ? 'yes' : 'no'}).`,
+        stderr: errMsgs.join('\n'),
+      };
+      return { passed: report.ok, errors: errMsgs };
+    }
 
     if (verifyMode === 'ts_syntax') {
       testOutcome = {
@@ -492,6 +542,11 @@ export async function executeAutonomousCodingWorkflow(
     passResult = await runReviewAndTestPass();
   }
 
+  const finalArchitecture =
+    modifiedMap.size > 0
+      ? await scanProjectArchitecture(params.uid, workspaceId)
+      : architecture;
+
   const executedVerified = Boolean(testOutcome?.ran && testOutcome.passed && syntaxErrors.length === 0);
   const generationMode: AutonomousCodingWorkflowResult['generationMode'] = executedVerified
     ? 'executed_and_verified'
@@ -509,7 +564,7 @@ export async function executeAutonomousCodingWorkflow(
     content: redactSecrets(
       `Status: ${generationMode}, Files modified: ${Array.from(modifiedMap.keys()).join(', ') || 'none'}, Debug attempts: ${debugIterations}`
     ),
-    tags: ['coding', generationMode, ...architecture.frameworks],
+    tags: ['coding', generationMode, ...finalArchitecture.frameworks],
     relevanceScore: 1,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -535,7 +590,7 @@ export async function executeAutonomousCodingWorkflow(
     generationMode,
     executedVerified,
     agentsInvoked,
-    architecture,
+    architecture: finalArchitecture,
     snapshotId,
     modifiedFiles: Array.from(modifiedMap.values()),
     reviewFindings,

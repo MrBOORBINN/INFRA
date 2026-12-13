@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { infraEventBus, generateCorrelationId } from '../core/eventBus';
 import { redactSecrets } from '../safetyEngine';
+import { resolveDataDir, resolveDataFile } from '../runtimePaths';
 
 export interface TraceSpan {
   spanId: string;
@@ -23,11 +24,8 @@ export interface MetricCounter {
   labels?: Record<string, string>;
 }
 
-const LOG_DIR = path.join(process.cwd(), 'data', 'observability');
-if (!fs.existsSync(LOG_DIR)) {
-  fs.mkdirSync(LOG_DIR, { recursive: true });
-}
-const TRACE_LOG_FILE = path.join(LOG_DIR, 'traces.json');
+const LOG_DIR = resolveDataDir('observability');
+const TRACE_LOG_FILE = resolveDataFile('observability', 'traces.json');
 
 class ObservabilityEngine {
   private counters = new Map<string, number>();

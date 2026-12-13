@@ -4,7 +4,7 @@ export interface OsTemplateEntry {
   id: string;
   name: string;
   category: 'game_dev' | 'architecture' | 'documentation';
-  language: 'typescript' | 'markdown';
+  language: 'typescript' | 'markdown' | 'gdscript';
   defaultFilePath: string;
   description: string;
   content: string;
@@ -314,6 +314,87 @@ export const OS_TEMPLATE_CATALOG: OsTemplateEntry[] = [
     description:
       'Comprehensive GDD template covering Overview, Core Mechanics, Narrative Design, Art Style, and Technical Architecture.',
     content: DETAILED_GDD_MARKDOWN_TEMPLATE,
+  },
+  {
+    id: 'godot4_platformer_controller',
+    name: 'Godot 4 2D Platformer Controller (GDScript)',
+    category: 'game_dev',
+    language: 'gdscript',
+    defaultFilePath: 'scripts/PlayerController.gd',
+    description:
+      'Production Godot 4.3+ CharacterBody2D platformer controller with coyote time, jump buffer, variable jump cut, and smooth ground/air acceleration.',
+    content: `extends CharacterBody2D
+class_name PlatformerPlayer2D
+
+@export var move_speed: float = 280.0
+@export var ground_acceleration: float = 2200.0
+@export var ground_friction: float = 2400.0
+@export var air_acceleration: float = 1500.0
+@export var jump_velocity: float = -460.0
+@export var fall_gravity_multiplier: float = 1.35
+@export var coyote_time_sec: float = 0.12
+@export var jump_buffer_sec: float = 0.12
+@export var jump_cut_multiplier: float = 0.45
+
+var _gravity: float = float(ProjectSettings.get_setting("physics/2d/default_gravity", 980.0))
+var _coyote: float = 0.0
+var _jump_buf: float = 0.0
+
+func _physics_process(delta: float) -> void:
+\t_coyote = coyote_time_sec if is_on_floor() else maxf(0.0, _coyote - delta)
+\t_jump_buf = jump_buffer_sec if Input.is_action_just_pressed("jump") else maxf(0.0, _jump_buf - delta)
+
+\tif not is_on_floor():
+\t\tvar grav := _gravity * (fall_gravity_multiplier if velocity.y > 0.0 else 1.0)
+\t\tvelocity.y += grav * delta
+
+\tif _jump_buf > 0.0 and _coyote > 0.0:
+\t\tvelocity.y = jump_velocity
+\t\t_coyote = 0.0
+\t\t_jump_buf = 0.0
+
+\tif Input.is_action_just_released("jump") and velocity.y < 0.0:
+\t\tvelocity.y *= jump_cut_multiplier
+
+\tvar dir: float = Input.get_axis("move_left", "move_right")
+\tvar accel: float = ground_acceleration if is_on_floor() else air_acceleration
+\tvelocity.x = move_toward(velocity.x, dir * move_speed, (accel if absf(dir) > 0.01 else ground_friction) * delta)
+\tmove_and_slide()
+`,
+  },
+  {
+    id: 'godot4_enemy_fsm',
+    name: 'Godot 4 Enemy Patrol & Attack FSM (GDScript)',
+    category: 'game_dev',
+    language: 'gdscript',
+    defaultFilePath: 'scripts/EnemyAI.gd',
+    description:
+      'Godot 4.3+ typed Enum Finite State Machine for 2D enemies (Patrol, Chase, Attack, Dead).',
+    content: `extends CharacterBody2D
+class_name EnemyFSM2D
+
+enum State { PATROL, CHASE, ATTACK, DEAD }
+
+@export var patrol_speed: float = 95.0
+@export var chase_speed: float = 165.0
+@export var detection_radius: float = 260.0
+@export var attack_range: float = 38.0
+var current_state: State = State.PATROL
+
+func _physics_process(_delta: float) -> void:
+\tif current_state == State.DEAD:
+\t\treturn
+\tvar player := get_tree().get_first_node_in_group("player") as Node2D
+\tvar dist := global_position.distance_to(player.global_position) if player != null else INF
+\tcurrent_state = State.ATTACK if dist <= attack_range else (State.CHASE if dist <= detection_radius else State.PATROL)
+\tif current_state == State.CHASE and player != null:
+\t\tvelocity.x = signf(player.global_position.x - global_position.x) * chase_speed
+\telif current_state == State.ATTACK:
+\t\tvelocity = Vector2.ZERO
+\telse:
+\t\tvelocity.x = patrol_speed
+\tmove_and_slide()
+`,
   },
 ];
 

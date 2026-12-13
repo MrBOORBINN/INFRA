@@ -391,23 +391,28 @@ export async function* getChatResponseStream(
 
     if (!response.ok) {
       const serverErrorText = await response.text();
-      let errorMsg = response.status >= 500
+      let errorMsg = response.status === 503 || response.status >= 500
         ? "INFRA is temporarily busy right now. Please try again in a moment."
         : "Request could not be processed. Please review your input or account limits.";
       let errCode = `HTTP_${response.status}`;
       let canRetry = response.status >= 500 || response.status === 429;
-      try {
-        const parsedErr = JSON.parse(serverErrorText);
-        if (parsedErr.code) errCode = parsedErr.code;
-        if (typeof parsedErr.canRetry === 'boolean') canRetry = parsedErr.canRetry;
-        const candidate = parsedErr.error || parsedErr.message;
-        if (candidate && typeof candidate === 'string') {
-          errorMsg = /\b(500|502|503|504)\b/i.test(candidate)
-            ? "INFRA is temporarily busy right now. Please try again in a moment."
-            : candidate;
+      if (response.status === 503) {
+        try {
+          const parsedErr = JSON.parse(serverErrorText);
+          if (parsedErr.code) errCode = parsedErr.code;
+        } catch {}
+      } else {
+        try {
+          const parsedErr = JSON.parse(serverErrorText);
+          if (parsedErr.code) errCode = parsedErr.code;
+          if (typeof parsedErr.canRetry === 'boolean') canRetry = parsedErr.canRetry;
+          const candidate = parsedErr.error || parsedErr.message;
+          if (candidate && typeof candidate === 'string' && candidate.trim()) {
+            errorMsg = candidate.trim();
+          }
+        } catch {
+          // Non-JSON HTML/text response (e.g. proxy 502/504); keep clean fallback
         }
-      } catch {
-        // Keep clean connection message on non-JSON responses
       }
       yield {
         type: 'error',

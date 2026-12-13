@@ -1,9 +1,20 @@
 import { Type, FunctionDeclaration } from '@google/genai';
-import { runSandboxedJavaScript } from './executionEngine';
+import {
+  listWorkspaceFiles,
+  readWorkspaceFile,
+  runSandboxedJavaScript,
+  searchWorkspace,
+} from './executionEngine';
 import { analyzeAgentIntent, evaluateDeterministicMath, processDocumentAttachments, selectRelevantDocChunks } from './agentOrchestrator';
 import { compareWebSources, fetchSafeWebPage, performLiveWebSearch } from './webResearch';
 import { lookupInstagram, researchYouTube } from './socialIntegrations';
 import { listLibraryDocuments, searchUserLibrary } from './libraryService';
+import {
+  GodotGenre,
+  scaffoldGodotProjectToWorkspace,
+  validateGodotWorkspaceProject,
+} from './engines/godotEngine';
+import { inspectGitHubRepository } from './engines/gitHubApiEngine';
 
 export type InfraPluginId =
   | 'web_research'
@@ -20,7 +31,12 @@ export type InfraPluginId =
   | 'news_research'
   | 'memory_retrieval'
   | 'conversation_search'
-  | 'document_summarizer';
+  | 'document_summarizer'
+  | 'workspace_read_file'
+  | 'workspace_search'
+  | 'godot_generate_project'
+  | 'godot_validate'
+  | 'github_inspect_repo';
 
 export interface InfraPluginPermissions {
   webGrounding?: boolean;
@@ -213,6 +229,64 @@ export const INFRA_PLUGIN_REGISTRY: InfraPluginDefinition[] = [
   },
 ];
 
+export const INFRA_ENGINEERING_TOOL_REGISTRY: InfraPluginDefinition[] = [
+  {
+    id: 'workspace_read_file',
+    name: 'Workspace File Reader',
+    version: '1.0.0',
+    description: 'Reads source files inside the user’s isolated project workspace.',
+    category: 'devtools',
+    permissionsRequired: ['READ_FILES'],
+    settingsKey: 'codeSandbox',
+    timeoutMs: 3000,
+  },
+  {
+    id: 'workspace_search',
+    name: 'Workspace Code Search',
+    version: '1.0.0',
+    description: 'Searches across files in the user’s isolated project workspace.',
+    category: 'devtools',
+    permissionsRequired: ['READ_FILES'],
+    settingsKey: 'codeSandbox',
+    timeoutMs: 4000,
+  },
+  {
+    id: 'godot_generate_project',
+    name: 'Godot 4 Project Generator',
+    version: '1.0.0',
+    description: 'Scaffolds a complete Godot 4.3+ project (.godot, .tscn scenes, typed .gd scripts, mobile HUD, Android export preset).',
+    category: 'devtools',
+    permissionsRequired: ['WRITE_FILES'],
+    settingsKey: 'codeSandbox',
+    timeoutMs: 6000,
+  },
+  {
+    id: 'godot_validate',
+    name: 'Godot 4 Project Validator',
+    version: '1.0.0',
+    description: 'Validates Godot 4 project.godot, .tscn resource links, GDScript 4 syntax, and runs native Godot check if installed.',
+    category: 'devtools',
+    permissionsRequired: ['READ_FILES'],
+    settingsKey: 'codeSandbox',
+    timeoutMs: 8000,
+  },
+  {
+    id: 'github_inspect_repo',
+    name: 'GitHub Repository Inspector',
+    version: '1.0.0',
+    description: 'Inspects live GitHub repositories, languages, frameworks, and tree structure via GitHub REST API.',
+    category: 'repository',
+    permissionsRequired: ['NETWORK_ACCESS'],
+    settingsKey: 'webGrounding',
+    timeoutMs: 8000,
+  },
+];
+
+const ALL_PLUGINS_AND_TOOLS: InfraPluginDefinition[] = [
+  ...INFRA_PLUGIN_REGISTRY,
+  ...INFRA_ENGINEERING_TOOL_REGISTRY,
+];
+
 // Legacy alias support for existing settings & UI toggle keys
 const LEGACY_ID_MAP: Record<string, InfraPluginId> = {
   'web-grounding': 'web_research',
@@ -224,12 +298,12 @@ const LEGACY_ID_MAP: Record<string, InfraPluginId> = {
 export function resolvePluginId(rawId: string): InfraPluginId | null {
   const clean = (rawId || '').trim();
   if (clean in LEGACY_ID_MAP) return LEGACY_ID_MAP[clean];
-  const found = INFRA_PLUGIN_REGISTRY.find((p) => p.id === clean);
+  const found = ALL_PLUGINS_AND_TOOLS.find((p) => p.id === clean);
   return found ? found.id : null;
 }
 
 export function isPluginPermitted(pluginId: InfraPluginId, perms: InfraPluginPermissions): boolean {
-  const def = INFRA_PLUGIN_REGISTRY.find((p) => p.id === pluginId);
+  const def = ALL_PLUGINS_AND_TOOLS.find((p) => p.id === pluginId);
   if (!def || !def.settingsKey) return true;
   return perms[def.settingsKey] !== false;
 }
@@ -405,7 +479,7 @@ export async function executeInfraPlugin(
     };
   }
 
-  const def = INFRA_PLUGIN_REGISTRY.find((p) => p.id === pluginId)!;
+  const def = ALL_PLUGINS_AND_TOOLS.find((p) => p.id === pluginId)!;
 
   try {
     const outcome = await withTimeout<Omit<PluginExecutionResult, 'pluginId' | 'durationMs'>>(
@@ -622,6 +696,95 @@ export async function executeInfraPlugin(
             }
             return { ok: false, summaryText: 'document_summarizer requires "text" or document attachments.' };
           }
+
+          case 'workspace_read_file': {
+            const relPath = typeof rawArgs.relativePath === 'string' ? rawArgs.relativePath.trim() : '';
+            const workspaceId = typeof rawArgs.workspaceId === 'string' && rawArgs.workspaceId.trim() ? rawArgs.workspaceId.trim() : 'default';
+            if (!relPath) {
+              const entries = listWorkspaceFiles(ctx.uid, workspaceId).slice(0, 30);
+              return {
+                ok: true,
+                data: entries,
+                summaryText: entries.length
+                  ? `Workspace files (${workspaceId}):\n${entries.map((e) => `- ${e.path} (${e.size}B)`).join('\n')}`
+                  : `Workspace "${workspaceId}" has no files yet.`,
+              };
+            }
+            const loaded = readWorkspaceFile(ctx.uid, workspaceId, relPath);
+            return {
+              ok: true,
+              data: loaded,
+              summaryText: `File ${loaded.path} (${loaded.size}B):\n${loaded.content.slice(0, 6000)}`,
+            };
+          }
+
+          case 'workspace_search': {
+            const query = typeof rawArgs.query === 'string' ? rawArgs.query.trim() : '';
+            const workspaceId = typeof rawArgs.workspaceId === 'string' && rawArgs.workspaceId.trim() ? rawArgs.workspaceId.trim() : 'default';
+            if (!query) return { ok: false, summaryText: 'workspace_search requires a non-empty "query".', error: 'INVALID_ARGS' };
+            const hits = searchWorkspace(ctx.uid, workspaceId, query, 'content').slice(0, 12);
+            return {
+              ok: true,
+              data: hits,
+              summaryText: hits.length
+                ? hits.map((h) => `${h.path}:${h.line || 1}: ${h.snippet || ''}`).join('\n')
+                : `No matches found for "${query}" in workspace "${workspaceId}".`,
+            };
+          }
+
+          case 'godot_generate_project': {
+            const projectName = typeof rawArgs.projectName === 'string' && rawArgs.projectName.trim() ? rawArgs.projectName.trim() : 'INFRA Godot Game';
+            const genre = (['platformer_2d', 'topdown_action_2d', 'fps_3d', 'mobile_arcade_2d'].includes(String(rawArgs.genre))
+              ? rawArgs.genre
+              : 'platformer_2d') as GodotGenre;
+            const workspaceId = typeof rawArgs.workspaceId === 'string' && rawArgs.workspaceId.trim() ? rawArgs.workspaceId.trim() : 'default';
+            const out = await scaffoldGodotProjectToWorkspace({
+              uid: ctx.uid,
+              workspaceId,
+              projectName,
+              genre,
+              includeMultiplayer: Boolean(rawArgs.includeMultiplayer),
+              includeMobileControls: Boolean(rawArgs.includeMobileControls),
+              includeEnemyAi: rawArgs.includeEnemyAi !== false,
+              approved: true,
+            });
+            return {
+              ok: out.ok,
+              data: out,
+              summaryText: `Generated Godot ${out.godotVersion} (${out.genre}) project "${out.projectName}" in workspace "${out.workspaceId}" (${out.writtenFiles.length} files). Validation: ${out.validation.ok ? 'PASSED' : `FAILED (${out.validation.errors.length} error(s))`}.`,
+            };
+          }
+
+          case 'godot_validate': {
+            const workspaceId = typeof rawArgs.workspaceId === 'string' && rawArgs.workspaceId.trim() ? rawArgs.workspaceId.trim() : 'default';
+            const report = await validateGodotWorkspaceProject(ctx.uid, workspaceId);
+            return {
+              ok: report.ok,
+              data: report,
+              summaryText: report.ok
+                ? `Godot 4 validation passed (${report.checkedFiles} files, native binary found: ${report.nativeGodotBinaryFound}).`
+                : `Godot 4 validation failed with ${report.errors.length} error(s): ${report.errors.map((e) => `${e.file}: ${e.message}`).join('; ')}`,
+            };
+          }
+
+          case 'github_inspect_repo': {
+            const repo = typeof rawArgs.repo === 'string' ? rawArgs.repo.trim() : '';
+            if (!repo) return { ok: false, summaryText: 'github_inspect_repo requires "repo" (owner/repo or URL).', error: 'INVALID_ARGS' };
+            const res = await inspectGitHubRepository({
+              uid: ctx.uid,
+              repo,
+              ref: typeof rawArgs.ref === 'string' ? rawArgs.ref : undefined,
+            });
+            if (!res.ok || !res.repo) {
+              return { ok: false, summaryText: res.error || 'Failed to inspect GitHub repository.' };
+            }
+            return {
+              ok: true,
+              data: res.repo,
+              summaryText: `Repo ${res.repo.fullName} (default: ${res.repo.defaultBranch}, stars: ${res.repo.stars}, frameworks: ${res.repo.frameworks.join(', ') || 'none'})\nTop files: ${res.repo.files.slice(0, 15).join(', ')}`,
+              sources: [{ title: res.repo.fullName, url: `https://github.com/${res.repo.fullName}` }],
+            };
+          }
         }
       })(),
       def.timeoutMs,
@@ -794,6 +957,79 @@ export function getGeminiFunctionDeclarations(perms: InfraPluginPermissions): Fu
             query: { type: Type.STRING, description: 'Topic or keywords from earlier conversations' },
           },
           required: ['query'],
+        },
+      },
+    },
+    {
+      id: 'workspace_read_file',
+      decl: {
+        name: 'workspace_read_file',
+        description: 'Read a file (or list files when relativePath is omitted) in the signed-in user project workspace.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            relativePath: { type: Type.STRING, description: 'Workspace-relative file path (omit to list workspace files)' },
+            workspaceId: { type: Type.STRING, description: 'Workspace ID (defaults to default)' },
+          },
+        },
+      },
+    },
+    {
+      id: 'workspace_search',
+      decl: {
+        name: 'workspace_search',
+        description: 'Search across code files inside the signed-in user project workspace.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            query: { type: Type.STRING, description: 'Text or symbol to search for' },
+            workspaceId: { type: Type.STRING, description: 'Workspace ID (defaults to default)' },
+          },
+          required: ['query'],
+        },
+      },
+    },
+    {
+      id: 'godot_generate_project',
+      decl: {
+        name: 'godot_generate_project',
+        description: 'Generate a complete Godot 4.3+ game project (project.godot, .tscn, typed GDScript 4 scripts, SignalBus, optional mobile HUD & multiplayer).',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            projectName: { type: Type.STRING, description: 'Title of the Godot game project' },
+            genre: { type: Type.STRING, description: 'One of platformer_2d, topdown_action_2d, fps_3d, mobile_arcade_2d' },
+            workspaceId: { type: Type.STRING, description: 'Target workspace ID' },
+          },
+          required: ['projectName'],
+        },
+      },
+    },
+    {
+      id: 'godot_validate',
+      decl: {
+        name: 'godot_validate',
+        description: 'Validate a Godot 4 project in the workspace for .tscn, project.godot, and GDScript 4 compatibility.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            workspaceId: { type: Type.STRING, description: 'Target workspace ID' },
+          },
+        },
+      },
+    },
+    {
+      id: 'github_inspect_repo',
+      decl: {
+        name: 'github_inspect_repo',
+        description: 'Inspect a GitHub repository structure, languages, and frameworks via the live GitHub API.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            repo: { type: Type.STRING, description: 'Repository slug (owner/repo) or GitHub URL' },
+            ref: { type: Type.STRING, description: 'Optional branch or ref' },
+          },
+          required: ['repo'],
         },
       },
     },

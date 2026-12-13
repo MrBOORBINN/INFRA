@@ -17,6 +17,9 @@ export function getAllowedOrigins(): Set<string> {
     process.env.APP_URL || '',
     process.env.APP_BASE_URL || '',
     process.env.PUBLIC_APP_URL || '',
+    process.env.URL || '',
+    process.env.DEPLOY_PRIME_URL || '',
+    process.env.DEPLOY_URL || '',
   ];
   for (const item of envOriginCandidates) {
     const trimmed = item.trim();
@@ -33,8 +36,18 @@ export function getAllowedOrigins(): Set<string> {
 export function isOriginAllowed(origin?: string | null): boolean {
   if (!origin || typeof origin !== 'string') return false;
   try {
-    const normalized = new URL(origin).origin;
-    return getAllowedOrigins().has(normalized);
+    const parsed = new URL(origin);
+    const normalized = parsed.origin;
+    if (getAllowedOrigins().has(normalized)) return true;
+    // Allow same-platform Netlify preview/branch deploys when running inside Netlify runtime
+    if (
+      Boolean(process.env.NETLIFY || process.env.SITE_NAME) &&
+      parsed.protocol === 'https:' &&
+      /^[a-z0-9-]+\.netlify\.app$/i.test(parsed.hostname)
+    ) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }

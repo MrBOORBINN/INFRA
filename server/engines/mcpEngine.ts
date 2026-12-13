@@ -6,6 +6,7 @@ import { infraEventBus } from '../core/eventBus';
 import { checkOperationPermission, recordAuthorizationHistory } from '../permissionService';
 import { redactSecrets, sanitizeUntrustedContext } from '../safetyEngine';
 import { isPrivateOrBlockedHostname } from '../webResearch';
+import { ensureDirSafe, resolveDataFile } from '../runtimePaths';
 
 export interface McpToolSpec {
   name: string;
@@ -41,7 +42,7 @@ export interface McpPublicServerView {
   updatedAt: string;
 }
 
-const VAULT_KEY_PATH = path.join(process.cwd(), 'data', '.infra_vault_key');
+const VAULT_KEY_PATH = resolveDataFile('.infra_vault_key');
 
 function getVaultEncryptionKey(): Buffer {
   const envSecret =
@@ -52,7 +53,7 @@ function getVaultEncryptionKey(): Buffer {
   }
   try {
     const dir = path.dirname(VAULT_KEY_PATH);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    ensureDirSafe(dir);
     if (fs.existsSync(VAULT_KEY_PATH)) {
       const hex = fs.readFileSync(VAULT_KEY_PATH, 'utf-8').trim();
       if (hex.length >= 32) {

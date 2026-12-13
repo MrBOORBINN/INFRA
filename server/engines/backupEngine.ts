@@ -10,10 +10,9 @@ import {
   resolveSafeWorkspacePath,
 } from '../executionEngine';
 
-const BACKUPS_ROOT = path.join(process.cwd(), 'data', 'backups');
-if (!fs.existsSync(BACKUPS_ROOT)) {
-  fs.mkdirSync(BACKUPS_ROOT, { recursive: true });
-}
+import { ensureDirSafe, resolveDataDir } from '../runtimePaths';
+
+const BACKUPS_ROOT = resolveDataDir('backups');
 
 function sanitizeSeg(raw: string): string {
   return (raw || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'default';
@@ -51,8 +50,7 @@ export async function createWorkspaceBackup(params: {
   const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
 
   const backupId = `bkp_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
-  const userDir = path.join(BACKUPS_ROOT, sanitizeSeg(params.uid));
-  fs.mkdirSync(userDir, { recursive: true });
+  const userDir = ensureDirSafe(path.join(BACKUPS_ROOT, sanitizeSeg(params.uid)));
   const archivePath = path.join(userDir, `${backupId}.zip`);
   const tmpPath = `${archivePath}.tmp-${crypto.randomBytes(3).toString('hex')}`;
   fs.writeFileSync(tmpPath, buf);

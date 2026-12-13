@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { redactSecrets } from '../safetyEngine';
+import { resolveDataDir, resolveDataFile } from '../runtimePaths';
 
 export const EVENT_SCHEMA_VERSION = '1.0.0';
 
@@ -64,12 +65,9 @@ interface SubscriberEntry {
   maxRetries: number;
 }
 
-const DATA_DIR = path.join(process.cwd(), 'data', 'events');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-const DLQ_FILE = path.join(DATA_DIR, 'dead_letter_queue.json');
-const RECENT_EVENTS_FILE = path.join(DATA_DIR, 'recent_events.json');
+const DATA_DIR = resolveDataDir('events');
+const DLQ_FILE = resolveDataFile('events', 'dead_letter_queue.json');
+const RECENT_EVENTS_FILE = resolveDataFile('events', 'recent_events.json');
 
 function sanitizePayload(input: any, depth = 0): any {
   if (depth > 6) return '[TRUNCATED_DEPTH]';

@@ -85,13 +85,15 @@ function sanitizeStorageKey(rawKey: string): string {
   return segments.join("/");
 }
 
+import { ensureDirSafe, resolveDataDir } from "./runtimePaths";
+
 export class LocalDiskStorageAdapter implements InfraObjectStorageAdapter {
   public readonly kind: StorageAdapterKind = "local";
   private readonly rootDir: string;
 
   constructor(rootDir?: string) {
     this.rootDir = path.resolve(
-      rootDir || process.env.INFRA_LOCAL_STORAGE_DIR || path.join(process.cwd(), "data", "storage")
+      rootDir || process.env.INFRA_LOCAL_STORAGE_DIR || resolveDataDir("storage")
     );
   }
 
@@ -114,7 +116,7 @@ export class LocalDiskStorageAdapter implements InfraObjectStorageAdapter {
     contentType: string = "application/octet-stream"
   ): Promise<StoredObjectMetadata> {
     const { key, filePath, metaPath } = this.resolveSafePath(rawKey);
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    ensureDirSafe(path.dirname(filePath));
 
     const sha256 = crypto.createHash("sha256").update(data).digest("hex");
     const metadata: StoredObjectMetadata = {

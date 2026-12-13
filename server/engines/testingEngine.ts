@@ -4,8 +4,9 @@ import ts from 'typescript';
 import { infraEventBus } from '../core/eventBus';
 import { listWorkspaceFiles, resolveSafeWorkspacePath } from '../executionEngine';
 import { executeStreamingCommand } from './terminalEngine';
+import { validateGodotWorkspaceProject } from './godotEngine';
 
-export type SupportedTestFramework = 'vitest' | 'jest' | 'pytest' | 'playwright' | 'cypress' | 'node_test';
+export type SupportedTestFramework = 'vitest' | 'jest' | 'pytest' | 'playwright' | 'cypress' | 'node_test' | 'godot_validate';
 
 export function detectWorkspaceTestFrameworks(uid: string, workspaceId: string = 'default'): SupportedTestFramework[] {
   const files = listWorkspaceFiles(uid, workspaceId);
@@ -21,6 +22,9 @@ export function detectWorkspaceTestFrameworks(uid: string, workspaceId: string =
       if (deps['@playwright/test'] || deps.playwright) detected.push('playwright');
       if (deps.cypress) detected.push('cypress');
     } catch {}
+  }
+  if (names.has('project.godot')) {
+    detected.push('godot_validate');
   }
   if (names.has('pytest.ini') || names.has('pyproject.toml') || names.has('requirements.txt')) {
     detected.push('pytest');
@@ -158,7 +162,37 @@ export async function runWorkspaceTestSuite(params: {
 }> {
   const workspaceId = params.workspaceId || 'default';
   const framework = params.framework || detectWorkspaceTestFrameworks(params.uid, workspaceId)[0] || 'vitest';
-  const cmdMap: Record<SupportedTestFramework, string> = {
+
+  if (framework === 'godot_validate') {
+    const report = await validateGodotWorkspaceProject(params.uid, workspaceId);
+    const stdout = [
+      `Godot 4 Validator checked ${report.checkedFiles} file(s) (native CLI: ${report.nativeGodotChecked ? 'ran' : 'not installed on host'}).`,
+      ...report.warnings.map((w) => `WARN [${w.file}${w.line ? `:${w.line}` : ''}] ${w.message}`),
+    ].join('\n');
+    const stderr = report.errors.map((e) => `ERROR [${e.file}${e.line ? `:${e.line}` : ''}] (${e.code}) ${e.message}`).join('\n');
+    const summary = {
+      passed: report.ok ? Math.max(1, report.checkedFiles) : 0,
+      failed: report.errors.length,
+    };
+    await infraEventBus.publish({
+      domain: 'testing.suite',
+      eventType: 'testing.suite.completed',
+      uid: params.uid,
+      workspaceId,
+      payload: { framework: 'godot_validate', ok: report.ok, summary },
+    });
+    return {
+      ok: report.ok,
+      framework: 'godot_validate',
+      command: report.nativeGodotChecked ? 'godot --headless --quit' : 'godot4-static-validate',
+      exitCode: report.ok ? 0 : 1,
+      stdout,
+      stderr,
+      summary,
+    };
+  }
+
+  const cmdMap: Record<Exclude<SupportedTestFramework, 'godot_validate'>, string> = {
     vitest: 'npx vitest run',
     jest: 'npx jest',
     pytest: 'pytest',

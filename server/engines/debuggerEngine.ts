@@ -5,7 +5,7 @@ import { infraEventBus } from '../core/eventBus';
 import { resolveSafeWorkspacePath } from '../executionEngine';
 import { redactSecrets } from '../safetyEngine';
 
-export type SupportedDebugLanguage = 'javascript' | 'typescript' | 'python' | 'rust' | 'go' | 'java' | 'unknown';
+export type SupportedDebugLanguage = 'javascript' | 'typescript' | 'python' | 'rust' | 'go' | 'java' | 'gdscript' | 'csharp' | 'cpp' | 'unknown';
 
 export type ErrorClassification =
   | 'syntax_error'
@@ -50,6 +50,12 @@ export function classifyRuntimeError(rawError: string): {
   rootCauseHint: string;
 } {
   const clean = redactSecrets(rawError || '');
+  if (/Invalid get index|Invalid call\. Nonexistent function|Attempt to call function .* on a null instance/i.test(clean)) {
+    return { errorType: 'GDScriptRuntimeError', classification: 'null_deref', rootCauseHint: 'GDScript node reference or property access failed (check @onready node paths and Godot 4 signatures).' };
+  }
+  if (/Parse Error:|SCRIPT ERROR:|KinematicBody2D|move_and_slide\(.*\)|export var\b|onready var\b/i.test(clean)) {
+    return { errorType: 'GDScriptSyntaxError', classification: 'syntax_error', rootCauseHint: 'GDScript 4 syntax or Godot 3->4 API mismatch (use @export, @onready, CharacterBody2D, velocity + move_and_slide()).' };
+  }
   if (/SyntaxError|unexpected token|expected ['";)]/i.test(clean)) {
     return { errorType: 'SyntaxError', classification: 'syntax_error', rootCauseHint: 'Malformed syntax or unclosed delimiter in source code.' };
   }
@@ -155,6 +161,33 @@ export function parseMultiLanguageStackTrace(stackText: string): {
         line: Number(javaMatch[3]),
         language: 'java',
       });
+      continue;
+    }
+
+    // Godot 4 GDScript:
+    // SCRIPT ERROR: Invalid get index ... at: _physics_process (res://scripts/PlayerController.gd:42)
+    // OR res://scripts/PlayerController.gd:42 - Parse Error: ...
+    const gdMatch = /(?:at:\s*([a-zA-Z0-9_]+)\s*\()?(res:\/\/[^\s():]+\.(?:gd|tscn))(?::(\d+))?\)?/.exec(line);
+    if (gdMatch) {
+      detectedLang = 'gdscript';
+      frames.push({
+        symbol: gdMatch[1] || undefined,
+        file: gdMatch[2],
+        line: gdMatch[3] ? Number(gdMatch[3]) : 1,
+        language: 'gdscript',
+      });
+      continue;
+    }
+
+    // C# / .NET: in Program.cs:line 19
+    const csMatch = /([^\s():]+\.cs):line\s+(\d+)/.exec(line);
+    if (csMatch) {
+      detectedLang = 'csharp';
+      frames.push({
+        file: csMatch[1],
+        line: Number(csMatch[2]),
+        language: 'csharp',
+      });
     }
   }
 
@@ -194,7 +227,7 @@ export async function analyzeStackTraceInWorkspace(params: {
 
   const relevantSnippets: ParsedStackReport['relevantSnippets'] = [];
   for (const frame of parsed.frames.slice(0, 5)) {
-    const normalizedRel = frame.file.replace(/^\.\//, '');
+    const normalizedRel = frame.file.replace(/^res:\/\//, '').replace(/^\.\//, '');
     if (path.isAbsolute(normalizedRel) || normalizedRel.includes('..')) continue;
     try {
       const fullPath = resolveSafeWorkspacePath(params.uid, workspaceId, normalizedRel);

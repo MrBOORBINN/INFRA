@@ -4,41 +4,74 @@
 
 [functions]
   directory = "netlify/functions"
+  node_bundler = "esbuild"
+  included_files = ["firebase-applet-config.json"]
 
 [[redirects]]
   from = "/api/chat"
   to = "/.netlify/functions/chat"
   status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/brain/stream"
+  to = "/.netlify/functions/chat"
+  status = 200
+  force = true
 
 [[redirects]]
   from = "/api/generate-image"
   to = "/.netlify/functions/generate-image"
   status = 200
+  force = true
 
 [[redirects]]
   from = "/api/credits"
   to = "/.netlify/functions/credits"
   status = 200
+  force = true
 
 [[redirects]]
   from = "/api/credits/*"
   to = "/.netlify/functions/credits"
   status = 200
+  force = true
 
 [[redirects]]
   from = "/api/fetch-url"
   to = "/.netlify/functions/fetch-url"
   status = 200
+  force = true
 
 [[redirects]]
   from = "/api/memories/extract"
   to = "/.netlify/functions/memories-extract"
   status = 200
+  force = true
 
 [[redirects]]
   from = "/api/title"
   to = "/.netlify/functions/title"
   status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/api"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/auth/oauth/callback"
+  to = "/.netlify/functions/api"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/auth/oauth/callback/*"
+  to = "/.netlify/functions/api"
+  status = 200
+  force = true
 
 [[redirects]]
   from = "/*"
@@ -51,4 +84,3 @@
     X-Content-Type-Options = "nosniff"
     X-Frame-Options = "SAMEORIGIN"
     Referrer-Policy = "strict-origin-when-cross-origin"
-

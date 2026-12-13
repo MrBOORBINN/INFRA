@@ -122,11 +122,10 @@ export interface QuotaReservation {
 
 
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-const USAGE_FILE = path.join(DATA_DIR, 'infra_usage_ledger.json');
+import { resolveDataDir, resolveDataFile } from './runtimePaths';
+
+const DATA_DIR = resolveDataDir();
+const USAGE_FILE = resolveDataFile('infra_usage_ledger.json');
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MONTH_MS = 30 * DAY_MS;
 

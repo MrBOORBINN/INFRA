@@ -79,9 +79,10 @@ export interface AiConnectionsSnapshot {
   updatedAt: string;
 }
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-const CONN_FILE = path.join(DATA_DIR, 'ai_connections.json');
+import { resolveDataDir, resolveDataFile } from './runtimePaths';
+
+const DATA_DIR = resolveDataDir();
+const CONN_FILE = resolveDataFile('ai_connections.json');
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 

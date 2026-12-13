@@ -112,11 +112,10 @@ export const NOTIFICATION_TEMPLATES: Record<NotificationEventKey, NotificationTe
   },
 };
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-const NOTIFICATIONS_FILE = path.join(DATA_DIR, 'user_notifications.json');
+import { resolveDataDir, resolveDataFile } from './runtimePaths';
+
+const DATA_DIR = resolveDataDir();
+const NOTIFICATIONS_FILE = resolveDataFile('user_notifications.json');
 
 const userNotifications = new Map<string, NotificationItem[]>();
 const dedupeTimestamps = new Map<string, number>();

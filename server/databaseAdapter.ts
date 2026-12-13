@@ -54,6 +54,8 @@ export function getDatabaseAdapterStatus(): {
  * Atomic JSON file document store used when INFRA_DB_ADAPTER=file or as a local write-through mirror.
  * Prevents path traversal and partial writes via write-temp-and-rename.
  */
+import { ensureDirSafe, resolveDataDir } from "./runtimePaths";
+
 export class JsonDocumentStore<T extends Record<string, any>> {
   private readonly baseDir: string;
 
@@ -63,7 +65,7 @@ export class JsonDocumentStore<T extends Record<string, any>> {
       throw new Error("Invalid collection name.");
     }
     this.baseDir = path.resolve(
-      baseRoot || process.env.INFRA_DB_DATA_DIR || path.join(process.cwd(), "data", "db"),
+      baseRoot || process.env.INFRA_DB_DATA_DIR || resolveDataDir("db"),
       safeCollection
     );
   }
@@ -92,7 +94,7 @@ export class JsonDocumentStore<T extends Record<string, any>> {
 
   public set(docId: string, data: T): T {
     const filePath = this.resolveDocPath(docId);
-    fs.mkdirSync(this.baseDir, { recursive: true });
+    ensureDirSafe(this.baseDir);
     const tmpPath = `${filePath}.tmp-${crypto.randomBytes(4).toString("hex")}`;
     fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
     fs.renameSync(tmpPath, filePath);

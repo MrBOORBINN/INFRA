@@ -35,9 +35,10 @@ export interface SafetyAuditEvent {
   timestamp: string;
 }
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-const SAFETY_AUDIT_FILE = path.join(DATA_DIR, 'safety_audit.json');
+import { resolveDataDir, resolveDataFile } from './runtimePaths';
+
+const DATA_DIR = resolveDataDir();
+const SAFETY_AUDIT_FILE = resolveDataFile('safety_audit.json');
 
 let safetyAuditCache: SafetyAuditEvent[] = [];
 

@@ -6,6 +6,7 @@ import { promisify } from 'util';
 import { Worker } from 'node:worker_threads';
 import JSZip from 'jszip';
 import { infraEventBus } from './core/eventBus';
+import { resolveWorkspacesRoot } from './runtimePaths';
 import {
   AgentTask,
   AgentTaskStatus,
@@ -20,10 +21,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const WORKSPACES_ROOT = path.join(process.cwd(), 'workspaces');
-if (!fs.existsSync(WORKSPACES_ROOT)) {
-  fs.mkdirSync(WORKSPACES_ROOT, { recursive: true });
-}
+const WORKSPACES_ROOT = resolveWorkspacesRoot();
 
 interface InternalTaskRecord extends AgentTask {
   taskType: string;

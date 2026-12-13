@@ -269,6 +269,33 @@ function buildDefaultRegistry(uid?: string, requestedTier: InfraModelMode = 'ato
       apiKey: geminiApiKey,
     },
     {
+      provider: 'gemini',
+      modelId: 'gemini-4-hydrogen',
+      internalRole: 'gemini-hydrogen-backup',
+      tier: 'atom',
+      capabilities: ['text', 'streaming', 'tools', 'vision', 'pdf', 'thinking', 'search_grounding'],
+      contextWindow: 1_000_000,
+      maxOutputTokens: 8192,
+      timeoutMs: atomTimeout,
+      priority: 5,
+      fallbackPriority: 5,
+      enabled:
+        geminiEnabled &&
+        'gemini-4-hydrogen' !== voltGeminiModel &&
+        'gemini-4-hydrogen' !== turboGeminiModel &&
+        'gemini-4-hydrogen' !== atomGeminiModel &&
+        'gemini-4-hydrogen' !== fallbackCapableGemini,
+      pricing: {
+        inputUsdPer1M: 0.15,
+        outputUsdPer1M: 0.6,
+        minCreditsPerTurn: 1,
+        tokensPerAdditionalCredit: 3000,
+        creditMultiplier: 1.2,
+      },
+      rateLimits: { rpm: 60, tpm: 1_000_000 },
+      apiKey: geminiApiKey,
+    },
+    {
       provider: 'claude',
       modelId: claudeModel,
       internalRole: 'claude-reasoning',

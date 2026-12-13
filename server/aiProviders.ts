@@ -29,6 +29,7 @@ import {
   routeInfraModels,
 } from './modelRegistry';
 import { evaluateOutputSafety, redactSecrets, TEEN_SAFETY_SYSTEM_GUARDRAIL } from './safetyEngine';
+import { isServerlessRuntime } from './runtimePaths';
 
 export type { ProviderId } from './infraConfig';
 export type ComposerMode =
@@ -824,13 +825,17 @@ async function runOpenAITurn(params: {
     );
 
     try {
+      const isReasoningOaiModel = /^(?:o[1-9]|gpt-5)/i.test(params.model);
+      const tokenLimitParam = isReasoningOaiModel
+        ? { max_completion_tokens: params.maxTokens }
+        : { max_tokens: params.maxTokens };
       const stream = await params.openai.chat.completions.create(
         {
           model: params.model,
           messages,
           stream: true,
           stream_options: { include_usage: true },
-          max_tokens: params.maxTokens,
+          ...tokenLimitParam,
           ...(params.tools.length > 0 && params.onToolCall ? { tools: params.tools } : {}),
         },
         { signal: watchdog.signal }
@@ -1342,12 +1347,18 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
     );
   }
 
+  const serverlessMode = isServerlessRuntime();
+  const defaultRetries = serverlessMode ? 0 : 2;
   const maxRetries = parseBoundedIntEnv(
     params.maxRetries ?? process.env.INFRA_PROVIDER_MAX_RETRIES,
-    2,
+    defaultRetries,
     0,
-    2
+    serverlessMode ? 1 : 2
   );
+  const overallDeadlineMs = serverlessMode
+    ? parseBoundedIntEnv(process.env.INFRA_SERVERLESS_DEADLINE_MS, 22_000, 8_000, 26_000)
+    : 240_000;
+  const overallDeadlineAt = startMs + overallDeadlineMs;
 
   const enforcedSystemInstruction = isTeen
     ? `${TEEN_SAFETY_SYSTEM_GUARDRAIL}\n\n${systemInstruction}`
@@ -1415,6 +1426,21 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
         : `${getProviderDisplayName(candidate.provider)} is thinking...`
     );
 
+    const remainingTotalMs = overallDeadlineAt - Date.now();
+    if (remainingTotalMs < 1800 && attemptedProviders.length > 0) {
+      break;
+    }
+    const remainingBackups = Math.max(0, routing.candidates.length - 1 - cIdx);
+    const candidateTimeoutMs = serverlessMode
+      ? Math.max(
+          4500,
+          Math.min(
+            candidate.timeoutMs,
+            remainingBackups > 0 ? Math.floor(remainingTotalMs * 0.55) : Math.max(4500, remainingTotalMs - 500)
+          )
+        )
+      : candidate.timeoutMs;
+
     const totalAttempts = fallbackUsed ? 1 : maxRetries + 1;
     let emittedTokensFromCandidate = false;
     let candidateLastFailure: ReturnType<typeof classifyUpstreamApiError> | null = null;
@@ -1422,6 +1448,9 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
     for (let attempt = 0; attempt < totalAttempts; attempt++) {
       if (abortSignal?.aborted) {
         throw Object.assign(new Error('Generation stopped by user.'), { code: 'MODEL_ABORTED', canRetry: false, requestId });
+      }
+      if (Date.now() >= overallDeadlineAt && attemptedProviders.length > 0) {
+        break;
       }
 
       const attemptStart = Date.now();
@@ -1452,11 +1481,11 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
             attachments,
             pdfParts,
             functionDecls: geminiDecls,
-            useGoogleSearchGrounding:
+              useGoogleSearchGrounding:
               (modelMode === 'research' || composerMode === 'browsing' || composerMode === 'deep_research') &&
               pluginPermissions.webGrounding !== false &&
               candidate.capabilities.includes('search_grounding'),
-            timeoutMs: candidate.timeoutMs,
+            timeoutMs: candidateTimeoutMs,
             abortSignal,
             onStatus: emitStatusOnce,
             onChunk: (piece) => {
@@ -1477,7 +1506,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
             history,
             attachments,
             tools: openAITools,
-            timeoutMs: candidate.timeoutMs,
+            timeoutMs: candidateTimeoutMs,
             abortSignal,
             onStatus: emitStatusOnce,
             onChunk: (piece) => {
@@ -1501,7 +1530,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
             history,
             attachments,
             tools: openAITools,
-            timeoutMs: candidate.timeoutMs,
+            timeoutMs: candidateTimeoutMs,
             abortSignal,
             onStatus: emitStatusOnce,
             onChunk: (piece) => {
@@ -1626,24 +1655,42 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
     }
   }
 
+  const terminalFailure = primaryTransientError || lastClassifiedError || lastAuthOrConfigError;
+  const terminalCode =
+    lastAuthOrConfigError && (!primaryTransientError || attemptedProviders.length === 1)
+      ? lastAuthOrConfigError.code
+      : terminalFailure?.code || 'PROVIDER_UNAVAILABLE';
+
   console.error(
     JSON.stringify({
       event: 'infra.route.exhausted',
       requestId,
       attemptedProviders,
-      lastCode: (primaryTransientError || lastClassifiedError)?.code || 'PROVIDER_UNAVAILABLE',
+      lastCode: terminalCode,
+      internalReason: redactSecrets(terminalFailure?.message || 'All configured models unavailable.'),
     })
   );
 
-  const terminalCode =
-    lastAuthOrConfigError && attemptedProviders.length === 1
-      ? lastAuthOrConfigError.code
-      : (primaryTransientError || lastClassifiedError)?.code || 'PROVIDER_UNAVAILABLE';
+  const publicDiagnosticMessage = (() => {
+    switch (terminalCode) {
+      case 'PROVIDER_AUTH_FAILED':
+        return 'Server AI authentication failed. Please check your deployment API key environment variables and try again.';
+      case 'MODEL_NOT_FOUND':
+      case 'MODEL_CONFIG_INVALID':
+        return 'Configured AI model ID or parameters were rejected upstream. Please verify server model environment variables.';
+      case 'PROVIDER_RATE_LIMITED':
+        return 'Upstream AI rate limit or billing quota was exceeded. Please check provider quota or retry shortly.';
+      case 'PROVIDER_TIMEOUT':
+        return 'Upstream AI service timed out before responding. Please try again.';
+      default:
+        return INFRA_FRIENDLY_BUSY_MESSAGE;
+    }
+  })();
 
-  throw Object.assign(new Error(INFRA_FRIENDLY_BUSY_MESSAGE), {
+  throw Object.assign(new Error(publicDiagnosticMessage), {
     code: terminalCode,
-    internalReason: (primaryTransientError || lastClassifiedError)?.message || 'All configured models unavailable.',
-    canRetry: true,
+    internalReason: redactSecrets(terminalFailure?.message || 'All configured models unavailable.'),
+    canRetry: terminalCode !== 'PROVIDER_AUTH_FAILED',
     requestId,
     attemptedProviders,
   });

@@ -157,9 +157,10 @@ export const PERMISSION_SCOPE_CATALOG: PermissionScopeMeta[] = [
 const VALID_SCOPES = new Set<PermissionScope>(PERMISSION_SCOPE_CATALOG.map((m) => m.scope));
 const VALID_STATES = new Set<PermissionState>(['allowed', 'ask', 'denied', 'workspace_only']);
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-const PERMS_FILE = path.join(DATA_DIR, 'user_permissions.json');
+import { resolveDataDir, resolveDataFile } from './runtimePaths';
+
+const DATA_DIR = resolveDataDir();
+const PERMS_FILE = resolveDataFile('user_permissions.json');
 
 const permCache = new Map<string, UserPermissionRecord>();
 
