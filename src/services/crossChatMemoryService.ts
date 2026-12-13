@@ -52,13 +52,11 @@ export async function searchCrossChatHistory(
   limit: number = 5
 ): Promise<{ success: boolean; results: CrossChatSearchResult[]; error?: string }> {
   try {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-    const res = await fetch(getApiUrl('/api/agent/cross-chat-search'), {
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/agent/cross-chat-search', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({
         query,
         currentChatId,

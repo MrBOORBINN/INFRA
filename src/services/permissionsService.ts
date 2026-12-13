@@ -1,5 +1,4 @@
-import { auth } from '../firebase';
-import { getApiUrl } from '../lib/apiBase';
+import { authFetch } from '../lib/authFetch';
 import {
   PermissionRecord,
   PermissionScope,
@@ -12,14 +11,6 @@ export interface PermissionsSnapshot {
   record: PermissionRecord;
 }
 
-async function getAuthHeaders(json = true): Promise<Record<string, string>> {
-  const token = await auth.currentUser?.getIdToken().catch(() => undefined);
-  const headers: Record<string, string> = {};
-  if (json) headers['Content-Type'] = 'application/json';
-  if (token) headers['Authorization'] = `Bearer ${token}`;
-  return headers;
-}
-
 const EMPTY_RECORD: PermissionRecord = {
   uid: '',
   scopes: {} as Record<PermissionScope, PermissionState>,
@@ -28,8 +19,7 @@ const EMPTY_RECORD: PermissionRecord = {
 };
 
 export async function getPermissions(): Promise<PermissionsSnapshot> {
-  const headers = await getAuthHeaders(false);
-  const res = await fetch(getApiUrl('/api/permissions'), { headers });
+  const res = await authFetch('/api/permissions', { skipIfUnauthenticated: true });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || `Failed to load permissions (${res.status})`);
@@ -44,10 +34,10 @@ export async function updatePermissions(
   scopesPatch: Partial<Record<PermissionScope, PermissionState>>,
   selectedFolders?: string[]
 ): Promise<PermissionRecord> {
-  const headers = await getAuthHeaders(true);
-  const res = await fetch(getApiUrl('/api/permissions'), {
+  const res = await authFetch('/api/permissions', {
     method: 'POST',
-    headers,
+    json: true,
+    skipIfUnauthenticated: true,
     body: JSON.stringify({
       scopes: scopesPatch,
       ...(selectedFolders !== undefined ? { selectedFolders } : {}),
@@ -61,10 +51,10 @@ export async function updatePermissions(
 }
 
 export async function revokeAllPermissions(): Promise<PermissionRecord> {
-  const headers = await getAuthHeaders(true);
-  const res = await fetch(getApiUrl('/api/permissions/revoke-all'), {
+  const res = await authFetch('/api/permissions/revoke-all', {
     method: 'POST',
-    headers,
+    json: true,
+    skipIfUnauthenticated: true,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

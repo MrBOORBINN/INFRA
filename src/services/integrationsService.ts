@@ -1,5 +1,6 @@
-import { auth } from '../firebase';
-import { getApiUrl, getApiBaseUrl } from '../lib/apiBase';
+import { authFetch } from '../lib/authFetch';
+import { getApiBaseUrl } from '../lib/apiBase';
+import type { IntegrationStatus } from '../types';
 import { clearWorkspaceServiceToken, connectGoogleWorkspaceService } from './authService';
 
 export type IntegrationId =
@@ -45,7 +46,10 @@ export interface IntegrationPublicView {
   configured: boolean;
   connected: boolean;
   enabled: boolean;
+  status?: IntegrationStatus;
   connectedAt?: string;
+  expiresAt?: number;
+  lastError?: string;
   accountLabel?: string;
   accountEmail?: string;
   settings: IntegrationSettings;
@@ -68,15 +72,8 @@ export interface IntegrationQueryResult {
   ok: boolean;
   items: Array<{ title: string; subtitle?: string; url?: string }>;
   message: string;
-}
-
-async function getAuthHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
-  const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-  const headers: Record<string, string> = { ...(extra || {}) };
-  if (idToken) {
-    headers['Authorization'] = `Bearer ${idToken}`;
-  }
-  return headers;
+  needsReconnect?: boolean;
+  status?: IntegrationStatus;
 }
 
 export async function fetchIntegrations(): Promise<{
@@ -84,8 +81,7 @@ export async function fetchIntegrations(): Promise<{
   error?: string;
 }> {
   try {
-    const headers = await getAuthHeaders();
-    const res = await fetch(getApiUrl('/api/integrations'), { headers });
+    const res = await authFetch('/api/integrations', { skipIfUnauthenticated: true });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       return {
@@ -109,13 +105,13 @@ export async function connectGoogleWorkspacePlugin(
 ): Promise<IntegrationConnectResult> {
   try {
     const { accessToken } = await connectGoogleWorkspaceService(id);
-    const headers = await getAuthHeaders({
-      'Content-Type': 'application/json',
-      'X-Google-Access-Token': accessToken,
-    });
-    const res = await fetch(getApiUrl(`/api/integrations/${encodeURIComponent(id)}/workspace/connect`), {
+    const res = await authFetch(`/api/integrations/${encodeURIComponent(id)}/workspace/connect`, {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
+      headers: {
+        'X-Google-Access-Token': accessToken,
+      },
       body: JSON.stringify({}),
     });
     const data = await res.json().catch(() => ({}));
@@ -131,12 +127,16 @@ export async function connectGoogleWorkspacePlugin(
       integrations: data.integrations,
     };
   } catch (err: any) {
+    const rawMsg = String(err?.message || '');
+    const code = String(err?.code || '');
     const msg =
-      err?.code === 'auth/popup-closed-by-user'
+      code === 'auth/popup-closed-by-user'
         ? 'Google authorization window was closed before completion.'
-        : err?.code === 'auth/popup-blocked'
+        : code === 'auth/popup-blocked'
           ? 'Browser blocked the Google OAuth popup. Allow popups for this site and retry.'
-          : err?.message || 'Google Workspace connection failed.';
+          : /access_denied|403|verification/i.test(rawMsg)
+            ? 'Google blocked Workspace access (Error 403: access_denied). Add this account as an OAuth Test User or complete Google app verification in Google Cloud Console.'
+            : rawMsg || 'Google Workspace connection failed.';
     return { ok: false, message: msg };
   }
 }
@@ -149,7 +149,6 @@ function isTrustedOAuthOrigin(origin: string): boolean {
   try {
     const u = new URL(origin);
     if (u.hostname === 'localhost' || u.hostname === '127.0.0.1') return true;
-    if (u.hostname.endsWith('.run.app')) return true;
   } catch {
     return false;
   }
@@ -163,10 +162,10 @@ export async function startOAuthIntegrationPopup(id: IntegrationId): Promise<Int
     : null;
 
   try {
-    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-    const res = await fetch(getApiUrl(`/api/integrations/${encodeURIComponent(id)}/oauth/url`), {
+    const res = await authFetch(`/api/integrations/${encodeURIComponent(id)}/oauth/url`, {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({}),
     });
     const data = await res.json().catch(() => ({}));
@@ -229,10 +228,10 @@ export async function startOAuthIntegrationPopup(id: IntegrationId): Promise<Int
 
         if (payload.type === 'INFRA_TRELLO_TOKEN_FRAGMENT' && id === 'trello') {
           try {
-            const completeHeaders = await getAuthHeaders({ 'Content-Type': 'application/json' });
-            const compRes = await fetch(getApiUrl('/api/integrations/trello/complete'), {
+            const compRes = await authFetch('/api/integrations/trello/complete', {
               method: 'POST',
-              headers: completeHeaders,
+              json: true,
+              skipIfUnauthenticated: true,
               body: JSON.stringify({ state: payload.state, token: payload.token }),
             });
             const compData = await compRes.json().catch(() => ({}));
@@ -291,10 +290,10 @@ export async function disconnectIntegrationPlugin(id: IntegrationId): Promise<{
 }> {
   try {
     clearWorkspaceServiceToken(id);
-    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-    const res = await fetch(getApiUrl(`/api/integrations/${encodeURIComponent(id)}/disconnect`), {
+    const res = await authFetch(`/api/integrations/${encodeURIComponent(id)}/disconnect`, {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({}),
     });
     const data = await res.json().catch(() => ({}));
@@ -312,10 +311,10 @@ export async function updateIntegrationPluginSettings(
   patch: { enabled?: boolean; settings?: Partial<IntegrationSettings> }
 ): Promise<{ ok: boolean; integrations?: IntegrationPublicView[]; error?: string }> {
   try {
-    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-    const res = await fetch(getApiUrl(`/api/integrations/${encodeURIComponent(id)}/settings`), {
+    const res = await authFetch(`/api/integrations/${encodeURIComponent(id)}/settings`, {
       method: 'PATCH',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify(patch),
     });
     const data = await res.json().catch(() => ({}));
@@ -333,10 +332,10 @@ export async function queryIntegrationPlugin(
   query?: string
 ): Promise<IntegrationQueryResult> {
   try {
-    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-    const res = await fetch(getApiUrl(`/api/integrations/${encodeURIComponent(id)}/query`), {
+    const res = await authFetch(`/api/integrations/${encodeURIComponent(id)}/query`, {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ query: query || '' }),
     });
     const data = await res.json().catch(() => ({}));
@@ -344,6 +343,8 @@ export async function queryIntegrationPlugin(
       ok: Boolean(res.ok && data?.ok),
       items: Array.isArray(data?.items) ? data.items : [],
       message: data?.message || data?.error || (res.ok ? 'Completed' : `Request failed (${res.status})`),
+      needsReconnect: Boolean(data?.needsReconnect || res.status === 401),
+      status: data?.status,
     };
   } catch (err: any) {
     return {

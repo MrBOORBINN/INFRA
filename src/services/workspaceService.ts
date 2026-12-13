@@ -5,8 +5,7 @@
  * package management, and 8-stage SSE autonomous agent runs.
  */
 
-import { auth } from '../firebase';
-import { getApiUrl } from '../lib/apiBase';
+import { authFetch } from '../lib/authFetch';
 import {
   AgentRunRecord,
   FileHistoryVersion,
@@ -28,14 +27,6 @@ export interface RepoInstallProgress {
 }
 
 export type WorkspaceFile = WorkspaceFileEntry;
-
-async function getAuthHeaders(json = true): Promise<Record<string, string>> {
-  const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-  const headers: Record<string, string> = {};
-  if (json) headers['Content-Type'] = 'application/json';
-  if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-  return headers;
-}
 
 function inferLanguageFromPath(filePath: string): string {
   const ext = filePath.split('.').pop()?.toLowerCase() || '';
@@ -81,8 +72,6 @@ export class WorkspaceService {
         logs: [`[Validation] Checking target URL: ${repoUrl}`],
       });
 
-      const headers = await getAuthHeaders(true);
-
       onProgress?.({
         stage: 'cloning',
         message: 'Cloning repository into isolated workspace directory...',
@@ -90,9 +79,10 @@ export class WorkspaceService {
         logs: [`[Git Clone] Allocating sandbox workspace container for ${workspaceId}`],
       });
 
-      const res = await fetch(getApiUrl('/api/workspace/install-repo'), {
+      const res = await authFetch('/api/workspace/install-repo', {
         method: 'POST',
-        headers,
+        json: true,
+        skipIfUnauthenticated: true,
         body: JSON.stringify({ repoUrl, workspaceId, approved: true }),
       });
 
@@ -143,10 +133,10 @@ export class WorkspaceService {
     workspaceId: string = 'default'
   ): Promise<{ success: boolean; packageName: string; version?: string; logs: string[]; error?: string; errorCode?: string }> {
     try {
-      const headers = await getAuthHeaders(true);
-      const res = await fetch(getApiUrl('/api/workspace/install-package'), {
+      const res = await authFetch('/api/workspace/install-package', {
         method: 'POST',
-        headers,
+        json: true,
+        skipIfUnauthenticated: true,
         body: JSON.stringify({ packageName, manager, workspaceId, approved: true }),
       });
 
@@ -183,10 +173,10 @@ export class WorkspaceService {
     workspaceId: string = 'default'
   ): Promise<{ success: boolean; logs: string[]; error?: string }> {
     try {
-      const headers = await getAuthHeaders(true);
-      const res = await fetch(getApiUrl('/api/workspace/uninstall-package'), {
+      const res = await authFetch('/api/workspace/uninstall-package', {
         method: 'POST',
-        headers,
+        json: true,
+        skipIfUnauthenticated: true,
         body: JSON.stringify({ packageName, manager, workspaceId, approved: true }),
       });
       const data = await res.json().catch(() => ({}));
@@ -201,8 +191,7 @@ export class WorkspaceService {
 
   public async getInstalledPackages(workspaceId: string = 'default'): Promise<WorkspacePackage[]> {
     try {
-      const headers = await getAuthHeaders(false);
-      const res = await fetch(getApiUrl(`/api/workspace/packages?workspaceId=${encodeURIComponent(workspaceId)}`), { headers });
+      const res = await authFetch(`/api/workspace/packages?workspaceId=${encodeURIComponent(workspaceId)}`, { skipIfUnauthenticated: true });
       if (res.ok) {
         const data = await res.json();
         return data.packages || [];
@@ -215,8 +204,7 @@ export class WorkspaceService {
 
   public async getWorkspaceFiles(workspaceId: string = 'default'): Promise<WorkspaceFile[]> {
     try {
-      const headers = await getAuthHeaders(false);
-      const res = await fetch(getApiUrl(`/api/workspace/files?workspaceId=${encodeURIComponent(workspaceId)}`), { headers });
+      const res = await authFetch(`/api/workspace/files?workspaceId=${encodeURIComponent(workspaceId)}`, { skipIfUnauthenticated: true });
       if (res.ok) {
         const data = await res.json();
         return Array.isArray(data.files) ? data.files : [];
@@ -234,10 +222,9 @@ export class WorkspaceService {
     modifiedAt: string;
     language: string;
   }> {
-    const headers = await getAuthHeaders(false);
-    const res = await fetch(
-      getApiUrl(`/api/workspace/file?workspaceId=${encodeURIComponent(workspaceId)}&path=${encodeURIComponent(filePath)}`),
-      { headers }
+    const res = await authFetch(
+      `/api/workspace/file?workspaceId=${encodeURIComponent(workspaceId)}&path=${encodeURIComponent(filePath)}`,
+      { skipIfUnauthenticated: true }
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -263,10 +250,10 @@ export class WorkspaceService {
     diff?: { added: number; removed: number; preview?: string };
     versionId?: string;
   }> {
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(getApiUrl('/api/workspace/file'), {
+    const res = await authFetch('/api/workspace/file', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ workspaceId, path: filePath, content, approved: true }),
     });
     const data = await res.json().catch(() => ({}));
@@ -277,10 +264,10 @@ export class WorkspaceService {
   }
 
   public async createDirectory(dirPath: string, workspaceId: string = 'default'): Promise<void> {
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(getApiUrl('/api/workspace/mkdir'), {
+    const res = await authFetch('/api/workspace/mkdir', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ workspaceId, path: dirPath, approved: true }),
     });
     const data = await res.json().catch(() => ({}));
@@ -290,10 +277,10 @@ export class WorkspaceService {
   }
 
   public async renameEntry(oldPath: string, newPath: string, workspaceId: string = 'default'): Promise<void> {
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(getApiUrl('/api/workspace/rename'), {
+    const res = await authFetch('/api/workspace/rename', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ workspaceId, oldPath, newPath, approved: true }),
     });
     const data = await res.json().catch(() => ({}));
@@ -303,10 +290,9 @@ export class WorkspaceService {
   }
 
   public async deleteEntry(targetPath: string, workspaceId: string = 'default'): Promise<void> {
-    const headers = await getAuthHeaders(false);
-    const res = await fetch(
-      getApiUrl(`/api/workspace/entry?workspaceId=${encodeURIComponent(workspaceId)}&path=${encodeURIComponent(targetPath)}&approved=true`),
-      { method: 'DELETE', headers }
+    const res = await authFetch(
+      `/api/workspace/entry?workspaceId=${encodeURIComponent(workspaceId)}&path=${encodeURIComponent(targetPath)}&approved=true`,
+      { method: 'DELETE', skipIfUnauthenticated: true }
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -323,10 +309,9 @@ export class WorkspaceService {
     line?: number;
     snippet?: string;
   }>> {
-    const headers = await getAuthHeaders(false);
-    const res = await fetch(
-      getApiUrl(`/api/workspace/search?workspaceId=${encodeURIComponent(workspaceId)}&q=${encodeURIComponent(queryText)}&mode=${mode}`),
-      { headers }
+    const res = await authFetch(
+      `/api/workspace/search?workspaceId=${encodeURIComponent(workspaceId)}&q=${encodeURIComponent(queryText)}&mode=${mode}`,
+      { skipIfUnauthenticated: true }
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -336,10 +321,9 @@ export class WorkspaceService {
   }
 
   public async getFileHistory(filePath: string, workspaceId: string = 'default'): Promise<FileHistoryVersion[]> {
-    const headers = await getAuthHeaders(false);
-    const res = await fetch(
-      getApiUrl(`/api/workspace/file/history?workspaceId=${encodeURIComponent(workspaceId)}&path=${encodeURIComponent(filePath)}`),
-      { headers }
+    const res = await authFetch(
+      `/api/workspace/file/history?workspaceId=${encodeURIComponent(workspaceId)}&path=${encodeURIComponent(filePath)}`,
+      { skipIfUnauthenticated: true }
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -349,10 +333,10 @@ export class WorkspaceService {
   }
 
   public async restoreFileVersion(filePath: string, versionId: string, workspaceId: string = 'default'): Promise<{ content?: string; size?: number }> {
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(getApiUrl('/api/workspace/file/restore'), {
+    const res = await authFetch('/api/workspace/file/restore', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ workspaceId, path: filePath, versionId, approved: true }),
     });
     const data = await res.json().catch(() => ({}));
@@ -370,10 +354,10 @@ export class WorkspaceService {
       binary += String.fromCharCode(bytes[i]);
     }
     const base64Zip = btoa(binary);
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(getApiUrl('/api/workspace/zip/import'), {
+    const res = await authFetch('/api/workspace/zip/import', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ workspaceId, base64Zip, approved: true }),
     });
     const data = await res.json().catch(() => ({}));
@@ -387,8 +371,7 @@ export class WorkspaceService {
   }
 
   public async exportZip(workspaceId: string = 'default'): Promise<{ blob: Blob; filename: string; fileCount: number }> {
-    const headers = await getAuthHeaders(false);
-    const res = await fetch(getApiUrl(`/api/workspace/zip/export?workspaceId=${encodeURIComponent(workspaceId)}`), { headers });
+    const res = await authFetch(`/api/workspace/zip/export?workspaceId=${encodeURIComponent(workspaceId)}`, { skipIfUnauthenticated: true });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.base64) {
       throw new Error(data?.error || `ZIP export failed (${res.status})`);
@@ -407,8 +390,7 @@ export class WorkspaceService {
   }
 
   public async detectProject(workspaceId: string = 'default'): Promise<WorkspaceProjectInfo> {
-    const headers = await getAuthHeaders(false);
-    const res = await fetch(getApiUrl(`/api/workspace/detect?workspaceId=${encodeURIComponent(workspaceId)}`), { headers });
+    const res = await authFetch(`/api/workspace/detect?workspaceId=${encodeURIComponent(workspaceId)}`, { skipIfUnauthenticated: true });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data?.error || `Project detection failed (${res.status})`);
@@ -428,10 +410,10 @@ export class WorkspaceService {
     stderr: string;
     error?: string;
   }> {
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(getApiUrl('/api/workspace/command'), {
+    const res = await authFetch('/api/workspace/command', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ workspaceId, command, approved: true }),
     });
     const data = await res.json().catch(() => ({}));
@@ -450,8 +432,7 @@ export class WorkspaceService {
   }
 
   public async getGitStatus(workspaceId: string = 'default'): Promise<GitWorkspaceStatus> {
-    const headers = await getAuthHeaders(false);
-    const res = await fetch(getApiUrl(`/api/workspace/git?workspaceId=${encodeURIComponent(workspaceId)}`), { headers });
+    const res = await authFetch(`/api/workspace/git?workspaceId=${encodeURIComponent(workspaceId)}`, { skipIfUnauthenticated: true });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data?.error || `Failed to inspect Git status (${res.status})`);
@@ -466,10 +447,10 @@ export class WorkspaceService {
     workspaceId: string = 'default',
     providerPreference: ProviderPreference = 'auto'
   ): Promise<AgentRunRecord> {
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(getApiUrl('/api/agent/run'), {
+    const res = await authFetch('/api/agent/run', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ goal, workspaceId, providerPreference, approved: true }),
     });
     const data = await res.json().catch(() => ({}));
@@ -480,26 +461,24 @@ export class WorkspaceService {
   }
 
   public async listAgentRuns(): Promise<AgentRunRecord[]> {
-    const headers = await getAuthHeaders(false);
-    const res = await fetch(getApiUrl('/api/agent/runs'), { headers });
+    const res = await authFetch('/api/agent/runs', { skipIfUnauthenticated: true });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) return [];
     return Array.isArray(data.runs) ? data.runs : [];
   }
 
   public async getAgentRun(runId: string): Promise<AgentRunRecord | null> {
-    const headers = await getAuthHeaders(false);
-    const res = await fetch(getApiUrl(`/api/tasks/${encodeURIComponent(runId)}/logs`), { headers });
+    const res = await authFetch(`/api/tasks/${encodeURIComponent(runId)}/logs`, { skipIfUnauthenticated: true });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) return null;
     return data.run || null;
   }
 
   public async approveAgentRun(runId: string): Promise<AgentRunRecord> {
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(getApiUrl(`/api/agent/${encodeURIComponent(runId)}/approve`), {
+    const res = await authFetch(`/api/agent/${encodeURIComponent(runId)}/approve`, {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error || 'Failed to approve agent action');
@@ -507,10 +486,10 @@ export class WorkspaceService {
   }
 
   public async rejectAgentRun(runId: string): Promise<AgentRunRecord> {
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(getApiUrl(`/api/agent/${encodeURIComponent(runId)}/reject`), {
+    const res = await authFetch(`/api/agent/${encodeURIComponent(runId)}/reject`, {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error || 'Failed to reject agent action');
@@ -518,10 +497,10 @@ export class WorkspaceService {
   }
 
   public async cancelAgentRun(runId: string): Promise<AgentRunRecord> {
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(getApiUrl(`/api/agent/${encodeURIComponent(runId)}/cancel`), {
+    const res = await authFetch(`/api/agent/${encodeURIComponent(runId)}/cancel`, {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error || 'Failed to cancel agent run');
@@ -535,9 +514,8 @@ export class WorkspaceService {
     const controller = new AbortController();
     (async () => {
       try {
-        const headers = await getAuthHeaders(false);
-        const res = await fetch(getApiUrl(`/api/tasks/${encodeURIComponent(runId)}/stream`), {
-          headers,
+        const res = await authFetch(`/api/tasks/${encodeURIComponent(runId)}/stream`, {
+          skipIfUnauthenticated: true,
           signal: controller.signal,
         });
         if (!res.ok || !res.body) return;

@@ -37,13 +37,11 @@ export interface WebpageBrowseResult {
  */
 export async function searchLiveInternet(query: string, count: number = 5): Promise<SearchResponse> {
   try {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-    const res = await fetch(getApiUrl('/api/search'), {
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/search', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ query, count })
     });
 
@@ -77,13 +75,11 @@ export async function searchLiveInternet(query: string, count: number = 5): Prom
  */
 export async function fetchWebpageContent(url: string): Promise<WebpageBrowseResult> {
   try {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-    const res = await fetch(getApiUrl('/api/browse'), {
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/browse', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ url })
     });
 

@@ -1,5 +1,10 @@
 import { HarmBlockThreshold, HarmCategory, SafetySetting } from "@google/genai";
-import firebaseConfig from "../firebase-applet-config.json";
+import { getAdminFirestore } from "./firebaseAdmin";
+import {
+  getAgePolicyRecord,
+  lockTeenPresetForUser,
+  verifyUserDob,
+} from "./ageVerification";
 
 export type AgeTier = "under_13" | "teen" | "adult";
 
@@ -7,6 +12,7 @@ export interface ServerAgePolicy {
   ageTier: AgeTier;
   blocked: boolean;
   teenSafetyMode: boolean;
+  verificationStatus?: "unverified" | "verified_adult" | "verified_teen" | "blocked_under_13";
   source: "claims" | "server_policy" | "identity_metadata" | "default";
 }
 
@@ -62,12 +68,23 @@ export function classifyAgeTierFromBirthDate(
 
 export function buildPolicyFromTier(
   ageTier: AgeTier,
-  source: ServerAgePolicy["source"]
+  source: ServerAgePolicy["source"],
+  verificationStatus?: ServerAgePolicy["verificationStatus"]
 ): ServerAgePolicy {
+  const status: ServerAgePolicy["verificationStatus"] =
+    verificationStatus ||
+    (ageTier === "under_13"
+      ? "blocked_under_13"
+      : ageTier === "teen"
+      ? "verified_teen"
+      : source === "default"
+      ? "unverified"
+      : "verified_adult");
   return {
     ageTier,
     blocked: ageTier === "under_13",
     teenSafetyMode: ageTier === "teen",
+    verificationStatus: status,
     source,
   };
 }
@@ -85,7 +102,6 @@ export function getGeminiSafetySettingsForPolicy(policy: ServerAgePolicy): Safet
   ];
 }
 
-// In-memory cache of resolved account policies keyed by UID (stores ONLY tier, zero DOB/PII)
 const policyCache = new Map<string, { policy: ServerAgePolicy; resolvedAt: number }>();
 const POLICY_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -109,44 +125,52 @@ function parseEnvOverrides(): Record<string, AgeTier> {
 }
 
 async function fetchServerAccountPolicy(uid: string): Promise<ServerAgePolicy | null> {
+  // 1. Check Admin Firestore accountPolicies/{uid}
   try {
-    const dbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || "(default)";
-    const dbUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/accountPolicies/${encodeURIComponent(uid)}`;
-    const res = await fetch(dbUrl, { signal: AbortSignal.timeout(3000) });
-    if (!res.ok) return null;
-    const doc: any = await res.json();
-    const tierVal = doc?.fields?.ageTier?.stringValue;
-    const locked = Boolean(doc?.fields?.teenSafetyLocked?.booleanValue);
-    if (tierVal === "under_13" || tierVal === "teen" || tierVal === "adult") {
-      // Permanent Teen Safety Mode cannot be relaxed once locked unless adult-verified externally
-      const effectiveTier: AgeTier = locked && tierVal === "adult" ? "teen" : tierVal;
-      return buildPolicyFromTier(effectiveTier, "server_policy");
+    const snap = await getAdminFirestore().collection("accountPolicies").doc(uid).get();
+    if (snap.exists) {
+      const data = snap.data() || {};
+      const tierVal = data.ageTier;
+      const locked = Boolean(data.teenSafetyLocked);
+      if (tierVal === "under_13" || tierVal === "teen" || tierVal === "adult") {
+        const effectiveTier: AgeTier = locked && tierVal === "adult" ? "teen" : tierVal;
+        return buildPolicyFromTier(effectiveTier, "server_policy");
+      }
     }
   } catch {
-    // Non-blocking fallback if Firestore REST is unreachable without admin credentials
+    // Graceful fallback when running in offline/unit-test environments without Admin Firestore IAM
   }
+
+  // 2. Check persisted local verification store (user_age_tiers.json)
+  const localRec = getAgePolicyRecord(uid);
+  if (localRec.ageTier === "under_13_blocked") {
+    return buildPolicyFromTier("under_13", "server_policy", "blocked_under_13");
+  }
+  if (localRec.ageTier === "teen_13_17" || localRec.strictTeenMode) {
+    return buildPolicyFromTier("teen", "server_policy", "verified_teen");
+  }
+  if (localRec.ageTier === "adult_18_plus") {
+    return buildPolicyFromTier("adult", "server_policy", "verified_adult");
+  }
+
   return null;
 }
 
 async function persistMinimalAccountPolicy(uid: string, policy: ServerAgePolicy): Promise<void> {
   try {
-    const dbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || "(default)";
-    const dbUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${dbId}/documents/accountPolicies/${encodeURIComponent(uid)}`;
-    // Data minimization: persist ONLY non-PII tier + permanent teen lock flag + timestamp (never DOB)
-    await fetch(dbUrl, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        fields: {
-          ageTier: { stringValue: policy.ageTier },
-          teenSafetyLocked: { booleanValue: policy.teenSafetyMode },
-          policyUpdatedAt: { timestampValue: new Date().toISOString() },
+    await getAdminFirestore()
+      .collection("accountPolicies")
+      .doc(uid)
+      .set(
+        {
+          ageTier: policy.ageTier,
+          teenSafetyLocked: policy.teenSafetyMode || policy.blocked,
+          policyUpdatedAt: new Date().toISOString(),
         },
-      }),
-      signal: AbortSignal.timeout(3000),
-    });
+        { merge: true }
+      );
   } catch {
-    // Best-effort persistence
+    // Non-fatal fallback; local user_age_tiers.json still preserves minimized tier state
   }
 }
 
@@ -159,16 +183,15 @@ export interface AuthenticatedIdentityRecord {
 
 /**
  * Server-authoritative age verification & policy resolution.
- * Completely ignores any client-submitted age/dob/tier fields.
+ * Completely ignores any client-submitted age/dob/tier fields during chat or session-policy reads.
  */
 export async function resolveServerAgePolicy(
   authUser: AuthenticatedIdentityRecord | null
 ): Promise<ServerAgePolicy> {
   if (!authUser || !authUser.uid) {
-    return buildPolicyFromTier("adult", "default");
+    return buildPolicyFromTier("adult", "default", "unverified");
   }
 
-  // 1. Check server-side environment policy overrides (matched by UID or verified email)
   const overrides = parseEnvOverrides();
   const uidOverride = overrides[authUser.uid.toLowerCase()];
   const emailOverride =
@@ -181,7 +204,6 @@ export async function resolveServerAgePolicy(
     return resolved;
   }
 
-  // 2. Check Firebase Auth verified custom claims (set server-side via Admin SDK / Identity Platform)
   if (authUser.customAttributes) {
     try {
       const claims =
@@ -195,7 +217,6 @@ export async function resolveServerAgePolicy(
         return resolved;
       }
       if (claims && (typeof claims.birthYear === "number" || typeof claims.birthdate === "string")) {
-        // Compute tier in memory and immediately discard raw birthdate
         const tier = classifyAgeTierFromBirthDate(claims.birthdate ?? claims.birthYear);
         const resolved = buildPolicyFromTier(tier, "identity_metadata");
         policyCache.set(authUser.uid, { policy: resolved, resolvedAt: Date.now() });
@@ -207,21 +228,88 @@ export async function resolveServerAgePolicy(
     }
   }
 
-  // 3. Check short-lived in-memory cache
   const cached = policyCache.get(authUser.uid);
   if (cached && Date.now() - cached.resolvedAt < POLICY_CACHE_TTL_MS) {
     return cached.policy;
   }
 
-  // 4. Check server-only accountPolicies record
   const stored = await fetchServerAccountPolicy(authUser.uid);
   if (stored) {
     policyCache.set(authUser.uid, { policy: stored, resolvedAt: Date.now() });
     return stored;
   }
 
-  // 5. Default standard verified policy
-  const fallback = buildPolicyFromTier("adult", "default");
+  const fallback = buildPolicyFromTier("adult", "default", "unverified");
   policyCache.set(authUser.uid, { policy: fallback, resolvedAt: Date.now() });
   return fallback;
+}
+
+export async function verifyAndPersistAccountAge(params: {
+  uid: string;
+  mode: "teen_preset" | "birthdate";
+  birthdate?: string;
+  guardianEmail?: string;
+}): Promise<{
+  ok: boolean;
+  policy: ServerAgePolicy;
+  message: string;
+  verifiedAt?: string;
+}> {
+  const uid = String(params.uid || "").trim();
+  if (!uid) {
+    return {
+      ok: false,
+      policy: buildPolicyFromTier("adult", "default", "unverified"),
+      message: "Authenticated user ID is required.",
+    };
+  }
+
+  if (params.mode === "teen_preset") {
+    const res = lockTeenPresetForUser(uid);
+    const mappedTier: AgeTier = res.blockedUnder13 ? "under_13" : "teen";
+    const status: ServerAgePolicy["verificationStatus"] = res.blockedUnder13 ? "blocked_under_13" : "verified_teen";
+    const policy = buildPolicyFromTier(mappedTier, "server_policy", status);
+    policyCache.set(uid, { policy, resolvedAt: Date.now() });
+    await persistMinimalAccountPolicy(uid, policy);
+    return {
+      ok: res.allowed,
+      policy,
+      message: res.message,
+      verifiedAt: res.record.verifiedAt,
+    };
+  }
+
+  const res = verifyUserDob(uid, String(params.birthdate || ""), params.guardianEmail);
+  if (!res.allowed && !res.blockedUnder13) {
+    const current = await fetchServerAccountPolicy(uid);
+    return {
+      ok: false,
+      policy: current || buildPolicyFromTier("adult", "default", "unverified"),
+      message: res.message,
+    };
+  }
+
+  const mappedTier: AgeTier =
+    res.ageTier === "under_13_blocked"
+      ? "under_13"
+      : res.ageTier === "teen_13_17"
+      ? "teen"
+      : "adult";
+  const status: ServerAgePolicy["verificationStatus"] =
+    res.ageTier === "under_13_blocked"
+      ? "blocked_under_13"
+      : res.ageTier === "teen_13_17"
+      ? "verified_teen"
+      : "verified_adult";
+
+  const policy = buildPolicyFromTier(mappedTier, "server_policy", status);
+  policyCache.set(uid, { policy, resolvedAt: Date.now() });
+  await persistMinimalAccountPolicy(uid, policy);
+
+  return {
+    ok: res.allowed,
+    policy,
+    message: res.message,
+    verifiedAt: res.record?.verifiedAt,
+  };
 }

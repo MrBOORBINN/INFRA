@@ -13,6 +13,7 @@ import {
   Loader2,
   ShieldCheck,
   X,
+  RefreshCw,
 } from 'lucide-react';
 import {
   IntegrationCategory,
@@ -304,6 +305,13 @@ export const PluginsDirectoryPanel: React.FC<PluginsDirectoryPanelProps> = ({
     const result = await queryIntegrationPlugin(item.id, queryInputs[item.id] || '');
     setQueryResults((prev) => ({ ...prev, [item.id]: result }));
     setQueryLoadingId(null);
+    if (result.needsReconnect || result.status === 'expired_reconnect_required') {
+      await loadList();
+      setNotice({
+        type: 'error',
+        text: result.message || `${item.name} authorization expired. Please reconnect.`,
+      });
+    }
   };
 
   const copyCallbackUrl = async (url: string) => {
@@ -486,18 +494,31 @@ export const PluginsDirectoryPanel: React.FC<PluginsDirectoryPanelProps> = ({
             const isBusy = busyId === item.id;
             const isExpanded = expandedId === item.id;
             const qRes = queryResults[item.id];
-            const statusText = item.connected
-              ? `Connected${item.accountLabel ? ` · ${item.accountLabel}` : ''}`
-              : item.configured
-                ? 'Ready to connect'
-                : 'Setup required';
+            const status = item.status || (item.connected ? 'connected' : 'not_connected');
+            const isExpired = status === 'expired_reconnect_required';
+            const isErrorState = status === 'error';
+            const statusText = isBusy || status === 'connecting'
+              ? 'Connecting...'
+              : isExpired
+                ? 'Expired · Reconnect required'
+                : isErrorState
+                  ? 'Connection error'
+                  : item.connected
+                    ? `Connected${item.accountLabel ? ` · ${item.accountLabel}` : ''}`
+                    : item.configured
+                      ? 'Ready to connect'
+                      : 'Setup required';
 
             return (
               <div
                 key={item.id}
                 className={cn(
                   'rounded-2xl bg-[#141416] border transition-colors p-4 flex flex-col justify-between gap-3.5',
-                  item.connected ? 'border-emerald-700/40' : 'border-[#26262a] hover:border-[#383840]'
+                  isExpired || isErrorState
+                    ? 'border-amber-600/50'
+                    : item.connected
+                      ? 'border-emerald-700/40'
+                      : 'border-[#26262a] hover:border-[#383840]'
                 )}
               >
                 <div className="space-y-2.5">
@@ -513,11 +534,15 @@ export const PluginsDirectoryPanel: React.FC<PluginsDirectoryPanelProps> = ({
                           <span aria-hidden="true">·</span>{' '}
                           <span
                             className={
-                              item.connected
-                                ? 'text-emerald-400 font-medium'
-                                : item.configured
-                                  ? 'text-zinc-300'
-                                  : 'text-amber-300'
+                              isExpired
+                                ? 'text-amber-400 font-medium'
+                                : isErrorState
+                                  ? 'text-red-400 font-medium'
+                                  : item.connected
+                                    ? 'text-emerald-400 font-medium'
+                                    : item.configured
+                                      ? 'text-zinc-300'
+                                      : 'text-amber-300'
                             }
                           >
                             {statusText}
@@ -537,11 +562,33 @@ export const PluginsDirectoryPanel: React.FC<PluginsDirectoryPanelProps> = ({
                     </button>
                   </div>
 
-                  <p className="text-xs text-zinc-400 leading-relaxed line-clamp-2">{item.description}</p>
+                  <p className="text-xs text-zinc-400 leading-relaxed line-clamp-2">
+                    {isExpired && item.lastError ? item.lastError : item.description}
+                  </p>
                 </div>
 
                 <div className="flex items-center justify-between gap-2 pt-1">
-                  {item.connected ? (
+                  {isExpired ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleConnect(item)}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw size={13} className={isBusy ? 'animate-spin' : ''} />
+                        <span>{isBusy ? 'Reconnecting...' : 'Reconnect'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleDisconnect(item)}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-red-950/40 hover:bg-red-900/50 border border-red-800/50 text-xs font-medium text-red-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                      >
+                        Disconnect
+                      </button>
+                    </>
+                  ) : item.connected ? (
                     <>
                       <button
                         type="button"

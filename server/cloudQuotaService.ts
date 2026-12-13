@@ -2,8 +2,14 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-export const MALIK_CLOUD_QUOTA_BYTES = 350_000_000; // Strictly 350 MB per registered user
+export const BYTES_PER_MB = 1_000_000; // Decimal SI MB: 350 MB === 350,000,000 bytes
+export const MALIK_CLOUD_QUOTA_BYTES = 350 * BYTES_PER_MB; // Strictly 350 MB per registered user
 const RESERVATION_TTL_MS = 15 * 60 * 1000; // 15 minutes max active reservation
+
+export function formatStorageMb(bytes: number): string {
+  const safe = Math.max(0, Number(bytes) || 0);
+  return (safe / BYTES_PER_MB).toFixed(2);
+}
 
 export interface CloudReservation {
   reservationId: string;
@@ -41,6 +47,8 @@ export interface CloudQuotaStatus {
   availableBytes: number;
   fileCount: number;
   percentUsed: number;
+  almostFull: boolean;
+  isFull: boolean;
   updatedAtMs: number;
 }
 
@@ -100,7 +108,7 @@ function persistLedgers() {
     for (const [uid, ledger] of ledgers.entries()) {
       out[uid] = ledger;
     }
-    const tmpPath = `${QUOTA_STORE_FILE}.tmp`;
+    const tmpPath = `${QUOTA_STORE_FILE}.tmp.${process.pid}.${Date.now()}`;
     fs.writeFileSync(tmpPath, JSON.stringify(out, null, 2), 'utf-8');
     fs.renameSync(tmpPath, QUOTA_STORE_FILE);
   } catch (err) {
@@ -155,6 +163,8 @@ function computeStatus(ledger: UserCloudQuotaLedger): CloudQuotaStatus {
     availableBytes,
     fileCount: fileValues.length,
     percentUsed,
+    almostFull: percentUsed >= 85 && percentUsed < 100,
+    isFull: availableBytes <= 0 || percentUsed >= 100,
     updatedAtMs: ledger.updatedAtMs,
   };
 }
@@ -196,7 +206,6 @@ export async function reserveCloudStorage(
       };
     }
 
-    // If re-reserving the same fileId, replace any stale reservation for it first
     for (const [existingResId, existingRes] of Object.entries(ledger.reservations)) {
       if (existingRes.fileId === cleanFileId) {
         delete ledger.reservations[existingResId];
@@ -209,8 +218,8 @@ export async function reserveCloudStorage(
 
     if (projectedUsed > ledger.quotaBytes) {
       if (pruned) persistLedgers();
-      const availMb = (statusBefore.availableBytes / (1024 * 1024)).toFixed(2);
-      const reqMb = (bytes / (1024 * 1024)).toFixed(2);
+      const availMb = formatStorageMb(statusBefore.availableBytes);
+      const reqMb = formatStorageMb(bytes);
       return {
         ok: false,
         code: 'QUOTA_EXCEEDED',

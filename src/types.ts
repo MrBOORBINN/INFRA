@@ -694,3 +694,58 @@ export interface AgentRunRecord {
   startedAt: string;
   updatedAt: string;
 }
+
+export type IntegrationStatus =
+  | 'not_connected'
+  | 'connecting'
+  | 'connected'
+  | 'expired_reconnect_required'
+  | 'error';
+
+export type NotificationEventKey =
+  | 'tokens_reset'
+  | 'low_tokens'
+  | 'response_ready'
+  | 'upload_complete'
+  | 'upload_failed'
+  | 'storage_almost_full'
+  | 'storage_full'
+  | 'new_signin'
+  | 'security_updated'
+  | 'integration_attention';
+
+export type NotificationCategory = 'tokens' | 'chat' | 'storage' | 'security' | 'integrations';
+
+export interface NotificationFeedItem {
+  id: string;
+  uid: string;
+  eventKey: NotificationEventKey;
+  category: NotificationCategory;
+  title: string;
+  message: string;
+  level: 'info' | 'success' | 'warning' | 'error';
+  read: boolean;
+  createdAt: string;
+  dedupeKey?: string;
+  metadata?: Record<string, any>;
+}
+
+export interface VoiceCatalogOption {
+  id: string;
+  voiceName: string;
+  provider: 'gemini' | 'openai';
+  providerLabel: string;
+  label: string;
+  gender: 'feminine' | 'masculine' | 'neutral';
+  nature: string;
+  description: string;
+}
+
+export interface AccountAgePolicy {
+  ageTier: 'under_13' | 'teen' | 'adult';
+  verificationStatus?: 'unverified' | 'verified_adult' | 'verified_teen' | 'blocked_under_13';
+  teenSafetyMode: boolean;
+  blocked: boolean;
+  source?: 'claims' | 'server_policy' | 'identity_metadata' | 'default';
+}
+

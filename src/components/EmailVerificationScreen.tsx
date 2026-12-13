@@ -7,6 +7,7 @@ import InfraLogo from './InfraLogo';
 import LiquidBackground from './LiquidBackground';
 import { LegalDocType } from './LegalPages';
 import { cn } from '../lib/utils';
+import { NotificationService } from '../services/notificationService';
 
 interface EmailVerificationScreenProps {
   user: User | any;
@@ -83,6 +84,7 @@ export const EmailVerificationScreen: React.FC<EmailVerificationScreenProps> = (
         window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search);
 
         if (!cancelled && auth.currentUser?.emailVerified) {
+          void NotificationService.emitServerNotification('security_updated', 'Email address verified.', `email_verified_${auth.currentUser.uid}`);
           setStatusMsg({ type: 'success', text: 'Email verified successfully. Opening INFRA workspace...' });
           onVerified();
         }
@@ -119,6 +121,7 @@ export const EmailVerificationScreen: React.FC<EmailVerificationScreenProps> = (
       await auth.currentUser.reload();
       if (auth.currentUser.emailVerified) {
         await auth.currentUser.getIdToken(true).catch(() => null);
+        void NotificationService.emitServerNotification('security_updated', 'Email address verified.', `email_verified_${auth.currentUser.uid}`);
         setStatusMsg({ type: 'success', text: 'Email verified! Entering INFRA workspace...' });
         onVerified();
       } else {

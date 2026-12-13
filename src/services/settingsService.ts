@@ -34,7 +34,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   },
   memory: {
     enabled: true,
-    autoExtract: true,
+    autoExtract: false,
   },
   plugins: {
     webGrounding: true,
@@ -71,7 +71,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
     soundAlerts: true,
   },
   voice: {
-    voiceName: 'Nova',
+    voiceName: 'gemini:Zephyr',
     speechRate: 1.0,
     autoSpeakResponse: false,
     voiceInputEnabled: true,

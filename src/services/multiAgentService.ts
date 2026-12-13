@@ -48,12 +48,9 @@ export class MultiAgentService {
     const agentId = this.getAgentIdForChat(chatId);
     
     try {
-      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-      const headers: Record<string, string> = {};
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-      const res = await fetch(getApiUrl(`/api/agents/${encodeURIComponent(chatId)}?title=${encodeURIComponent(chatTitle || 'Chat Agent')}`), {
-        headers
+      const { authFetch } = await import('../lib/authFetch');
+      const res = await authFetch(`/api/agents/${encodeURIComponent(chatId)}?title=${encodeURIComponent(chatTitle || 'Chat Agent')}`, {
+        skipIfUnauthenticated: true
       });
 
       if (res.ok) {
@@ -113,13 +110,11 @@ export class MultiAgentService {
    */
   public async requestRefill(chatId: string): Promise<{ success: boolean; tokensRemaining: number; message: string }> {
     try {
-      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-      const res = await fetch(getApiUrl(`/api/agents/${encodeURIComponent(chatId)}/refill`), {
+      const { authFetch } = await import('../lib/authFetch');
+      const res = await authFetch(`/api/agents/${encodeURIComponent(chatId)}/refill`, {
         method: 'POST',
-        headers
+        json: true,
+        skipIfUnauthenticated: true
       });
 
       const data = await res.json();

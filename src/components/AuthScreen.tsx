@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'motion/react';
 import {
   Mail,
@@ -10,8 +10,8 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  Smartphone,
 } from 'lucide-react';
-import LiquidBackground from './LiquidBackground';
 import InfraLogo from './InfraLogo';
 import { LegalDocType } from './LegalPages';
 import {
@@ -20,6 +20,9 @@ import {
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithPopup,
+  signInWithPhoneNumber,
+  RecaptchaVerifier,
+  ConfirmationResult,
 } from 'firebase/auth';
 import { auth, googleProvider } from '../firebase';
 
@@ -28,10 +31,22 @@ interface AuthScreenProps {
   onOpenLegal?: (page: LegalDocType) => void;
 }
 
-type AuthTabMode = 'signin' | 'signup' | 'reset';
+type AuthTabMode = 'signin' | 'signup' | 'phone' | 'reset';
+
+const COUNTRY_CODES = [
+  { code: '+91', label: 'IN +91' },
+  { code: '+1', label: 'US +1' },
+  { code: '+44', label: 'UK +44' },
+  { code: '+61', label: 'AU +61' },
+  { code: '+971', label: 'AE +971' },
+  { code: '+65', label: 'SG +65' },
+  { code: '+49', label: 'DE +49' },
+  { code: '+81', label: 'JP +81' },
+];
 
 function mapFirebaseAuthError(err: any): string {
   const code = String(err?.code || '');
+  const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
   switch (code) {
     case 'auth/invalid-email':
       return 'Please enter a valid email address.';
@@ -45,11 +60,21 @@ function mapFirebaseAuthError(err: any): string {
     case 'auth/weak-password':
       return 'Password is too weak. Use at least 6 characters (8+ with letters and numbers recommended).';
     case 'auth/too-many-requests':
-      return 'Too many attempts detected. Please wait a few minutes or reset your password.';
+      return 'Too many attempts detected. Please wait a few minutes or try again later.';
     case 'auth/popup-blocked':
-      return 'Google sign-in popup was blocked by your browser. Please allow popups or sign in with email.';
+      return 'Google sign-in popup was blocked by your browser. Please allow popups or sign in with email or phone.';
+    case 'auth/unauthorized-domain':
+      return `Sign-in is not yet authorized on "${host}". Add "${host}" to Authorized Domains in your authentication settings.`;
     case 'auth/operation-not-allowed':
-      return 'This sign-in method is currently unavailable. Please try another sign-in option.';
+      return 'This sign-in method is not yet enabled on the authentication project.';
+    case 'auth/invalid-phone-number':
+      return 'Please enter a valid mobile number with country code.';
+    case 'auth/invalid-verification-code':
+      return 'The 6-digit verification code is incorrect. Please check your SMS and retry.';
+    case 'auth/code-expired':
+      return 'Verification code expired. Tap Resend Code to get a new SMS.';
+    case 'auth/captcha-check-failed':
+      return 'Security check could not be verified. Please refresh and try again.';
     case 'auth/network-request-failed':
       return 'Network error while reaching authentication servers. Check your connection and retry.';
     default:
@@ -62,15 +87,53 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ externalError, onOpenLegal }) =
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+
+  // Email auth state
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
+  // Phone OTP auth state
+  const [countryCode, setCountryCode] = useState('+91');
+  const [phoneDigits, setPhoneDigits] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [confirmationResult, setConfirmationResult] = useState<ConfirmationResult | null>(null);
+  const [otpResendCooldown, setOtpResendCooldown] = useState(0);
+  const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
+
+  useEffect(() => {
+    return () => {
+      try {
+        recaptchaRef.current?.clear();
+      } catch {}
+      recaptchaRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (otpResendCooldown <= 0) return;
+    const t = setInterval(() => {
+      setOtpResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(t);
+  }, [otpResendCooldown]);
+
+  const clearRecaptcha = () => {
+    try {
+      recaptchaRef.current?.clear();
+    } catch {}
+    recaptchaRef.current = null;
+  };
+
   const switchMode = (next: AuthTabMode) => {
     setMode(next);
     setError('');
     setNotice('');
+    if (next !== 'phone') {
+      setConfirmationResult(null);
+      setOtpCode('');
+    }
   };
 
   const handleGoogleSignIn = async () => {
@@ -89,7 +152,78 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ externalError, onOpenLegal }) =
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const getOrCreateRecaptcha = () => {
+    clearRecaptcha();
+    const verifier = new RecaptchaVerifier(auth, 'infra-recaptcha-container', {
+      size: 'invisible',
+    });
+    recaptchaRef.current = verifier;
+    return verifier;
+  };
+
+  const formatE164Phone = () => {
+    const raw = phoneDigits.trim();
+    if (raw.startsWith('+')) {
+      const cleaned = `+${raw.slice(1).replace(/\D/g, '')}`;
+      return cleaned;
+    }
+    const digitsOnly = raw.replace(/\D/g, '');
+    return `${countryCode}${digitsOnly}`;
+  };
+
+  const handleSendPhoneOtp = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setError('');
+    setNotice('');
+
+    const fullPhone = formatE164Phone();
+    const digitsCount = fullPhone.replace(/\D/g, '').length;
+    if (digitsCount < 8 || digitsCount > 15) {
+      setError('Enter a valid phone number including digits (8-15 digits).');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const verifier = getOrCreateRecaptcha();
+      const result = await signInWithPhoneNumber(auth, fullPhone, verifier);
+      setConfirmationResult(result);
+      setOtpResendCooldown(60);
+      setNotice(`Verification code sent via SMS to ${fullPhone}.`);
+    } catch (phoneErr: any) {
+      clearRecaptcha();
+      setError(mapFirebaseAuthError(phoneErr));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyPhoneOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+
+    if (!confirmationResult) {
+      setError('Request an SMS code first.');
+      return;
+    }
+    const cleanedOtp = otpCode.replace(/\D/g, '');
+    if (cleanedOtp.length !== 6) {
+      setError('Enter the 6-digit SMS verification code.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      await confirmationResult.confirm(cleanedOtp);
+    } catch (otpErr: any) {
+      setError(mapFirebaseAuthError(otpErr));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setNotice('');
@@ -144,7 +278,6 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ externalError, onOpenLegal }) =
       return;
     }
 
-    // Explicit sign in only (no automatic account creation)
     setLoading(true);
     try {
       await signInWithEmailAndPassword(auth, trimmedEmail, password);
@@ -156,13 +289,13 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ externalError, onOpenLegal }) =
   };
 
   return (
-    <div className="min-h-screen w-full flex items-center justify-center p-4 sm:p-6 relative overflow-hidden bg-black">
-      <LiquidBackground imageUrl={null} />
+    <div className="min-h-screen w-full flex items-center justify-center p-4 sm:p-6 relative overflow-hidden bg-[#000000]">
+      <div id="infra-recaptcha-container" className="hidden" />
       <motion.div
         initial={{ opacity: 0, y: 18 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.35 }}
-        className="w-full max-w-md p-6 sm:p-9 rounded-[32px] relative z-10 border border-white/10 bg-[#141416]/95 backdrop-blur-2xl shadow-2xl"
+        className="w-full max-w-md p-6 sm:p-9 rounded-[32px] relative z-10 border border-[#26262a] bg-[#141416] shadow-2xl"
       >
         <div className="flex flex-col items-center mb-6 text-center">
           <div className="mb-4">
@@ -171,21 +304,21 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ externalError, onOpenLegal }) =
           <h1 className="text-3xl font-black tracking-tight text-white mb-1.5">
             INFRA
           </h1>
-          <p className="text-[#8e918f] max-w-[300px] leading-relaxed text-xs sm:text-sm">
-            Sign in to your private AI workspace for reasoning, coding, vision, and live research.
+          <p className="text-zinc-400 max-w-[300px] leading-relaxed text-xs sm:text-sm">
+            Log in or sign up to access your private INFRA workspace.
           </p>
         </div>
 
-        {/* Explicit Tab Switcher */}
+        {/* Auth Method Switcher */}
         {mode !== 'reset' ? (
-          <div className="grid grid-cols-2 gap-1.5 p-1 bg-black/60 border border-white/10 rounded-2xl mb-5">
+          <div className="grid grid-cols-3 gap-1.5 p-1 bg-[#0a0a0c] border border-[#26262a] rounded-2xl mb-5">
             <button
               type="button"
               onClick={() => switchMode('signin')}
-              className={`min-h-[42px] rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              className={`min-h-[44px] rounded-xl text-xs font-bold transition-all cursor-pointer ${
                 mode === 'signin'
                   ? 'bg-[#222228] text-white border border-white/15 shadow-sm'
-                  : 'text-[#8e918f] hover:text-white'
+                  : 'text-zinc-400 hover:text-white'
               }`}
             >
               Sign In
@@ -193,13 +326,24 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ externalError, onOpenLegal }) =
             <button
               type="button"
               onClick={() => switchMode('signup')}
-              className={`min-h-[42px] rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              className={`min-h-[44px] rounded-xl text-xs font-bold transition-all cursor-pointer ${
                 mode === 'signup'
                   ? 'bg-[#222228] text-white border border-white/15 shadow-sm'
-                  : 'text-[#8e918f] hover:text-white'
+                  : 'text-zinc-400 hover:text-white'
               }`}
             >
-              Create Account
+              Sign Up
+            </button>
+            <button
+              type="button"
+              onClick={() => switchMode('phone')}
+              className={`min-h-[44px] rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                mode === 'phone'
+                  ? 'bg-[#222228] text-white border border-white/15 shadow-sm'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Phone OTP
             </button>
           </div>
         ) : (
@@ -207,7 +351,7 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ externalError, onOpenLegal }) =
             <button
               type="button"
               onClick={() => switchMode('signin')}
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#8e918f] hover:text-white transition-colors cursor-pointer min-h-[36px]"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-400 hover:text-white transition-colors cursor-pointer min-h-[40px]"
             >
               <ArrowLeft size={14} />
               <span>Back to Sign In</span>
@@ -236,127 +380,232 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ externalError, onOpenLegal }) =
 
             <div className="relative flex items-center justify-center mb-5">
               <div className="border-t border-white/10 w-full" />
-              <span className="bg-[#141416] px-3 text-[11px] font-mono text-[#8e918f] uppercase tracking-wider shrink-0">
-                or with email
+              <span className="bg-[#141416] px-3 text-[11px] font-mono text-zinc-400 uppercase tracking-wider shrink-0">
+                {mode === 'phone' ? 'or with phone number' : 'or with email'}
               </span>
               <div className="border-t border-white/10 w-full" />
             </div>
           </>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="space-y-3">
-            <div className="relative">
-              <Mail className="absolute left-4 top-1/2 -translate-y-1/2 text-[#8e918f]" size={17} />
-              <input
-                type="email"
-                autoComplete="email"
-                placeholder="Email address"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full min-h-[48px] bg-black/50 border border-white/10 rounded-2xl py-3 pl-11 pr-4 text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#4285f4]/60 transition-all text-sm"
-                required
-              />
-            </div>
-
-            {mode !== 'reset' && (
-              <div className="relative">
-                <Lock className="absolute left-4 top-1/2 -translate-y-1/2 text-[#8e918f]" size={17} />
+        {mode === 'phone' ? (
+          confirmationResult ? (
+            <form onSubmit={handleVerifyPhoneOtp} className="space-y-4">
+              <div className="space-y-2">
+                <label className="text-xs font-semibold text-zinc-300 block text-left">
+                  Enter 6-digit verification code
+                </label>
                 <input
-                  type={showPassword ? 'text' : 'password'}
-                  autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
-                  placeholder="Password (min 6 characters)"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full min-h-[48px] bg-black/50 border border-white/10 rounded-2xl py-3 pl-11 pr-11 text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#4285f4]/60 transition-all text-sm"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="000000"
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                  className="w-full min-h-[48px] bg-[#0a0a0c] border border-[#26262a] rounded-2xl py-3 px-4 text-center tracking-[0.45em] font-mono text-lg text-white placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-[#4285f4]/60"
                   required
                 />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading || otpCode.length < 6}
+                className="w-full min-h-[48px] flex items-center justify-center gap-2 bg-[#4285f4] hover:bg-[#3b78e7] text-white font-bold py-3 px-6 rounded-2xl transition-all active:scale-[0.98] disabled:opacity-50 cursor-pointer text-sm shadow-lg"
+              >
+                {loading ? (
+                  <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                ) : (
+                  <>
+                    <CheckCircle2 size={17} />
+                    <span>Verify &amp; Sign In</span>
+                  </>
+                )}
+              </button>
+
+              <div className="flex items-center justify-between text-xs pt-1">
                 <button
                   type="button"
-                  onClick={() => setShowPassword((v) => !v)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-[#8e918f] hover:text-white cursor-pointer"
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  onClick={() => {
+                    setConfirmationResult(null);
+                    setOtpCode('');
+                    setNotice('');
+                    setError('');
+                  }}
+                  className="text-zinc-400 hover:text-white py-2 cursor-pointer"
                 >
-                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  Change number
+                </button>
+                <button
+                  type="button"
+                  disabled={otpResendCooldown > 0 || loading}
+                  onClick={() => void handleSendPhoneOtp()}
+                  className="text-[#60a5fa] hover:text-white disabled:text-zinc-500 py-2 cursor-pointer"
+                >
+                  {otpResendCooldown > 0 ? `Resend in ${otpResendCooldown}s` : 'Resend Code'}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={handleSendPhoneOtp} className="space-y-4">
+              <div className="flex gap-2">
+                <select
+                  aria-label="Country code"
+                  value={countryCode}
+                  onChange={(e) => setCountryCode(e.target.value)}
+                  className="min-h-[48px] bg-[#0a0a0c] border border-[#26262a] rounded-2xl px-3 text-xs font-mono text-white focus:outline-none focus:ring-2 focus:ring-[#4285f4]/60 shrink-0"
+                >
+                  {COUNTRY_CODES.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+                <div className="relative flex-1">
+                  <Smartphone className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-400" size={17} />
+                  <input
+                    type="tel"
+                    autoComplete="tel"
+                    placeholder="Phone number"
+                    value={phoneDigits}
+                    onChange={(e) => setPhoneDigits(e.target.value)}
+                    className="w-full min-h-[48px] bg-[#0a0a0c] border border-[#26262a] rounded-2xl py-3 pl-10 pr-4 text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#4285f4]/60 text-sm"
+                    required
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full min-h-[48px] flex items-center justify-center gap-2.5 bg-[#4285f4] hover:bg-[#3b78e7] text-white font-bold py-3 px-6 rounded-2xl transition-all active:scale-[0.98] disabled:opacity-50 cursor-pointer text-sm shadow-lg"
+              >
+                {loading ? (
+                  <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                ) : (
+                  <>
+                    <Smartphone size={17} />
+                    <span>Send SMS Code</span>
+                  </>
+                )}
+              </button>
+            </form>
+          )
+        ) : (
+          <form onSubmit={handleEmailSubmit} className="space-y-4">
+            <div className="space-y-3">
+              <div className="relative">
+                <Mail className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-400" size={17} />
+                <input
+                  type="email"
+                  autoComplete="email"
+                  placeholder="Email address"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className="w-full min-h-[48px] bg-[#0a0a0c] border border-[#26262a] rounded-2xl py-3 pl-11 pr-4 text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#4285f4]/60 transition-all text-sm"
+                  required
+                />
+              </div>
+
+              {mode !== 'reset' && (
+                <div className="relative">
+                  <Lock className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-400" size={17} />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                    placeholder="Password (min 6 characters)"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="w-full min-h-[48px] bg-[#0a0a0c] border border-[#26262a] rounded-2xl py-3 pl-11 pr-11 text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#4285f4]/60 transition-all text-sm"
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-zinc-400 hover:text-white cursor-pointer"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              )}
+
+              {mode === 'signup' && (
+                <div className="relative">
+                  <Lock className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-400" size={17} />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    placeholder="Confirm password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    className="w-full min-h-[48px] bg-[#0a0a0c] border border-[#26262a] rounded-2xl py-3 pl-11 pr-4 text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#4285f4]/60 transition-all text-sm"
+                    required
+                  />
+                </div>
+              )}
+            </div>
+
+            {mode === 'signin' && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => switchMode('reset')}
+                  className="text-xs text-[#4285f4] hover:text-[#60a5fa] font-medium cursor-pointer py-1"
+                >
+                  Forgot password?
                 </button>
               </div>
             )}
 
-            {mode === 'signup' && (
-              <div className="relative">
-                <Lock className="absolute left-4 top-1/2 -translate-y-1/2 text-[#8e918f]" size={17} />
-                <input
-                  type={showPassword ? 'text' : 'password'}
-                  autoComplete="new-password"
-                  placeholder="Confirm password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  className="w-full min-h-[48px] bg-black/50 border border-white/10 rounded-2xl py-3 pl-11 pr-4 text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#4285f4]/60 transition-all text-sm"
-                  required
-                />
-              </div>
-            )}
-          </div>
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full min-h-[48px] flex items-center justify-center gap-2.5 bg-[#4285f4] hover:bg-[#3b78e7] text-white font-bold py-3 px-6 rounded-2xl transition-all active:scale-[0.98] disabled:opacity-50 cursor-pointer text-sm shadow-lg"
+            >
+              {loading ? (
+                <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+              ) : mode === 'reset' ? (
+                <>
+                  <KeyRound size={17} />
+                  <span>Send Reset Link</span>
+                </>
+              ) : mode === 'signup' ? (
+                <>
+                  <UserPlus size={17} />
+                  <span>Create Account</span>
+                </>
+              ) : (
+                <>
+                  <LogIn size={17} />
+                  <span>Sign In</span>
+                </>
+              )}
+            </button>
+          </form>
+        )}
 
-          {mode === 'signin' && (
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => switchMode('reset')}
-                className="text-xs text-[#4285f4] hover:text-[#60a5fa] font-medium cursor-pointer py-1"
-              >
-                Forgot password?
-              </button>
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full min-h-[48px] flex items-center justify-center gap-2.5 bg-[#4285f4] hover:bg-[#3b78e7] text-white font-bold py-3 px-6 rounded-2xl transition-all active:scale-[0.98] disabled:opacity-50 cursor-pointer text-sm shadow-lg"
+        {(error || externalError) && (
+          <div
+            role="alert"
+            className="mt-4 p-3.5 bg-red-500/10 border border-red-500/25 rounded-2xl text-red-300 text-xs text-left leading-relaxed"
           >
-            {loading ? (
-              <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-            ) : mode === 'reset' ? (
-              <>
-                <KeyRound size={17} />
-                <span>Send Reset Link</span>
-              </>
-            ) : mode === 'signup' ? (
-              <>
-                <UserPlus size={17} />
-                <span>Create Account</span>
-              </>
-            ) : (
-              <>
-                <LogIn size={17} />
-                <span>Sign In</span>
-              </>
-            )}
-          </button>
+            {error || externalError}
+          </div>
+        )}
 
-          {(error || externalError) && (
-            <div
-              role="alert"
-              className="p-3.5 bg-red-500/10 border border-red-500/25 rounded-2xl text-red-300 text-xs text-left leading-relaxed"
-            >
-              {error || externalError}
-            </div>
-          )}
-
-          {notice && (
-            <div
-              role="status"
-              className="p-3.5 bg-emerald-500/10 border border-emerald-500/25 rounded-2xl text-emerald-300 text-xs text-left leading-relaxed flex items-start gap-2"
-            >
-              <CheckCircle2 size={16} className="shrink-0 mt-0.5 text-emerald-400" />
-              <span>{notice}</span>
-            </div>
-          )}
-        </form>
+        {notice && (
+          <div
+            role="status"
+            className="mt-4 p-3.5 bg-emerald-500/10 border border-emerald-500/25 rounded-2xl text-emerald-300 text-xs text-left leading-relaxed flex items-start gap-2"
+          >
+            <CheckCircle2 size={16} className="shrink-0 mt-0.5 text-emerald-400" />
+            <span>{notice}</span>
+          </div>
+        )}
 
         <div className="mt-6 pt-4 border-t border-white/10 text-center space-y-2">
-          <p className="text-[11px] text-[#8e918f] leading-relaxed">
+          <p className="text-[11px] text-zinc-400 leading-relaxed">
             By signing in or creating an account, you agree to our{' '}
             <button
               type="button"

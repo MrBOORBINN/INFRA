@@ -62,10 +62,13 @@ import {
   UserSettings
 } from './types';
 import { 
+  getMemoriesForUser,
   deleteMemory, 
   handleCorrectionIfPresent, 
-  runBackgroundMemoryExtraction 
+  runBackgroundMemoryExtraction,
+  confirmAndSaveExplicitMemory
 } from './services/memoryService';
+import { detectExplicitMemoryTrigger } from './services/memoryEngine';
 import Header from './components/Header';
 import Sidebar from './components/Sidebar';
 import InputBar from './components/InputBar';
@@ -85,7 +88,7 @@ import { NotebookModal } from './components/NotebookModal';
 import { HighlightFloatingMenu } from './components/HighlightFloatingMenu';
 import { CodePreviewModal } from './components/CodePreviewModal';
 import CloudConsole from './components/CloudConsole';
-import { SettingsView } from './components/settings/SettingsView';
+import { SettingsView, SettingsPageId } from './components/settings/SettingsView';
 import { ChatMessageItem } from './components/chat/ChatMessageItem';
 import { BotLauncherView, BotsDirectoryModal } from './components/chat/BotLauncherView';
 import { UploadQueueBar } from './components/chat/UploadQueueBar';
@@ -391,6 +394,12 @@ export function App() {
 
   // Modals
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+  const [settingsInitialPage, setSettingsInitialPage] = useState<SettingsPageId>('menu');
+  const activeVoiceAudioRef = useRef<HTMLAudioElement | null>(null);
+  const openSettingsAt = useCallback((page: SettingsPageId) => {
+    setSettingsInitialPage(page);
+    setIsProfileModalOpen(true);
+  }, []);
   const [isBackgroundModalOpen, setIsBackgroundModalOpen] = useState(false);
   const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
   const [isCloudConsoleOpen, setIsCloudConsoleOpen] = useState(false);
@@ -518,14 +527,11 @@ export function App() {
       return;
     }
     try {
-      const idToken =
-        (await auth.currentUser?.getIdToken().catch(() => null)) ||
-        (user?.getIdToken ? await user.getIdToken().catch(() => null) : null);
-      if (!idToken) return;
-      const headers: Record<string, string> = {
-        'Authorization': `Bearer ${idToken}`,
-      };
-      const res = await fetch(getApiUrl('/api/credits'), { headers });
+      const { authFetch } = await import('./lib/authFetch');
+      const res = await authFetch('/api/credits', {
+        fallbackUser: user,
+        skipIfUnauthenticated: true,
+      });
       if (res.ok) {
         const data = await res.json();
         if (typeof data.credits === 'number') {
@@ -718,7 +724,7 @@ export function App() {
             try {
               const idToken = await currentUser.getIdToken().catch(() => null);
               if (idToken) {
-                const policyData = await fetchAccountSessionPolicy(idToken);
+                let policyData = await fetchAccountSessionPolicy(idToken);
                 if (policyData.status === 'blocked') {
                   console.warn('[Auth] Session blocked by server age eligibility policy.');
                   await signOut(auth).catch(() => {});
@@ -753,6 +759,18 @@ export function App() {
           setIsAuthChecking(false);
 
           if (effectiveUser) {
+            const usesPasswordProvider = Boolean(effectiveUser.providerData?.some((p: any) => p.providerId === 'password'));
+            if (!usesPasswordProvider || effectiveUser.emailVerified) {
+              try {
+                const notifSessionKey = `infra_signin_notified_${effectiveUser.uid}`;
+                if (!sessionStorage.getItem(notifSessionKey)) {
+                  sessionStorage.setItem(notifSessionKey, '1');
+                  void NotificationService.emitServerNotification('new_signin', 'Signed in to INFRA.', `signin_${effectiveUser.uid}`);
+                }
+              } catch {}
+              void NotificationService.fetchServerNotifications();
+            }
+
             initializePersonalAssistant(effectiveUser)
               .then((asst) => { if (mounted) setPersonalAssistant(asst); })
               .catch((err) => console.warn('[PAIP] Auto-initialization warning:', err));
@@ -776,6 +794,7 @@ export function App() {
               })
               .catch((err) => console.warn('[Settings] Firestore sync warning:', err));
           } else {
+            NotificationService.resetLocalFeed();
             setPersonalAssistant(null);
             setUserKnowledge([]);
             setSessionPolicyMode('standard');
@@ -1056,13 +1075,47 @@ export function App() {
     }
   }, [displayMessages.length, lastMsgContentLen, isUserScrolledUp, isLoading]);
 
-  // Speech synthesis
-  const playVoiceResponse = (text: string) => {
+  // Speech synthesis (uses active server Gemini/OpenAI voice provider with clean browser fallback)
+  const playVoiceResponse = async (text: string) => {
+    const cleanText = text.replace(/[*#`_\[\]]/g, '').trim().slice(0, 1200);
+    if (!cleanText) return;
+
+    if (activeVoiceAudioRef.current) {
+      try {
+        activeVoiceAudioRef.current.pause();
+      } catch {}
+      activeVoiceAudioRef.current = null;
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
-      const cleanText = text.replace(/[*#`_\[\]]/g, '').slice(0, 400);
-      const utterance = new SpeechSynthesisUtterance(cleanText);
-      utterance.rate = 1.0;
+    }
+
+    try {
+      const { authFetch } = await import('./lib/authFetch');
+      const res = await authFetch('/api/voice/synthesize', {
+        method: 'POST',
+        json: true,
+        skipIfUnauthenticated: true,
+        body: JSON.stringify({
+          voiceId: settings.voice?.voiceName,
+          text: cleanText,
+          speed: settings.voice?.speechRate ?? 1.0,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.audioBase64 && data?.mimeType) {
+          const audio = new Audio(`data:${data.mimeType};base64,${data.audioBase64}`);
+          activeVoiceAudioRef.current = audio;
+          await audio.play();
+          return;
+        }
+      }
+    } catch {}
+
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      const utterance = new SpeechSynthesisUtterance(cleanText.slice(0, 400));
+      utterance.rate = settings.voice?.speechRate ?? 1.0;
       utterance.pitch = 1.0;
       window.speechSynthesis.speak(utterance);
     }
@@ -1248,6 +1301,55 @@ export function App() {
       });
     }
 
+    // Explicit memory persistence triggers ("save this", "remember this", etc.)
+    const explicitMemTrigger = detectExplicitMemoryTrigger(trimmedText);
+    if (explicitMemTrigger.kind !== 'none' && attachments.length === 0) {
+      const userTs = Date.now();
+      const memUserMsg: Message = {
+        id: `user-${userTs}-${Math.random().toString(36).substr(2, 6)}`,
+        role: 'user',
+        content: trimmedText,
+        timestamp: userTs,
+      };
+      setInput('');
+      setMessages(prev => sortMessagesChronologically([...prev, memUserMsg]));
+      if (isRegisteredFirebaseUser(user) && sessionId) {
+        void persistMessageDoc(sessionId, memUserMsg.id, memUserMsg);
+        void persistSessionDoc(sessionId, { userId: user.uid }, true);
+      }
+
+      let memReplyText = '';
+      try {
+        if (explicitMemTrigger.kind === 'sensitive') {
+          memReplyText = 'For your security, passwords, API keys, and payment secrets are never saved to memory.';
+        } else if (explicitMemTrigger.kind === 'ambiguous') {
+          memReplyText = 'What specific detail or preference would you like me to save to your memory?';
+        } else {
+          const { getFreshIdToken } = await import('./lib/authFetch');
+          const idToken = await getFreshIdToken({ fallbackUser: user });
+          const saveRes = await confirmAndSaveExplicitMemory(explicitMemTrigger.fact, memories, idToken || undefined);
+          memReplyText = saveRes.message;
+          if (saveRes.saved && isRegisteredFirebaseUser(user)) {
+            void getMemoriesForUser(user.uid).then((m) => setMemories(m));
+          }
+        }
+      } finally {
+        isSendingRef.current = false;
+      }
+
+      const memAssistantMsg: Message = {
+        id: `assistant-${userTs + 50}-${Math.random().toString(36).substr(2, 6)}`,
+        role: 'assistant',
+        content: memReplyText,
+        timestamp: userTs + 50,
+      };
+      setMessages(prev => sortMessagesChronologically([...prev, memAssistantMsg]));
+      if (isRegisteredFirebaseUser(user) && sessionId) {
+        void persistMessageDoc(sessionId, memAssistantMsg.id, memAssistantMsg);
+      }
+      return;
+    }
+
     const userTimestamp = Date.now();
     const userMessage: Message = {
       id: `user-${userTimestamp}-${Math.random().toString(36).substr(2, 6)}`,
@@ -1358,9 +1460,8 @@ export function App() {
         console.warn("User correction processing:", err);
       });
     }
-    const idToken =
-      (await auth.currentUser?.getIdToken().catch(() => undefined)) ||
-      (user?.getIdToken ? await user.getIdToken().catch(() => undefined) : undefined);
+    const { getFreshIdToken } = await import('./lib/authFetch');
+    const idToken = (await getFreshIdToken({ fallbackUser: user })) || undefined;
 
     try {
       let fullContent = '';
@@ -1680,7 +1781,10 @@ export function App() {
       }
 
       if (!wasAborted && !isEmptyStreamError && isVoiceEnabled && fullContent) {
-        playVoiceResponse(fullContent);
+        void playVoiceResponse(fullContent);
+      }
+      if (!wasAborted && !isEmptyStreamError) {
+        void NotificationService.fetchServerNotifications();
       }
     } catch (error: any) {
       if (error?.name === 'AbortError' || controller.signal.aborted) {
@@ -1868,21 +1972,18 @@ export function App() {
       const entryFile = extMap[language.toLowerCase()] || 'snippet.txt';
       const projectName = currentSessionId ? `infra-export-${String(currentSessionId).slice(-6)}` : 'infra-project';
 
-      const idToken =
-        (await auth.currentUser?.getIdToken().catch(() => null)) ||
-        (user?.getIdToken ? await user.getIdToken().catch(() => null) : null);
+      const { authFetch, getFreshIdToken } = await import('./lib/authFetch');
+      const idToken = await getFreshIdToken({ fallbackUser: user });
       if (!idToken) {
         showToast('Sign in required to export ZIP archives.', 'error');
         return;
       }
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${idToken}`,
-      };
 
-      const res = await fetch(getApiUrl('/api/export/zip'), {
+      const res = await authFetch('/api/export/zip', {
         method: 'POST',
-        headers,
+        json: true,
+        fallbackUser: user,
+        skipIfUnauthenticated: true,
         body: JSON.stringify({
           projectName,
           files: [
@@ -2152,7 +2253,7 @@ export function App() {
         onSwitchSession={handleSwitchSession}
         onNewChat={handleNewChat}
         onDeleteSession={handleDeleteSession}
-        onOpenProfile={() => setIsProfileModalOpen(true)}
+        onOpenProfile={() => openSettingsAt('account')}
         onOpenBackground={() => setIsBackgroundModalOpen(true)}
         onOpenHelp={() => setIsHelpModalOpen(true)}
         onOpenNotebook={() => setIsNotebookOpen(true)}
@@ -2176,7 +2277,8 @@ export function App() {
           isSummarizing={isSummarizing}
           messages={messages}
           currentSessionTitle={currentSessionTitle}
-          setIsProfileModalOpen={setIsProfileModalOpen}
+          setIsProfileModalOpen={(open) => open ? openSettingsAt('menu') : setIsProfileModalOpen(false)}
+          onOpenNotifications={() => openSettingsAt('notifications')}
           profileData={profileData}
           onOpenNotebook={() => setIsNotebookOpen(true)}
           notebookCount={notebookSnippets.length}
@@ -2425,6 +2527,7 @@ export function App() {
       <SettingsView 
         isOpen={isProfileModalOpen}
         onClose={() => setIsProfileModalOpen(false)}
+        initialPage={settingsInitialPage}
         user={user}
         profileData={profileData}
         setProfileData={setProfileData}
@@ -2450,6 +2553,7 @@ export function App() {
           navigateLegal(page);
         }}
         onSignOut={async () => {
+          NotificationService.resetLocalFeed();
           setUser(null);
           clearWorkspaceTokens();
           await signOut(auth).catch(() => {});

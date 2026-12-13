@@ -1,5 +1,4 @@
-import { auth } from '../firebase';
-import { getApiUrl } from '../lib/apiBase';
+import { authFetch } from '../lib/authFetch';
 import {
   AiConnectionInfo,
   ProviderId,
@@ -21,17 +20,8 @@ const DEFAULT_ROUTING: TaskRoutingPrefs = {
   fallbackEnabled: true,
 };
 
-async function getAuthHeaders(json = true): Promise<Record<string, string>> {
-  const token = await auth.currentUser?.getIdToken().catch(() => undefined);
-  const headers: Record<string, string> = {};
-  if (json) headers['Content-Type'] = 'application/json';
-  if (token) headers['Authorization'] = `Bearer ${token}`;
-  return headers;
-}
-
 export async function getAiConnections(): Promise<AiConnectionsOverview> {
-  const headers = await getAuthHeaders(false);
-  const res = await fetch(getApiUrl('/api/ai-connections'), { headers });
+  const res = await authFetch('/api/ai-connections', { skipIfUnauthenticated: true });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || `Failed to load AI connections (${res.status})`);
@@ -53,7 +43,6 @@ export async function updateAiConnection(
     modelOverride?: string;
   }
 ): Promise<AiConnectionsOverview> {
-  const headers = await getAuthHeaders(true);
   // Security guardrail: Gemini uses server-side environment credentials only.
   const payload: Record<string, unknown> = {
     provider,
@@ -65,9 +54,10 @@ export async function updateAiConnection(
   if (provider !== 'gemini' && updates.apiKey !== undefined) {
     payload.apiKey = updates.apiKey;
   }
-  const res = await fetch(getApiUrl('/api/ai-connections'), {
+  const res = await authFetch('/api/ai-connections', {
     method: 'POST',
-    headers,
+    json: true,
+    skipIfUnauthenticated: true,
     body: JSON.stringify(payload),
   });
   const data = await res.json().catch(() => ({}));
@@ -87,10 +77,10 @@ export async function verifyAiConnection(provider: ProviderId): Promise<{
   message: string;
   snapshot?: AiConnectionsOverview;
 }> {
-  const headers = await getAuthHeaders(true);
-  const res = await fetch(getApiUrl('/api/ai-connections/verify'), {
+  const res = await authFetch('/api/ai-connections/verify', {
     method: 'POST',
-    headers,
+    json: true,
+    skipIfUnauthenticated: true,
     body: JSON.stringify({ provider }),
   });
   const data = await res.json().catch(() => ({}));
@@ -113,10 +103,10 @@ export async function verifyAiConnection(provider: ProviderId): Promise<{
 }
 
 export async function updateTaskRouting(routing: Partial<TaskRoutingPrefs>): Promise<AiConnectionsOverview> {
-  const headers = await getAuthHeaders(true);
-  const res = await fetch(getApiUrl('/api/ai-connections/routing'), {
+  const res = await authFetch('/api/ai-connections/routing', {
     method: 'POST',
-    headers,
+    json: true,
+    skipIfUnauthenticated: true,
     body: JSON.stringify(routing),
   });
   const data = await res.json().catch(() => ({}));

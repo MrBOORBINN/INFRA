@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Archive, Download, ShieldCheck, FileCode2 } from 'lucide-react';
 import { ZipExportMetadata } from '../../types';
-import { auth } from '../../firebase';
+import { authFetch } from '../../lib/authFetch';
 
 interface ZipExportCardProps {
   metadata: ZipExportMetadata;
@@ -21,12 +21,7 @@ export const ZipExportCard: React.FC<ZipExportCardProps> = ({ metadata, download
     if (downloading || !downloadUrl) return;
     setDownloading(true);
     try {
-      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-      const headers: Record<string, string> = {};
-      if (idToken) {
-        headers['Authorization'] = `Bearer ${idToken}`;
-      }
-      const res = await fetch(downloadUrl, { headers });
+      const res = await authFetch(downloadUrl, { skipIfUnauthenticated: true });
       if (!res.ok) {
         throw new Error(`Export download failed (${res.status})`);
       }

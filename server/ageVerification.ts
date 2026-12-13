@@ -44,7 +44,9 @@ function saveAgePolicies() {
     for (const [uid, record] of agePolicyCache.entries()) {
       out[uid] = record;
     }
-    fs.writeFileSync(AGE_TIERS_FILE, JSON.stringify(out, null, 2), 'utf-8');
+    const tmp = `${AGE_TIERS_FILE}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(out, null, 2), 'utf-8');
+    fs.renameSync(tmp, AGE_TIERS_FILE);
   } catch (err) {
     console.warn('[AgeVerification] Failed saving age policy cache:', err);
   }
@@ -97,6 +99,53 @@ export function calculateExactUtcAge(dobString: string): { valid: boolean; age?:
   };
 }
 
+export function lockTeenPresetForUser(uid: string): {
+  allowed: boolean;
+  ageTier: AgeTier;
+  strictTeenMode: boolean;
+  blockedUnder13: boolean;
+  message: string;
+  record: AgePolicyRecord;
+} {
+  const safeUid = (uid || 'guest').trim();
+  const existing = agePolicyCache.get(safeUid);
+  const nowIso = new Date().toISOString();
+
+  if (existing?.blockedUnder13 || existing?.ageTier === 'under_13_blocked') {
+    return {
+      allowed: false,
+      ageTier: 'under_13_blocked',
+      strictTeenMode: true,
+      blockedUnder13: true,
+      message: 'INFRA accounts and AI access are unavailable for users under 13 years old.',
+      record: existing,
+    };
+  }
+
+  const record: AgePolicyRecord = {
+    uid: safeUid,
+    ageTier: 'teen_13_17',
+    birthYearMonth: existing?.birthYearMonth,
+    strictTeenMode: true,
+    blockedUnder13: false,
+    guardianNotificationsEnabled: existing?.guardianNotificationsEnabled ?? false,
+    guardianEmail: existing?.guardianEmail,
+    verifiedAt: existing?.verifiedAt || nowIso,
+    updatedAt: nowIso,
+  };
+  agePolicyCache.set(safeUid, record);
+  saveAgePolicies();
+
+  return {
+    allowed: true,
+    ageTier: 'teen_13_17',
+    strictTeenMode: true,
+    blockedUnder13: false,
+    message: 'Teen Safety Mode (17 or under) is now permanently enabled for this account.',
+    record,
+  };
+}
+
 export function verifyUserDob(uid: string, dob: string, guardianEmail?: string): {
   allowed: boolean;
   ageTier: AgeTier;
@@ -106,13 +155,27 @@ export function verifyUserDob(uid: string, dob: string, guardianEmail?: string):
   record?: AgePolicyRecord;
 } {
   const safeUid = (uid || 'guest').trim();
+  const existing = agePolicyCache.get(safeUid);
+
+  // Enforce non-downgrade: blocked under-13 stays blocked
+  if (existing?.blockedUnder13 || existing?.ageTier === 'under_13_blocked') {
+    return {
+      allowed: false,
+      ageTier: 'under_13_blocked',
+      strictTeenMode: true,
+      blockedUnder13: true,
+      message: 'INFRA accounts and AI access are unavailable for users under 13 years old.',
+      record: existing,
+    };
+  }
+
   const parsed = calculateExactUtcAge(dob);
   if (!parsed.valid || parsed.age === undefined) {
     return {
       allowed: false,
-      ageTier: 'unverified',
-      strictTeenMode: false,
-      blockedUnder13: false,
+      ageTier: existing?.ageTier || 'unverified',
+      strictTeenMode: existing?.strictTeenMode || false,
+      blockedUnder13: existing?.blockedUnder13 || false,
       message: parsed.error || 'Invalid date of birth.'
     };
   }
@@ -141,9 +204,19 @@ export function verifyUserDob(uid: string, dob: string, guardianEmail?: string):
   }
 
   const isTeen = parsed.age >= 13 && parsed.age <= 17;
-  const tier: AgeTier = isTeen ? 'teen_13_17' : 'adult_18_plus';
-  const existing = agePolicyCache.get(safeUid);
+  // Permanent Teen Safety Mode cannot be relaxed back to adult via repeated form submission once locked
+  if (existing?.strictTeenMode && !isTeen) {
+    return {
+      allowed: true,
+      ageTier: 'teen_13_17',
+      strictTeenMode: true,
+      blockedUnder13: false,
+      message: 'Teen Safety Mode is permanently locked on this account.',
+      record: existing,
+    };
+  }
 
+  const tier: AgeTier = isTeen ? 'teen_13_17' : 'adult_18_plus';
   const record: AgePolicyRecord = {
     uid: safeUid,
     ageTier: tier,

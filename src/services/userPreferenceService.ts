@@ -34,11 +34,8 @@ export class UserPreferenceService {
 
   public async loadPreferences(): Promise<UserPreferenceProfile> {
     try {
-      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-      const headers: Record<string, string> = {};
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-      const res = await fetch(getApiUrl('/api/user/preferences'), { headers });
+      const { authFetch } = await import('../lib/authFetch');
+      const res = await authFetch('/api/user/preferences', { skipIfUnauthenticated: true });
       if (res.ok) {
         const data = await res.json();
         if (data.preferences) {
@@ -63,13 +60,11 @@ export class UserPreferenceService {
       };
       this.notify();
 
-      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-      const res = await fetch(getApiUrl('/api/user/preferences'), {
+      const { authFetch } = await import('../lib/authFetch');
+      const res = await authFetch('/api/user/preferences', {
         method: 'POST',
-        headers,
+        json: true,
+        skipIfUnauthenticated: true,
         body: JSON.stringify({ preferences: this.currentPreferences })
       });
 
@@ -85,11 +80,8 @@ export class UserPreferenceService {
       this.currentPreferences = { ...DEFAULT_USER_PREFERENCES, updatedAt: new Date().toISOString() };
       this.notify();
 
-      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-      const headers: Record<string, string> = {};
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-      const res = await fetch(getApiUrl('/api/user/preferences'), { method: 'DELETE', headers });
+      const { authFetch } = await import('../lib/authFetch');
+      const res = await authFetch('/api/user/preferences', { method: 'DELETE', skipIfUnauthenticated: true });
       return res.ok;
     } catch (err) {
       console.warn("[UserPreferenceService] Error resetting preferences:", err);

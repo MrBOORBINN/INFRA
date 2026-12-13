@@ -31,6 +31,7 @@ import {
 import { auth, db, handleFirestoreError, OperationType, storage } from '../firebase';
 import { getApiUrl } from '../lib/apiBase';
 import { UploadItem } from '../types';
+import { NotificationService } from './notificationService';
 import {
   CloudActivityRecord,
   IDB_STORES,
@@ -106,9 +107,14 @@ export interface CloudTelemetrySnapshot {
   lastBackupAtMs: number | null;
 }
 
-export const MALIK_CLOUD_QUOTA_BYTES = 350_000_000;
+export const BYTES_PER_MB = 1_000_000;
+export const MALIK_CLOUD_QUOTA_BYTES = 350 * BYTES_PER_MB;
 const MAX_CONCURRENT_UPLOADS = 2;
 const MAX_UPLOAD_RETRIES = 3;
+
+export function formatSiMb(bytes: number): string {
+  return (Math.max(0, Number(bytes) || 0) / BYTES_PER_MB).toFixed(2);
+}
 
 export interface CloudQuotaStatusDto {
   uid: string;
@@ -213,14 +219,9 @@ class InfCloudService {
   }
 
   private async getAuthHeaders(): Promise<Record<string, string> | null> {
-    if (!this.hasRegisteredAccount() || !auth.currentUser) return null;
     try {
-      const idToken = await auth.currentUser.getIdToken();
-      if (!idToken) return null;
-      return {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${idToken}`,
-      };
+      const { buildAuthHeaders } = await import('../lib/authFetch');
+      return await buildAuthHeaders({ json: true });
     } catch {
       return null;
     }
@@ -259,6 +260,43 @@ class InfCloudService {
       percentUsed: Number(Math.min(100, (usedBytes / MALIK_CLOUD_QUOTA_BYTES) * 100).toFixed(2)),
       fileCount: files.length,
     };
+  }
+
+  public async reconcileServerQuota(filesOverride?: CloudFileDoc[]): Promise<CloudQuotaStatusDto | null> {
+    const headers = await this.getAuthHeaders();
+    if (!headers || !this.isOnline) return null;
+    try {
+      const files = filesOverride || (await this.listUserFiles());
+      const res = await fetch(getApiUrl('/api/cloud/reconcile'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          activeFiles: files.map((f) => ({
+            id: f.id,
+            size: f.size,
+            sha256: f.sha256,
+            storagePath: f.storagePath,
+            name: f.name,
+            mimeType: f.mimeType,
+          })),
+        }),
+      });
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => ({}));
+      const q = data?.quota;
+      if (!q) return null;
+      return {
+        uid: q.uid || this.getCurrentUid(),
+        quotaBytes: Number(q.quotaBytes) || MALIK_CLOUD_QUOTA_BYTES,
+        usedBytes: Number(q.usedBytes) || 0,
+        reservedBytes: Number(q.reservedBytes) || 0,
+        availableBytes: Math.max(0, Number(q.availableBytes) ?? MALIK_CLOUD_QUOTA_BYTES),
+        percentUsed: Math.min(100, Number(q.percentUsed) || 0),
+        fileCount: Number(q.fileCount) || 0,
+      };
+    } catch {
+      return null;
+    }
   }
 
   private async releaseServerQuota(payload: { reservationId?: string; fileId?: string }): Promise<void> {
@@ -425,38 +463,43 @@ class InfCloudService {
     file: File,
     options?: { sessionId?: string; folderId?: string; forceNewVersion?: boolean }
   ): Promise<PersistentUploadRecord> {
+    if (!this.hasRegisteredAccount()) {
+      const msg = 'Sign in with a verified account required to store files in Private Cloud.';
+      await this.recordLog('error', 'upload', msg, file.name);
+      throw new Error(msg);
+    }
+
     const uid = this.getCurrentUid();
     const id = makeRecordId('upl');
     const now = Date.now();
     const sha256 = await computeSha256Hex(file);
     const mimeType = file.type || 'application/octet-stream';
 
-    // Server-authoritative 350 MB quota reservation for signed-in non-guest users BEFORE persisting or transferring
+    // Server-authoritative 350 MB quota reservation for signed-in users BEFORE persisting or transferring
     let reservationId: string | undefined;
-    if (this.hasRegisteredAccount()) {
-      if (file.size > MALIK_CLOUD_QUOTA_BYTES) {
-        const msg = `File "${file.name}" exceeds the 350 MB Private Cloud storage quota.`;
-        await this.recordLog('error', 'upload', msg, file.name);
-        throw new Error(msg);
-      }
+    if (file.size > MALIK_CLOUD_QUOTA_BYTES) {
+      const msg = `File "${file.name}" exceeds the 350 MB Private Cloud storage quota.`;
+      await this.recordLog('error', 'upload', msg, file.name);
+      throw new Error(msg);
+    }
 
-      if (this.isOnline) {
-        const headers = await this.getAuthHeaders();
-        if (headers) {
-          const reserveRes = await fetch(getApiUrl('/api/cloud/reserve'), {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ fileId: id, bytes: file.size, name: file.name }),
-          });
-          if (!reserveRes.ok) {
-            const errBody = await reserveRes.json().catch(() => ({}));
-            const errMsg = errBody?.error || 'Private Cloud 350 MB storage quota exceeded.';
-            await this.recordLog('error', 'upload', errMsg, file.name);
-            throw new Error(errMsg);
-          }
-          const reserveData = await reserveRes.json().catch(() => ({}));
-          reservationId = reserveData.reservationId;
+    if (this.isOnline) {
+      const headers = await this.getAuthHeaders();
+      if (headers) {
+        const reserveRes = await fetch(getApiUrl('/api/cloud/reserve'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ fileId: id, bytes: file.size, name: file.name }),
+        });
+        if (!reserveRes.ok) {
+          const errBody = await reserveRes.json().catch(() => ({}));
+          const errMsg = errBody?.error || 'Private Cloud 350 MB storage quota exceeded.';
+          await this.recordLog('error', 'upload', errMsg, file.name);
+          void NotificationService.fetchServerNotifications();
+          throw new Error(errMsg);
         }
+        const reserveData = await reserveRes.json().catch(() => ({}));
+        reservationId = reserveData.reservationId;
       }
     }
 
@@ -540,12 +583,6 @@ class InfCloudService {
 
     this.uploadRecords.set(id, record);
     await idbPut(IDB_STORES.UPLOAD_QUEUE, record).catch(() => {});
-
-    if (!this.hasRegisteredAccount()) {
-      await this.recordLog('success', 'offline', `Cached "${file.name}" locally in IndexedDB (guest mode)`, file.name);
-      this.notifyListeners();
-      return record;
-    }
 
     if (!this.isOnline) {
       await this.requestBackgroundSyncBestEffort();
@@ -675,6 +712,7 @@ class InfCloudService {
             current.reservationId = undefined;
           }
           await this.recordLog('error', 'upload', `Upload failed (${current.name}): ${mapped.message}`, current.name);
+          void NotificationService.emitServerNotification('upload_failed', `Upload failed for ${current.name}.`, `fail_${current.id}`);
           this.processUploadConcurrencyQueue();
         }
         this.notifyListeners();
@@ -755,6 +793,7 @@ class InfCloudService {
               : `Uploaded "${current.name}" but remote size (${remoteMeta.size}) differed from local (${current.size})`,
             current.name
           );
+          void NotificationService.fetchServerNotifications();
         } catch (metaErr: any) {
           await this.recordLog('warn', 'upload', `File uploaded, metadata sync warning: ${metaErr?.message || metaErr}`, current.name);
         }
@@ -1045,7 +1084,7 @@ class InfCloudService {
     await this.recordLog(
       'success',
       'backup',
-      `Backup (${backupType}) manifest verified: ${record.fileCount} files, ${(totalBytes / (1024 * 1024)).toFixed(2)} MB`
+      `Backup (${backupType}) manifest verified: ${record.fileCount} files, ${formatSiMb(totalBytes)} MB`
     );
     this.notifyListeners();
     return record;
@@ -1167,7 +1206,7 @@ class InfCloudService {
     }
 
     await this.releaseServerQuota({ fileId: file.id });
-    await this.recordLog('info', 'security', `Deleted "${file.name}" and reclaimed ${(file.size / (1024 * 1024)).toFixed(2)} MB quota`, file.name);
+    await this.recordLog('info', 'security', `Deleted "${file.name}" and reclaimed ${formatSiMb(file.size)} MB quota`, file.name);
     this.notifyListeners();
   }
 

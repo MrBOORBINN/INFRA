@@ -39,18 +39,32 @@ import {
   Upload,
   FolderOpen,
   LayoutGrid,
-  CheckCircle2
+  CheckCircle2,
+  Plus,
+  Eye,
+  Mail,
+  Smartphone,
+  CheckCheck,
+  Loader2,
+  FileArchive,
+  FileCode
 } from 'lucide-react';
+import { jsPDF } from 'jspdf';
+import JSZip from 'jszip';
 import {
   UserSettings,
   Memory,
   UserProfileData,
   Session,
   UserUsageSummary,
-  UsageLedgerEntry
+  UsageLedgerEntry,
+  AccountAgePolicy,
+  NotificationFeedItem,
+  NotificationCategory,
+  VoiceCatalogOption
 } from '../../types';
 import { cn } from '../../lib/utils';
-import { sanitizeImageSrc } from '../../utils/safeUrl';
+import { sanitizeImageSrc, sanitizeExternalHref } from '../../utils/safeUrl';
 import { getLocalSettings, updateRemoteSettingsCategory } from '../../services/settingsService';
 import { INFRA_MODEL_CATALOG } from '../../services/infBrainService';
 import { inspectGitHubRepository } from '../../services/pluginService';
@@ -64,10 +78,20 @@ import {
   queryIntegrationPlugin,
   IntegrationPublicView
 } from '../../services/integrationsService';
-import { auth, db } from '../../firebase';
-import { deleteUser, sendPasswordResetEmail, sendEmailVerification } from 'firebase/auth';
+import { auth, db, googleProvider } from '../../firebase';
+import {
+  deleteUser,
+  sendPasswordResetEmail,
+  sendEmailVerification,
+  EmailAuthProvider,
+  linkWithCredential,
+  linkWithPopup,
+  linkWithPhoneNumber,
+  RecaptchaVerifier,
+  ConfirmationResult
+} from 'firebase/auth';
 import { doc, deleteDoc } from 'firebase/firestore';
-import { infCloudService, CloudFileDoc, MALIK_CLOUD_QUOTA_BYTES } from '../../services/infCloudService';
+import { infCloudService, CloudFileDoc, MALIK_CLOUD_QUOTA_BYTES, formatSiMb } from '../../services/infCloudService';
 import { LegalDocType } from '../LegalPages';
 import { PluginsDirectoryPanel } from '../plugins/PluginsDirectoryPanel';
 import { InfraIcon, InfraIconName } from '../icons/InfraIconSystem';
@@ -76,6 +100,7 @@ import { getApiUrl } from '../../lib/apiBase';
 export type SettingsPageId = 
   | 'menu'
   | 'account'
+  | 'age'
   | 'workspace'
   | 'premium'
   | 'personalization'
@@ -236,6 +261,74 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [isInstallingRepo, setIsInstallingRepo] = useState<boolean>(false);
   const [repoInstallLogs, setRepoInstallLogs] = useState<string[]>([]);
 
+  // Age verification state (server-authoritative minimized tier)
+  const [agePolicy, setAgePolicy] = useState<AccountAgePolicy | null>(null);
+  const [ageLoading, setAgeLoading] = useState(false);
+  const [birthdateDraft, setBirthdateDraft] = useState('');
+  const [guardianEmailDraft, setGuardianEmailDraft] = useState('');
+  const [ageStatusMsg, setAgeStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [isSubmittingAge, setIsSubmittingAge] = useState(false);
+
+  // Real Firebase account provider linking state
+  const [isLinkAccountOpen, setIsLinkAccountOpen] = useState(false);
+  const [linkMode, setLinkMode] = useState<'google' | 'email' | 'phone'>('google');
+  const [linkEmail, setLinkEmail] = useState('');
+  const [linkPassword, setLinkPassword] = useState('');
+  const [linkCountryCode, setLinkCountryCode] = useState('+91');
+  const [linkPhoneDigits, setLinkPhoneDigits] = useState('');
+  const [linkOtpCode, setLinkOtpCode] = useState('');
+  const [linkConfirmResult, setLinkConfirmResult] = useState<ConfirmationResult | null>(null);
+  const [linkBusy, setLinkBusy] = useState(false);
+  const [linkMessage, setLinkMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const linkRecaptchaRef = useRef<RecaptchaVerifier | null>(null);
+
+  // Voice catalog & preview playback state
+  const [voiceCatalog, setVoiceCatalog] = useState<VoiceCatalogOption[]>([]);
+  const [voiceProviders, setVoiceProviders] = useState<{ geminiConfigured: boolean; openaiConfigured: boolean }>({
+    geminiConfigured: false,
+    openaiConfigured: false,
+  });
+  const [voiceCatalogLoading, setVoiceCatalogLoading] = useState(false);
+  const [isTestingVoice, setIsTestingVoice] = useState(false);
+  const [voiceTestError, setVoiceTestError] = useState<string | null>(null);
+  const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Persistent notification feed state
+  const [notificationFeed, setNotificationFeed] = useState<NotificationFeedItem[]>([]);
+  const [notifCategoryFilter, setNotifCategoryFilter] = useState<'all' | NotificationCategory>('all');
+
+  // Storage management & preview state
+  const [storageSearch, setStorageSearch] = useState('');
+  const [selectedCloudIds, setSelectedCloudIds] = useState<Set<string>>(new Set());
+  const [isReconcilingStorage, setIsReconcilingStorage] = useState(false);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+  const [previewCloudFile, setPreviewCloudFile] = useState<CloudFileDoc | null>(null);
+  const [previewCloudText, setPreviewCloudText] = useState<string | null>(null);
+  const [previewCloudLoading, setPreviewCloudLoading] = useState(false);
+
+  // Personal workspace drafts & export history (UID-scoped)
+  type WorkspaceTabId = 'drafts' | 'files' | 'recent' | 'exports';
+  interface PersonalWorkspaceDraft {
+    id: string;
+    title: string;
+    folder: string;
+    language: string;
+    content: string;
+    updatedAt: string;
+  }
+  interface PersonalWorkspaceExportItem {
+    id: string;
+    title: string;
+    format: 'txt' | 'md' | 'pdf' | 'code' | 'zip';
+    createdAt: string;
+    sizeBytes: number;
+  }
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTabId>('drafts');
+  const [workspaceDrafts, setWorkspaceDrafts] = useState<PersonalWorkspaceDraft[]>([]);
+  const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
+  const [workspaceExports, setWorkspaceExports] = useState<PersonalWorkspaceExportItem[]>([]);
+  const [exportingFormat, setExportingFormat] = useState<string | null>(null);
+
   const loadIntegrationsState = React.useCallback(async (force = false) => {
     const now = Date.now();
     if (!force && integrationsList.length > 0 && now - lastIntegrationsFetchRef.current < 10_000) {
@@ -271,6 +364,98 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   }, [isOpen, activePage, loadIntegrationsState]);
 
+  // Load server age policy when visiting Account or Age page
+  useEffect(() => {
+    if (!isOpen || (activePage !== 'account' && activePage !== 'age')) return;
+    let mounted = true;
+    setAgeLoading(true);
+    (async () => {
+      try {
+        const { authFetch } = await import('../../lib/authFetch');
+        const res = await authFetch('/api/account/age', { skipIfUnauthenticated: true });
+        if (res.ok && mounted) {
+          const data = await res.json();
+          const nextPolicy = data.policy || (data.ageTier ? data : null);
+          if (nextPolicy) setAgePolicy(nextPolicy);
+        }
+      } catch {
+      } finally {
+        if (mounted) setAgeLoading(false);
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, [isOpen, activePage, user?.uid]);
+
+  // Load configured server voice catalog when visiting Voice page
+  useEffect(() => {
+    if (!isOpen || activePage !== 'voice') return;
+    let mounted = true;
+    setVoiceCatalogLoading(true);
+    setVoiceTestError(null);
+    (async () => {
+      try {
+        const { authFetch } = await import('../../lib/authFetch');
+        const res = await authFetch('/api/voice/catalog', { skipIfUnauthenticated: true });
+        if (res.ok && mounted) {
+          const data = await res.json();
+          const voicesList: VoiceCatalogOption[] = Array.isArray(data.voices) ? data.voices : [];
+          setVoiceCatalog(voicesList);
+          setVoiceProviders(data.providers || { geminiConfigured: false, openaiConfigured: false });
+          if (voicesList.length > 0 && !voicesList.some((v) => v.id === settings.voice.voiceName)) {
+            void handleUpdate('voice', { voiceName: data.defaultVoiceId || voicesList[0].id });
+          }
+        }
+      } catch {
+      } finally {
+        if (mounted) setVoiceCatalogLoading(false);
+      }
+    })();
+    return () => {
+      mounted = false;
+      if (voiceAudioRef.current) {
+        try {
+          voiceAudioRef.current.pause();
+        } catch {}
+        voiceAudioRef.current = null;
+      }
+    };
+  }, [isOpen, activePage]);
+
+  // Sync notification feed on Notifications tab
+  useEffect(() => {
+    const unsub = NotificationService.subscribeFeed((state) => {
+      setNotificationFeed(state.items);
+    });
+    if (isOpen && activePage === 'notifications') {
+      void NotificationService.fetchServerNotifications();
+    }
+    return unsub;
+  }, [isOpen, activePage]);
+
+  // Load Personal Workspace drafts & export records per UID
+  useEffect(() => {
+    if (!isOpen || activePage !== 'workspace') return;
+    void refreshCloudStorageView();
+    const uid = user?.uid || 'anon';
+    try {
+      const rawDrafts = localStorage.getItem(`infra_personal_workspace_v1_${uid}`);
+      const parsed = rawDrafts ? JSON.parse(rawDrafts) : null;
+      if (parsed && Array.isArray(parsed.drafts)) {
+        setWorkspaceDrafts(parsed.drafts);
+        if (!activeDraftId && parsed.drafts[0]?.id) setActiveDraftId(parsed.drafts[0].id);
+      } else {
+        setWorkspaceDrafts([]);
+      }
+      if (parsed && Array.isArray(parsed.exports)) {
+        setWorkspaceExports(parsed.exports);
+      } else {
+        setWorkspaceExports([]);
+      }
+    } catch {}
+  }, [isOpen, activePage, user?.uid]);
+
   // Sync browser geolocation permission when visiting Location tab
   useEffect(() => {
     if (!isOpen || activePage !== 'location') return;
@@ -294,13 +479,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   React.useEffect(() => {
     if (!isOpen) return;
     let isMounted = true;
-    const getAuthHeaders = async () => {
-      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-      const headers: Record<string, string> = {};
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      return headers;
-    };
-
     const fetchUsage = async (force = false) => {
       const now = Date.now();
       if (!force && now - lastUsageFetchRef.current < 3000) return;
@@ -308,11 +486,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       const reqPromise = (async () => {
         try {
-          const headers = await getAuthHeaders();
+          const { authFetch } = await import('../../lib/authFetch');
           const [usageRes, ledgerRes] = await Promise.all([
-            fetch(getApiUrl('/api/usage'), { headers }),
+            authFetch('/api/usage', { skipIfUnauthenticated: true }),
             activePage === 'wallet' || activePage === 'usage'
-              ? fetch(getApiUrl('/api/usage/ledger?limit=25'), { headers })
+              ? authFetch('/api/usage/ledger?limit=25', { skipIfUnauthenticated: true })
               : Promise.resolve(null),
           ]);
           if (usageRes.ok) {
@@ -341,10 +519,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
     const fetchPlatformMeta = async () => {
       try {
-        const headers = await getAuthHeaders();
+        const { authFetch } = await import('../../lib/authFetch');
         const [safetyRes, libRes] = await Promise.all([
-          fetch(getApiUrl('/api/safety/events'), { headers }),
-          fetch(getApiUrl('/api/library'), { headers })
+          authFetch('/api/safety/events', { skipIfUnauthenticated: true }),
+          authFetch('/api/library', { skipIfUnauthenticated: true })
         ]);
         if (!isMounted) return;
         if (safetyRes.ok) {
@@ -459,7 +637,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       { id: 'passwords', title: 'Passwords', desc: 'Coming Soon — encrypted credential vault', icon: Key, iconName: 'passwords', keywords: 'passwords vault credentials keys security coming soon' },
       { id: 'location', title: 'Location', desc: 'Device geolocation, city & assistant context sharing', icon: Monitor, iconName: 'location', keywords: 'location gps geolocation city region timezone weather context' },
       { id: 'workspace', title: 'Workspace Preferences', desc: 'Workspace title, autosave & default export format', icon: FolderOpen, iconName: 'hub', keywords: 'workspace autosave export format markdown json pdf' },
-      { id: 'account', title: 'Account Profile', desc: 'Display name, avatar, email, UID', icon: User, iconName: 'account', keywords: 'name profile picture avatar photo email uid' },
+      { id: 'account', title: 'Account Profile', desc: 'Display name, avatar, email, age, accounts', icon: User, iconName: 'account', keywords: 'name profile picture avatar photo email uid account' },
+      { id: 'age', title: 'Age Verification', desc: 'Teen Safety Mode & verified age tier', icon: Shield, iconName: 'security', keywords: 'age verify teen 18 birth date safety' },
       { id: 'premium', title: 'INFRA Credits & Plan', desc: 'Tokens, tier status, top-up controls', icon: Sparkles, iconName: 'credits', keywords: 'premium subscription credits tokens billing plans' },
       { id: 'general', title: 'Appearance & General', desc: 'Fast Answers, surface style, pure black theme', icon: Monitor, iconName: 'general', keywords: 'theme pure black dark fast answers sound motion keyboard' },
       { id: 'usage', title: 'Usage & Limits', desc: 'Token ledger, quota allowance, credit consumption', icon: BarChart3, iconName: 'wallet', keywords: 'usage limits stats metrics credits messages tokens' },
@@ -484,16 +663,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     );
   }, [searchQuery, searchItems]);
 
-  // Voice test
-  const handleTestVoice = (voiceName: string, rate: number) => {
-    if ('speechSynthesis' in window) {
+  // Voice test using server Gemini/OpenAI TTS endpoint
+  const handleTestVoice = async (voiceName: string, rate: number) => {
+    if (voiceAudioRef.current) {
+      try {
+        voiceAudioRef.current.pause();
+      } catch {}
+      voiceAudioRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance("Hello! I am INFRA, your ultra-fast intelligent assistant.");
-      utterance.rate = rate;
-      const voices = window.speechSynthesis.getVoices();
-      const match = voices.find(v => v.name.toLowerCase().includes(voiceName.toLowerCase()));
-      if (match) utterance.voice = match;
-      window.speechSynthesis.speak(utterance);
+    }
+
+    setVoiceTestError(null);
+    setIsTestingVoice(true);
+    try {
+      const { authFetch } = await import('../../lib/authFetch');
+      const res = await authFetch('/api/voice/synthesize', {
+        method: 'POST',
+        json: true,
+        skipIfUnauthenticated: true,
+        body: JSON.stringify({
+          voiceId: voiceName,
+          text: 'Hello! I am INFRA, your ultra-fast intelligent assistant.',
+          speed: rate,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.audioBase64) {
+        setVoiceTestError(data.error || 'Voice preview is unavailable right now.');
+        return;
+      }
+      const audio = new Audio(`data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`);
+      voiceAudioRef.current = audio;
+      await audio.play();
+    } catch (err: any) {
+      setVoiceTestError(err?.message || 'Failed to synthesize voice preview.');
+    } finally {
+      setIsTestingVoice(false);
     }
   };
 
@@ -530,10 +737,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleExportAllData = async () => {
     let serverPayload: any = null;
     try {
-      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-      const headers: Record<string, string> = {};
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      const res = await fetch(getApiUrl('/api/privacy/export'), { method: 'POST', headers });
+      const { authFetch } = await import('../../lib/authFetch');
+      const res = await authFetch('/api/privacy/export', { method: 'POST', skipIfUnauthenticated: true });
       if (res.ok) {
         const json = await res.json();
         serverPayload = json.data || null;
@@ -575,12 +780,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setIsUploadingLibrary(true);
     try {
       const content = await file.text();
-      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      const res = await fetch(getApiUrl('/api/library'), {
+      const { authFetch } = await import('../../lib/authFetch');
+      const res = await authFetch('/api/library', {
         method: 'POST',
-        headers,
+        json: true,
+        skipIfUnauthenticated: true,
         body: JSON.stringify({ name: file.name, mimeType: file.type || 'text/plain', content })
       });
       const data = await res.json();
@@ -601,10 +805,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleDeleteLibraryDoc = async (docId: string) => {
     try {
-      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-      const headers: Record<string, string> = {};
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      const res = await fetch(getApiUrl(`/api/library/${encodeURIComponent(docId)}`), { method: 'DELETE', headers });
+      const { authFetch } = await import('../../lib/authFetch');
+      const res = await authFetch(`/api/library/${encodeURIComponent(docId)}`, { method: 'DELETE', skipIfUnauthenticated: true });
       if (res.ok) {
         setLibraryDocs(prev => prev.filter(d => d.id !== docId));
         setSaveToast("Removed from Private Library");
@@ -892,6 +1094,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                     {([
                       { id: 'account', label: 'Account', iconName: 'account' },
+                      { id: 'age', label: 'Age Verification', iconName: 'security' },
                       { id: 'workspace', label: 'Workspace & Export', iconName: 'hub' },
                       { id: 'general', label: 'Appearance', iconName: 'general' },
                       { id: 'voice', label: 'Voice & Speech', iconName: 'voice' },
@@ -964,28 +1167,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           {/* Main Content Body */}
           <div className="flex-1 overflow-y-auto custom-scrollbar p-4 sm:p-6 space-y-5 bg-[#000000]">
-            {/* Mobile Quick Navigation Strip when viewing a subpage */}
+            {/* Scrollable Mobile Quick Navigation Strip */}
             {activePage !== 'menu' && (
               <div className="md:hidden flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
                 {[
+                  { id: 'account', label: 'Account' },
+                  { id: 'age', label: 'Age' },
+                  { id: 'workspace', label: 'Workspace' },
                   { id: 'plugins', label: 'Plugins' },
                   { id: 'memory', label: 'Memory' },
                   { id: 'personalization', label: 'Personality' },
                   { id: 'email', label: 'Email' },
                   { id: 'calendar', label: 'Calendar' },
-                  { id: 'contacts', label: 'Contacts' },
                   { id: 'wallet', label: 'Wallet' },
-                  { id: 'passwords', label: 'Passwords' },
                   { id: 'location', label: 'Location' },
-                  { id: 'account', label: 'Account' },
+                  { id: 'voice', label: 'Voice' },
+                  { id: 'notifications', label: 'Notifications' },
+                  { id: 'storage', label: 'Storage' },
                   { id: 'security', label: 'Security' },
-                  { id: 'general', label: 'Appearance' },
+                  { id: 'usage', label: 'Usage' },
+                  { id: 'privacy', label: 'Privacy' },
                 ].map((tab) => (
                   <button
                     key={tab.id}
                     onClick={() => setActivePage(tab.id as SettingsPageId)}
                     className={cn(
-                      'min-h-[36px] px-3 py-1.5 rounded-xl text-xs whitespace-nowrap transition-colors cursor-pointer border',
+                      'min-h-[44px] px-3.5 py-2 rounded-xl text-xs whitespace-nowrap transition-colors cursor-pointer border shrink-0',
                       activePage === tab.id
                         ? 'bg-[#1c1c20] text-white border-[#3a3a40] font-semibold'
                         : 'bg-[#141416] text-zinc-400 border-[#26262a] hover:text-white'
@@ -1276,13 +1483,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             ) : (
               /* Sub-Pages Renderer */
               <div className="space-y-6">
-              {/* ACCOUNT SUB-PAGE */}
-              {activePage === 'account' && (
-                <div className="space-y-6">
-                  <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl p-5 space-y-5">
-                    <div className="flex items-center gap-4">
+              {/* ACCOUNT / PROFILE SUB-PAGE */}
+              {activePage === 'account' && (() => {
+                const ageLabel =
+                  agePolicy?.verificationStatus === 'verified_adult' || (agePolicy?.ageTier === 'adult' && agePolicy.source === 'server_policy')
+                    ? 'Verified 18+'
+                    : agePolicy?.teenSafetyMode
+                    ? 'Teen Safety (13–17)'
+                    : ageLoading
+                    ? 'Checking...'
+                    : 'Unverified';
+                const remainingTokens = usageSummary?.creditsRemaining ?? userCredits;
+                const allocatedTokens = usageSummary?.creditsAllocated ?? 500;
+                const planLabel = usageSummary?.tier === 'owner' ? 'Owner Plan' : 'Free Plan';
+                const linkedProviders = (auth.currentUser?.providerData || []).map((p) => p.providerId);
+
+                return (
+                  <div className="space-y-5">
+                    <div id="infra-link-recaptcha" className="hidden" />
+
+                    {/* Centered Profile Header */}
+                    <div className="bg-[#141416] border border-[#26262a] rounded-3xl p-6 flex flex-col items-center text-center space-y-4">
                       <div className="relative">
-                        <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#ff4e00] to-[#9b72cb] flex items-center justify-center font-bold text-xl text-white overflow-hidden shadow-lg">
+                        <div className="w-20 h-20 rounded-full bg-gradient-to-br from-[#ff4e00] to-[#9b72cb] flex items-center justify-center font-bold text-2xl text-white overflow-hidden shadow-xl border-2 border-[#26262a]">
                           {(() => {
                             const safeAvatar = sanitizeImageSrc(settings.account.avatarUrl || profileData.avatarUrl);
                             return safeAvatar ? (
@@ -1300,100 +1523,860 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           className="hidden" 
                         />
                         <button 
+                          type="button"
                           onClick={() => fileInputRef.current?.click()}
-                          className="absolute -bottom-1 -right-1 p-1.5 rounded-full bg-[#1A1A1A] border border-[#414141] text-white hover:bg-[#383838] transition-colors"
+                          className="absolute bottom-0 right-0 w-8 h-8 rounded-full bg-[#1c1c20] border border-[#3a3a42] text-white hover:bg-[#2a2a32] transition-colors flex items-center justify-center cursor-pointer shadow"
                           title="Change Profile Photo"
                         >
-                          <Camera size={12} />
+                          <Camera size={14} />
                         </button>
                       </div>
-                      <div className="flex-1 min-w-0">
-                        <h3 className="text-sm font-bold text-white truncate">{profileData.fullName || user?.displayName || 'User'}</h3>
-                        <p className="text-xs text-[#A0A0A0] truncate">{user?.email || profileData.email || 'No email on file'}</p>
-                        <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                          <span className="inline-block text-[10px] bg-[#4285f4]/15 text-[#4285f4] px-2 py-0.5 rounded font-mono">
-                            {user?.uid ? `UID: ${user.uid.slice(0, 10)}...` : 'Signed out'}
-                          </span>
-                          {auth.currentUser?.emailVerified && (
-                            <span className="inline-flex items-center gap-1 text-[10px] bg-emerald-500/15 text-emerald-400 px-2 py-0.5 rounded font-semibold">
-                              <CheckCircle2 size={10} />
-                              <span>Verified</span>
-                            </span>
-                          )}
+
+                      <div className="w-full max-w-sm space-y-2.5">
+                        <h3 className="text-base font-bold text-white truncate">
+                          {profileData.fullName || user?.displayName || 'User'}
+                        </h3>
+                        <p className="text-xs text-zinc-400 truncate">
+                          {user?.email || user?.phoneNumber || profileData.email || 'Signed in account'}
+                        </p>
+                        <div className="flex items-center gap-2 pt-1">
+                          <input 
+                            type="text" 
+                            value={profileData.fullName || ''} 
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setProfileData((prev: any) => ({ ...prev, fullName: val }));
+                            }}
+                            placeholder="Display name"
+                            className="flex-1 min-h-[42px] px-3.5 py-2 bg-[#0c0c0e] border border-[#26262a] rounded-xl text-xs text-white focus:outline-none focus:border-[#4285f4]"
+                          />
+                          <button 
+                            type="button"
+                            onClick={() => {
+                              handleUpdate('account', { displayName: profileData.fullName }, "Display name updated!");
+                            }}
+                            className="min-h-[42px] px-4 py-2 bg-[#4285f4] hover:bg-[#3b78e7] text-white font-bold text-xs rounded-xl transition-colors cursor-pointer shrink-0"
+                          >
+                            Save
+                          </button>
                         </div>
                       </div>
                     </div>
 
-                    <div className="space-y-3 pt-3 border-t border-[#414141]">
+                    {/* Grouped Settings List Card */}
+                    <div className="bg-[#141416] border border-[#26262a] rounded-2xl divide-y divide-[#26262a] overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setActivePage('security')}
+                        className="w-full min-h-[56px] px-4 py-3 flex items-center justify-between hover:bg-[#1c1c20] transition-colors text-left cursor-pointer"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-8 h-8 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-zinc-300 shrink-0">
+                            <Mail size={15} />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-white">Email &amp; Contact</div>
+                            <div className="text-[11px] text-zinc-400 truncate">
+                              {user?.email || user?.phoneNumber || profileData.email || 'Not set'}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className={cn(
+                            'px-2 py-0.5 rounded-full text-[10px] font-semibold',
+                            auth.currentUser?.emailVerified
+                              ? 'bg-emerald-500/15 text-emerald-300'
+                              : 'bg-zinc-800 text-zinc-300'
+                          )}>
+                            {auth.currentUser?.emailVerified ? 'Verified' : user?.phoneNumber ? 'Phone' : 'Pending'}
+                          </span>
+                          <ChevronRight size={16} className="text-zinc-500" />
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setActivePage('age')}
+                        className="w-full min-h-[56px] px-4 py-3 flex items-center justify-between hover:bg-[#1c1c20] transition-colors text-left cursor-pointer"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-8 h-8 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-zinc-300 shrink-0">
+                            <Shield size={15} />
+                          </div>
+                          <div>
+                            <div className="text-xs font-semibold text-white">Age</div>
+                            <div className="text-[11px] text-zinc-400">Age tier &amp; Teen Safety Mode controls</div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className={cn(
+                            'px-2 py-0.5 rounded-full text-[10px] font-semibold border',
+                            agePolicy?.teenSafetyMode
+                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                              : ageLabel === 'Verified 18+'
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : 'bg-zinc-800 text-zinc-300 border-[#26262a]'
+                          )}>
+                            {ageLabel}
+                          </span>
+                          <ChevronRight size={16} className="text-zinc-500" />
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setActivePage('wallet')}
+                        className="w-full min-h-[56px] px-4 py-3 flex items-center justify-between hover:bg-[#1c1c20] transition-colors text-left cursor-pointer"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-8 h-8 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-amber-300 shrink-0">
+                            <Sparkles size={15} />
+                          </div>
+                          <div>
+                            <div className="text-xs font-semibold text-white">Subscription</div>
+                            <div className="text-[11px] text-zinc-400 font-mono">
+                              {planLabel} · {remainingTokens} / {allocatedTokens} tokens
+                            </div>
+                          </div>
+                        </div>
+                        <ChevronRight size={16} className="text-zinc-500 shrink-0" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLinkMessage(null);
+                          setIsLinkAccountOpen((prev) => !prev);
+                        }}
+                        className="w-full min-h-[56px] px-4 py-3 flex items-center justify-between hover:bg-[#1c1c20] transition-colors text-left cursor-pointer"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-8 h-8 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-[#60a5fa] shrink-0">
+                            <Plus size={16} />
+                          </div>
+                          <div>
+                            <div className="text-xs font-semibold text-white">Add account</div>
+                            <div className="text-[11px] text-zinc-400">
+                              Linked: {linkedProviders.length > 0 ? linkedProviders.join(', ') : 'firebase'}
+                            </div>
+                          </div>
+                        </div>
+                        <ChevronRight size={16} className="text-zinc-500 shrink-0" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setLogoutConfirmOpen(true)}
+                        className="w-full min-h-[56px] px-4 py-3 flex items-center justify-between hover:bg-red-500/10 transition-colors text-left cursor-pointer"
+                      >
+                        <div className="flex items-center gap-3">
+                          <div className="w-8 h-8 rounded-xl bg-red-500/10 border border-red-500/20 flex items-center justify-center text-red-400 shrink-0">
+                            <LogOut size={15} />
+                          </div>
+                          <div className="text-xs font-bold text-[#ef4444]">Log out</div>
+                        </div>
+                        <ChevronRight size={16} className="text-red-400/60 shrink-0" />
+                      </button>
+                    </div>
+
+                    {/* Real Firebase Provider Linking Panel */}
+                    {isLinkAccountOpen && (
+                      <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <div className="text-xs font-bold text-white">Link Sign-In Method</div>
+                            <div className="text-[11px] text-zinc-400">Connect Google, Email/Password, or Phone OTP to your current account</div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setIsLinkAccountOpen(false)}
+                            className="text-zinc-400 hover:text-white cursor-pointer"
+                          >
+                            <X size={16} />
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[#0c0c0e] border border-[#26262a]">
+                          {(['google', 'email', 'phone'] as const).map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => {
+                                setLinkMode(m);
+                                setLinkMessage(null);
+                              }}
+                              className={cn(
+                                'min-h-[38px] rounded-lg text-xs font-semibold capitalize cursor-pointer',
+                                linkMode === m ? 'bg-[#222228] text-white' : 'text-zinc-400 hover:text-white'
+                              )}
+                            >
+                              {m}
+                            </button>
+                          ))}
+                        </div>
+
+                        {linkMode === 'google' && (
+                          <button
+                            type="button"
+                            disabled={linkBusy}
+                            onClick={async () => {
+                              if (!auth.currentUser) return;
+                              setLinkBusy(true);
+                              setLinkMessage(null);
+                              try {
+                                await linkWithPopup(auth.currentUser, googleProvider);
+                                void NotificationService.emitServerNotification('security_updated', 'Google account linked to INFRA.');
+                                setLinkMessage({ type: 'success', text: 'Google account linked successfully.' });
+                              } catch (err: any) {
+                                setLinkMessage({ type: 'error', text: err?.message || 'Failed to link Google account.' });
+                              } finally {
+                                setLinkBusy(false);
+                              }
+                            }}
+                            className="w-full min-h-[44px] rounded-xl bg-white text-black font-bold text-xs hover:bg-zinc-200 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {linkBusy ? 'Linking...' : 'Link Google Account'}
+                          </button>
+                        )}
+
+                        {linkMode === 'email' && (
+                          <div className="space-y-2.5">
+                            <input
+                              type="email"
+                              value={linkEmail}
+                              onChange={(e) => setLinkEmail(e.target.value)}
+                              placeholder="Email address"
+                              className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white"
+                            />
+                            <input
+                              type="password"
+                              value={linkPassword}
+                              onChange={(e) => setLinkPassword(e.target.value)}
+                              placeholder="Password (min 6 characters)"
+                              className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white"
+                            />
+                            <button
+                              type="button"
+                              disabled={linkBusy || !linkEmail.includes('@') || linkPassword.length < 6}
+                              onClick={async () => {
+                                if (!auth.currentUser) return;
+                                setLinkBusy(true);
+                                setLinkMessage(null);
+                                try {
+                                  const cred = EmailAuthProvider.credential(linkEmail.trim(), linkPassword);
+                                  await linkWithCredential(auth.currentUser, cred);
+                                  void NotificationService.emitServerNotification('security_updated', 'Email & password sign-in linked.');
+                                  setLinkMessage({ type: 'success', text: 'Email & password linked successfully.' });
+                                  setLinkEmail('');
+                                  setLinkPassword('');
+                                } catch (err: any) {
+                                  setLinkMessage({ type: 'error', text: err?.message || 'Could not link email credential.' });
+                                } finally {
+                                  setLinkBusy(false);
+                                }
+                              }}
+                              className="w-full min-h-[44px] rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-white font-bold text-xs cursor-pointer disabled:opacity-50"
+                            >
+                              {linkBusy ? 'Linking...' : 'Link Email & Password'}
+                            </button>
+                          </div>
+                        )}
+
+                        {linkMode === 'phone' && (
+                          linkConfirmResult ? (
+                            <div className="space-y-2.5">
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={6}
+                                value={linkOtpCode}
+                                onChange={(e) => setLinkOtpCode(e.target.value.replace(/\D/g, ''))}
+                                placeholder="6-digit SMS code"
+                                className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white font-mono tracking-widest text-center"
+                              />
+                              <button
+                                type="button"
+                                disabled={linkBusy || linkOtpCode.length < 6}
+                                onClick={async () => {
+                                  setLinkBusy(true);
+                                  setLinkMessage(null);
+                                  try {
+                                    await linkConfirmResult.confirm(linkOtpCode);
+                                    void NotificationService.emitServerNotification('security_updated', 'Phone number linked to INFRA.');
+                                    setLinkMessage({ type: 'success', text: 'Phone number verified and linked.' });
+                                    setLinkConfirmResult(null);
+                                    setLinkOtpCode('');
+                                  } catch (err: any) {
+                                    setLinkMessage({ type: 'error', text: err?.message || 'Invalid verification code.' });
+                                  } finally {
+                                    setLinkBusy(false);
+                                  }
+                                }}
+                                className="w-full min-h-[44px] rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-white font-bold text-xs cursor-pointer disabled:opacity-50"
+                              >
+                                {linkBusy ? 'Verifying...' : 'Confirm & Link Phone'}
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="space-y-2.5">
+                              <div className="flex gap-2">
+                                <select
+                                  value={linkCountryCode}
+                                  onChange={(e) => setLinkCountryCode(e.target.value)}
+                                  className="min-h-[42px] px-2.5 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white font-mono"
+                                >
+                                  {['+91', '+1', '+44', '+61', '+971', '+65'].map((c) => (
+                                    <option key={c} value={c}>{c}</option>
+                                  ))}
+                                </select>
+                                <input
+                                  type="tel"
+                                  value={linkPhoneDigits}
+                                  onChange={(e) => setLinkPhoneDigits(e.target.value)}
+                                  placeholder="Phone number"
+                                  className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white"
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                disabled={linkBusy || linkPhoneDigits.replace(/\D/g, '').length < 7}
+                                onClick={async () => {
+                                  if (!auth.currentUser) return;
+                                  setLinkBusy(true);
+                                  setLinkMessage(null);
+                                  try {
+                                    try { linkRecaptchaRef.current?.clear(); } catch {}
+                                    const verifier = new RecaptchaVerifier(auth, 'infra-link-recaptcha', { size: 'invisible' });
+                                    linkRecaptchaRef.current = verifier;
+                                    const fullPhone = `${linkCountryCode}${linkPhoneDigits.replace(/\D/g, '')}`;
+                                    const res = await linkWithPhoneNumber(auth.currentUser, fullPhone, verifier);
+                                    setLinkConfirmResult(res);
+                                    setLinkMessage({ type: 'success', text: `SMS code sent to ${fullPhone}.` });
+                                  } catch (err: any) {
+                                    setLinkMessage({ type: 'error', text: err?.message || 'Failed to send SMS verification code.' });
+                                  } finally {
+                                    setLinkBusy(false);
+                                  }
+                                }}
+                                className="w-full min-h-[44px] rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-white font-bold text-xs cursor-pointer disabled:opacity-50"
+                              >
+                                {linkBusy ? 'Sending SMS...' : 'Send Link Code'}
+                              </button>
+                            </div>
+                          )
+                        )}
+
+                        {linkMessage && (
+                          <div className={cn(
+                            'p-3 rounded-xl border text-xs',
+                            linkMessage.type === 'success'
+                              ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                              : 'bg-red-500/10 border-red-500/25 text-red-300'
+                          )}>
+                            {linkMessage.text}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* AGE VERIFICATION SUB-PAGE (ONLY VIA PROFILE -> AGE) */}
+              {activePage === 'age' && (
+                <div className="space-y-4">
+                  <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex items-center justify-center text-[#60a5fa] shrink-0">
+                          <Shield size={18} />
+                        </div>
+                        <div>
+                          <div className="text-sm font-bold text-white flex items-center gap-2">
+                            <span>Age Verification &amp; Safety Tier</span>
+                            <span className={cn(
+                              'px-2 py-0.5 rounded-full text-[10px] font-semibold border',
+                              agePolicy?.teenSafetyMode
+                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                : agePolicy?.verificationStatus === 'verified_adult'
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                  : 'bg-zinc-800 text-zinc-300 border-[#26262a]'
+                            )}>
+                              {ageLoading
+                                ? 'Checking...'
+                                : agePolicy?.teenSafetyMode
+                                ? 'Teen Safety (13–17)'
+                                : agePolicy?.verificationStatus === 'verified_adult'
+                                ? 'Verified 18+'
+                                : 'Unverified'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-zinc-400 mt-0.5">
+                            INFRA verifies your birth date on the server and stores only your minimized age tier—never your exact birth date.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    {agePolicy?.teenSafetyMode && (
+                      <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200 leading-relaxed">
+                        <strong>Teen Safety Mode is active:</strong> strict content filters and protective guardrails are permanently enforced for ages 13–17.
+                      </div>
+                    )}
+
+                    {/* Quick 17 or under Teen Preset */}
+                    <div className="p-4 rounded-xl bg-[#0c0c0e] border border-[#26262a] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <div className="text-xs font-semibold text-white">I am 17 or under</div>
+                        <div className="text-[11px] text-zinc-400">Immediately enable permanent Teen Safety protections</div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isSubmittingAge || agePolicy?.teenSafetyMode}
+                        onClick={async () => {
+                          setIsSubmittingAge(true);
+                          setAgeStatusMsg(null);
+                          try {
+                            const { authFetch } = await import('../../lib/authFetch');
+                            const res = await authFetch('/api/account/age/verify', {
+                              method: 'POST',
+                              json: true,
+                              skipIfUnauthenticated: true,
+                              body: JSON.stringify({ mode: 'teen_preset' }),
+                            });
+                            const data = await res.json();
+                            if (data.policy) setAgePolicy(data.policy);
+                            setAgeStatusMsg({
+                              type: res.ok ? 'success' : 'error',
+                              text: data.message || (res.ok ? 'Teen Safety Mode enabled.' : 'Failed to apply teen preset.'),
+                            });
+                            void NotificationService.fetchServerNotifications();
+                          } catch (err: any) {
+                            setAgeStatusMsg({ type: 'error', text: err?.message || 'Verification failed.' });
+                          } finally {
+                            setIsSubmittingAge(false);
+                          }
+                        }}
+                        className="min-h-[42px] px-4 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-xs font-bold text-amber-200 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        {agePolicy?.teenSafetyMode ? 'Teen Safety Locked' : '17 or under'}
+                      </button>
+                    </div>
+
+                    {/* Birth Date Server Check */}
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!birthdateDraft) return;
+                        setIsSubmittingAge(true);
+                        setAgeStatusMsg(null);
+                        try {
+                          const { authFetch } = await import('../../lib/authFetch');
+                          const res = await authFetch('/api/account/age/verify', {
+                            method: 'POST',
+                            json: true,
+                            skipIfUnauthenticated: true,
+                            body: JSON.stringify({
+                              mode: 'birthdate',
+                              birthdate: birthdateDraft,
+                              guardianEmail: guardianEmailDraft.trim() || undefined,
+                            }),
+                          });
+                          const data = await res.json();
+                          if (data.policy) setAgePolicy(data.policy);
+                          setAgeStatusMsg({
+                            type: res.ok && data.success ? 'success' : 'error',
+                            text: data.message || data.error || 'Age verification updated.',
+                          });
+                          setBirthdateDraft('');
+                          void NotificationService.fetchServerNotifications();
+                        } catch (err: any) {
+                          setAgeStatusMsg({ type: 'error', text: err?.message || 'Verification request failed.' });
+                        } finally {
+                          setIsSubmittingAge(false);
+                        }
+                      }}
+                      className="space-y-3 pt-2 border-t border-[#26262a]"
+                    >
+                      <div className="text-xs font-bold text-white">Verify age with birth date</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-zinc-400">Date of Birth</label>
+                          <input
+                            type="date"
+                            value={birthdateDraft}
+                            onChange={(e) => setBirthdateDraft(e.target.value)}
+                            max={new Date().toISOString().slice(0, 10)}
+                            className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white focus:outline-none focus:border-[#4285f4]"
+                            required
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-zinc-400">Guardian Email (optional for 13–17)</label>
+                          <input
+                            type="email"
+                            value={guardianEmailDraft}
+                            onChange={(e) => setGuardianEmailDraft(e.target.value)}
+                            placeholder="guardian@example.com"
+                            className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white placeholder-zinc-600 focus:outline-none focus:border-[#4285f4]"
+                          />
+                        </div>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={isSubmittingAge || !birthdateDraft}
+                        className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {isSubmittingAge ? 'Verifying...' : 'Verify age'}
+                      </button>
+                    </form>
+
+                    {ageStatusMsg && (
+                      <div className={cn(
+                        'p-3.5 rounded-xl border text-xs leading-relaxed',
+                        ageStatusMsg.type === 'success'
+                          ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                          : 'bg-red-500/10 border-red-500/25 text-red-300'
+                      )}>
+                        {ageStatusMsg.text}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* WORKSPACE PREFERENCES & EXPORT SUB-PAGE */}
+              {activePage === 'workspace' && (() => {
+                const uidKey = `infra_personal_workspace_v1_${user?.uid || 'anon'}`;
+                const persistWorkspaceState = (nextDrafts: PersonalWorkspaceDraft[], nextExports: PersonalWorkspaceExportItem[]) => {
+                  try {
+                    localStorage.setItem(uidKey, JSON.stringify({ drafts: nextDrafts, exports: nextExports }));
+                  } catch {}
+                };
+
+                const activeDraft = workspaceDrafts.find((d) => d.id === activeDraftId) || workspaceDrafts[0] || null;
+                const exportTitle = activeDraft?.title || settings.workspace.name || 'INFRA-Workspace-Export';
+                const exportBody = activeDraft
+                  ? activeDraft.content
+                  : sessions.slice(0, 5).map((s) => `## ${s.title || 'Conversation'}\nCreated: ${s.created_at || new Date().toISOString()}`).join('\n\n') || 'INFRA Workspace Empty Export';
+
+                const triggerBlobDownload = (blob: Blob, filename: string, fmt: 'txt' | 'md' | 'pdf' | 'code' | 'zip') => {
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = filename;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                  const rec: PersonalWorkspaceExportItem = {
+                    id: `exp_${Date.now()}`,
+                    title: filename,
+                    format: fmt,
+                    createdAt: new Date().toISOString(),
+                    sizeBytes: blob.size,
+                  };
+                  const nextExp = [rec, ...workspaceExports].slice(0, 30);
+                  setWorkspaceExports(nextExp);
+                  persistWorkspaceState(workspaceDrafts, nextExp);
+                  setSaveToast(`Exported ${filename}`);
+                  setTimeout(() => setSaveToast(null), 2500);
+                };
+
+                const handleExportFormat = async (fmt: 'txt' | 'md' | 'pdf' | 'code' | 'zip') => {
+                  setExportingFormat(fmt);
+                  const safeBase = exportTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'infra-export';
+                  try {
+                    if (fmt === 'txt') {
+                      triggerBlobDownload(new Blob([exportBody], { type: 'text/plain;charset=utf-8' }), `${safeBase}.txt`, 'txt');
+                    } else if (fmt === 'md') {
+                      const md = `# ${exportTitle}\n\n${exportBody}`;
+                      triggerBlobDownload(new Blob([md], { type: 'text/markdown;charset=utf-8' }), `${safeBase}.md`, 'md');
+                    } else if (fmt === 'code') {
+                      const ext = activeDraft?.language === 'python' ? 'py' : activeDraft?.language === 'json' ? 'json' : 'ts';
+                      triggerBlobDownload(new Blob([exportBody], { type: 'text/plain;charset=utf-8' }), `${safeBase}.${ext}`, 'code');
+                    } else if (fmt === 'pdf') {
+                      const pdf = new jsPDF({ unit: 'pt', format: 'a4' });
+                      pdf.setFontSize(14);
+                      pdf.text(exportTitle, 40, 48);
+                      pdf.setFontSize(10);
+                      const lines = pdf.splitTextToSize(exportBody, 515);
+                      let y = 76;
+                      for (const line of lines) {
+                        if (y > 790) {
+                          pdf.addPage();
+                          y = 48;
+                        }
+                        pdf.text(String(line), 40, y);
+                        y += 14;
+                      }
+                      const blob = pdf.output('blob');
+                      triggerBlobDownload(blob, `${safeBase}.pdf`, 'pdf');
+                    } else if (fmt === 'zip') {
+                      const zip = new JSZip();
+                      zip.file('README.md', `# ${exportTitle}\nExported ${new Date().toISOString()}\n`);
+                      zip.file(`${safeBase}.txt`, exportBody);
+                      for (const d of workspaceDrafts) {
+                        const dName = (d.title || d.id).replace(/[^a-zA-Z0-9._-]+/g, '-');
+                        zip.file(`drafts/${dName}.txt`, d.content || '');
+                      }
+                      const blob = await zip.generateAsync({ type: 'blob' });
+                      triggerBlobDownload(blob, `${safeBase}.zip`, 'zip');
+                    }
+                  } catch (err: any) {
+                    setActionError(err?.message || `Failed exporting ${fmt.toUpperCase()} file.`);
+                  } finally {
+                    setExportingFormat(null);
+                  }
+                };
+
+                return (
+                  <div className="space-y-4">
+                    <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
                       <div className="space-y-1">
-                        <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Display Name</label>
+                        <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Workspace Title</label>
                         <input 
                           type="text" 
-                          value={profileData.fullName || ''} 
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setProfileData((prev: any) => ({ ...prev, fullName: val }));
-                          }}
-                          placeholder="Your display name"
-                          className="w-full px-3 py-2 bg-[#1A1A1A] border border-[#414141] rounded-xl text-xs text-white focus:outline-none focus:border-[#4285f4]"
+                          value={settings.workspace.name} 
+                          onChange={(e) => handleUpdate('workspace', { name: e.target.value })}
+                          className="w-full min-h-[42px] px-3 py-2 bg-[#0c0c0e] border border-[#26262a] rounded-xl text-xs text-white focus:outline-none focus:border-[#4285f4]"
                         />
                       </div>
 
-                      <button 
-                        onClick={() => {
-                          handleUpdate('account', { displayName: profileData.fullName }, "Display name updated!");
-                        }}
-                        className="w-full py-2.5 bg-[#4285f4] hover:bg-[#3b78e7] text-white font-bold text-xs rounded-xl transition-colors"
-                      >
-                        Save Profile Changes
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* WORKSPACE PREFERENCES SUB-PAGE */}
-              {activePage === 'workspace' && (
-                <div className="space-y-4">
-                  <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
-                    <div className="space-y-1">
-                      <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Workspace Title</label>
-                      <input 
-                        type="text" 
-                        value={settings.workspace.name} 
-                        onChange={(e) => handleUpdate('workspace', { name: e.target.value })}
-                        className="w-full px-3 py-2 bg-[#0c0c0e] border border-[#26262a] rounded-xl text-xs text-white focus:outline-none focus:border-[#4285f4]"
-                      />
-                    </div>
-
-                    <div className="flex items-center justify-between pt-2">
-                      <div>
-                        <div className="text-xs font-bold text-white">Autosave Conversations</div>
-                        <div className="text-[11px] text-[#A0A0A0]">Automatically commit turns to cloud history</div>
+                      <div className="flex items-center justify-between pt-2">
+                        <div>
+                          <div className="text-xs font-bold text-white">Autosave Conversations</div>
+                          <div className="text-[11px] text-[#A0A0A0]">Automatically commit turns to cloud history</div>
+                        </div>
+                        <input 
+                          type="checkbox" 
+                          checked={settings.workspace.autosave} 
+                          onChange={(e) => handleUpdate('workspace', { autosave: e.target.checked }, "Autosave updated")}
+                          className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
+                        />
                       </div>
-                      <input 
-                        type="checkbox" 
-                        checked={settings.workspace.autosave} 
-                        onChange={(e) => handleUpdate('workspace', { autosave: e.target.checked }, "Autosave updated")}
-                        className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
-                      />
+
+                      <div className="space-y-1 pt-2">
+                        <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Default Export Format</label>
+                        <select 
+                          value={settings.workspace.defaultExportFormat}
+                          onChange={(e) => handleUpdate('workspace', { defaultExportFormat: e.target.value as any }, "Export format set")}
+                          className="w-full min-h-[42px] px-3 py-2 bg-[#0c0c0e] border border-[#26262a] rounded-xl text-xs text-white focus:outline-none"
+                        >
+                          <option value="markdown">Markdown (.md)</option>
+                          <option value="json">JSON Structured Data (.json)</option>
+                          <option value="pdf">Formatted PDF Document (.pdf)</option>
+                        </select>
+                      </div>
                     </div>
 
-                    <div className="space-y-1 pt-2">
-                      <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Default Export Format</label>
-                      <select 
-                        value={settings.workspace.defaultExportFormat}
-                        onChange={(e) => handleUpdate('workspace', { defaultExportFormat: e.target.value as any }, "Export format set")}
-                        className="w-full px-3 py-2 bg-[#0c0c0e] border border-[#26262a] rounded-xl text-xs text-white focus:outline-none"
-                      >
-                        <option value="markdown">Markdown (.md)</option>
-                        <option value="json">JSON Structured Data (.json)</option>
-                        <option value="pdf">Formatted PDF Document (.pdf)</option>
-                      </select>
+                    {/* Personal Workspace Manager & Multi-Format Export */}
+                    <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-white">Personal Workspace &amp; Exporters</div>
+                          <div className="text-[11px] text-zinc-400">Manage drafts, workspace files, and export to TXT, MD, PDF, Code, or ZIP</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const created: PersonalWorkspaceDraft = {
+                              id: `draft_${Date.now()}`,
+                              title: `Project Draft ${workspaceDrafts.length + 1}`,
+                              folder: 'General',
+                              language: 'typescript',
+                              content: '',
+                              updatedAt: new Date().toISOString(),
+                            };
+                            const next = [created, ...workspaceDrafts];
+                            setWorkspaceDrafts(next);
+                            setActiveDraftId(created.id);
+                            setWorkspaceTab('drafts');
+                            persistWorkspaceState(next, workspaceExports);
+                          }}
+                          className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Plus size={14} />
+                          <span>New Draft</span>
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                        {[
+                          { id: 'drafts', label: `Drafts (${workspaceDrafts.length})` },
+                          { id: 'files', label: `Files (${cloudFilesList.length})` },
+                          { id: 'recent', label: `Recent Work (${sessions.length})` },
+                          { id: 'exports', label: `Exports (${workspaceExports.length})` },
+                        ].map((t) => (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => setWorkspaceTab(t.id as WorkspaceTabId)}
+                            className={cn(
+                              'min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold border whitespace-nowrap cursor-pointer',
+                              workspaceTab === t.id
+                                ? 'bg-[#222228] text-white border-[#3a3a42]'
+                                : 'bg-[#0c0c0e] text-zinc-400 border-[#26262a] hover:text-white'
+                            )}
+                          >
+                            {t.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {workspaceTab === 'drafts' && (
+                        workspaceDrafts.length === 0 ? (
+                          <div className="p-5 text-center rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-zinc-400">
+                            No project drafts yet. Tap New Draft to start writing or exporting.
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            <div className="flex gap-2 overflow-x-auto pb-1">
+                              {workspaceDrafts.map((d) => (
+                                <button
+                                  key={d.id}
+                                  type="button"
+                                  onClick={() => setActiveDraftId(d.id)}
+                                  className={cn(
+                                    'px-3 py-1.5 rounded-xl border text-xs whitespace-nowrap cursor-pointer',
+                                    activeDraft?.id === d.id
+                                      ? 'bg-[#4285f4]/15 border-[#4285f4]/40 text-white font-semibold'
+                                      : 'bg-[#0c0c0e] border-[#26262a] text-zinc-400'
+                                  )}
+                                >
+                                  {d.title}
+                                </button>
+                              ))}
+                            </div>
+                            {activeDraft && (
+                              <div className="space-y-2.5">
+                                <div className="flex gap-2">
+                                  <input
+                                    type="text"
+                                    value={activeDraft.title}
+                                    onChange={(e) => {
+                                      const next = workspaceDrafts.map((d) =>
+                                        d.id === activeDraft.id ? { ...d, title: e.target.value, updatedAt: new Date().toISOString() } : d
+                                      );
+                                      setWorkspaceDrafts(next);
+                                      persistWorkspaceState(next, workspaceExports);
+                                    }}
+                                    className="flex-1 min-h-[38px] px-3 py-1.5 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white"
+                                    placeholder="Draft title"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next = workspaceDrafts.filter((d) => d.id !== activeDraft.id);
+                                      setWorkspaceDrafts(next);
+                                      setActiveDraftId(next[0]?.id || null);
+                                      persistWorkspaceState(next, workspaceExports);
+                                    }}
+                                    className="min-h-[38px] px-3 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-red-300 text-xs cursor-pointer"
+                                    title="Delete draft"
+                                  >
+                                    <Trash2 size={14} />
+                                  </button>
+                                </div>
+                                <textarea
+                                  rows={5}
+                                  value={activeDraft.content}
+                                  onChange={(e) => {
+                                    const next = workspaceDrafts.map((d) =>
+                                      d.id === activeDraft.id ? { ...d, content: e.target.value, updatedAt: new Date().toISOString() } : d
+                                    );
+                                    setWorkspaceDrafts(next);
+                                    persistWorkspaceState(next, workspaceExports);
+                                  }}
+                                  placeholder="Write notes, Markdown, or code to organize and export..."
+                                  className="w-full p-3 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs font-mono text-white placeholder-zinc-600 focus:outline-none focus:border-[#4285f4]"
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )
+                      )}
+
+                      {workspaceTab === 'files' && (
+                        cloudFilesList.length === 0 ? (
+                          <div className="p-5 text-center rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-zinc-400">
+                            No cloud files stored yet.
+                          </div>
+                        ) : (
+                          <div className="bg-[#0c0c0e] border border-[#26262a] rounded-xl divide-y divide-[#26262a] max-h-52 overflow-y-auto">
+                            {cloudFilesList.map((cf) => (
+                              <div key={cf.id} className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                                <span className="text-white truncate">{cf.name}</span>
+                                <span className="font-mono text-[11px] text-zinc-400 shrink-0">{formatSiMb(cf.size)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )
+                      )}
+
+                      {workspaceTab === 'recent' && (
+                        sessions.length === 0 ? (
+                          <div className="p-5 text-center rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-zinc-400">
+                            No recent chat conversations yet.
+                          </div>
+                        ) : (
+                          <div className="bg-[#0c0c0e] border border-[#26262a] rounded-xl divide-y divide-[#26262a] max-h-52 overflow-y-auto">
+                            {sessions.slice(0, 10).map((s) => (
+                              <div key={s.id} className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                                <span className="text-white truncate">{s.title || 'Conversation'}</span>
+                                <span className="font-mono text-[10px] text-zinc-500 shrink-0">Session</span>
+                              </div>
+                            ))}
+                          </div>
+                        )
+                      )}
+
+                      {workspaceTab === 'exports' && (
+                        workspaceExports.length === 0 ? (
+                          <div className="p-5 text-center rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-zinc-400">
+                            No workspace files exported yet. Use the export buttons below.
+                          </div>
+                        ) : (
+                          <div className="bg-[#0c0c0e] border border-[#26262a] rounded-xl divide-y divide-[#26262a] max-h-52 overflow-y-auto">
+                            {workspaceExports.map((ex) => (
+                              <div key={ex.id} className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                                <span className="text-white truncate">{ex.title}</span>
+                                <span className="font-mono text-[10px] text-zinc-400 uppercase shrink-0">
+                                  {ex.format} · {formatSiMb(ex.sizeBytes)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )
+                      )}
+
+                      <div className="pt-2 border-t border-[#26262a] space-y-2">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                          Export {activeDraft ? `"${activeDraft.title}"` : 'Workspace Summary'}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {([
+                            { fmt: 'txt', label: 'TXT', icon: FileText },
+                            { fmt: 'md', label: 'Markdown', icon: FileText },
+                            { fmt: 'pdf', label: 'PDF', icon: Download },
+                            { fmt: 'code', label: 'Code', icon: FileCode },
+                            { fmt: 'zip', label: 'ZIP', icon: FileArchive },
+                          ] as const).map(({ fmt, label, icon: Icon }) => (
+                            <button
+                              key={fmt}
+                              type="button"
+                              disabled={Boolean(exportingFormat)}
+                              onClick={() => void handleExportFormat(fmt)}
+                              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#0c0c0e] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              {exportingFormat === fmt ? <Loader2 size={13} className="animate-spin" /> : <Icon size={13} />}
+                              <span>{label}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* PREMIUM SUB-PAGE */}
               {activePage === 'premium' && (
@@ -1564,16 +2547,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {/* MEMORY SUB-PAGE */}
               {activePage === 'memory' && (
                 <div className="space-y-4">
-                  <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl p-5 space-y-4">
+                  <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
                     <div className="flex items-center justify-between">
                       <div>
                         <div className="text-xs font-bold text-white">Enable Long-Term Memory</div>
-                        <div className="text-[11px] text-[#A0A0A0]">Allow INFRA to remember important facts across chats</div>
+                        <div className="text-[11px] text-[#A0A0A0]">Allow INFRA to recall saved facts across conversations</div>
                       </div>
                       <input 
                         type="checkbox" 
                         checked={settings.memory.enabled} 
                         onChange={(e) => handleUpdate('memory', { enabled: e.target.checked }, "Memory setting updated")}
+                        className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between pt-3 border-t border-[#26262a]">
+                      <div>
+                        <div className="text-xs font-bold text-white">Auto-Extract Background Memories</div>
+                        <div className="text-[11px] text-[#A0A0A0]">Off by default — only explicit &quot;remember/save this&quot; prompts save automatically when off</div>
+                      </div>
+                      <input 
+                        type="checkbox" 
+                        checked={Boolean(settings.memory.autoExtract)} 
+                        onChange={(e) => handleUpdate('memory', { autoExtract: e.target.checked }, "Auto-extraction setting updated")}
                         className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
                       />
                     </div>
@@ -1934,6 +2929,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {/* EMAIL (GMAIL) SUB-PAGE */}
               {activePage === 'email' && (() => {
                 const gmailInt = integrationsList.find((i) => i.id === 'gmail');
+                const gmailExpired = gmailInt?.status === 'expired_reconnect_required';
                 return (
                   <div className="space-y-4">
                     <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
@@ -1946,24 +2942,64 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               <span
                                 className={cn(
                                   'px-2 py-0.5 rounded-full text-[10px] font-semibold border',
-                                  gmailInt?.connected
-                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                                    : 'bg-zinc-800 text-zinc-400 border-[#26262a]'
+                                  gmailExpired
+                                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                    : gmailInt?.connected
+                                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                      : 'bg-zinc-800 text-zinc-400 border-[#26262a]'
                                 )}
                               >
-                                {gmailInt?.connected ? 'Connected' : 'Not Connected'}
+                                {gmailExpired ? 'Expired · Reconnect' : gmailInt?.connected ? 'Connected' : 'Not Connected'}
                               </span>
                             </div>
                             <p className="text-xs text-zinc-400 truncate">
-                              {gmailInt?.connected
-                                ? `Signed in as ${gmailInt.accountEmail || gmailInt.accountLabel || 'Google account'} (read-only scope)`
-                                : 'Connect Gmail with read-only OAuth scope to query threads inside INFRA.'}
+                              {gmailExpired
+                                ? gmailInt?.lastError || 'Gmail authorization expired. Reconnect to resume inbox queries.'
+                                : gmailInt?.connected
+                                  ? `Signed in as ${gmailInt.accountEmail || gmailInt.accountLabel || 'Google account'} (read-only scope)`
+                                  : 'Connect Gmail with read-only OAuth scope to query threads inside INFRA.'}
                             </p>
                           </div>
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
-                          {gmailInt?.connected ? (
+                          {gmailExpired ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isEmailBusy}
+                                onClick={async () => {
+                                  setIsEmailBusy(true);
+                                  const res = await connectGoogleWorkspacePlugin('gmail');
+                                  setIsEmailBusy(false);
+                                  if (res.ok) {
+                                    if (res.integrations) setIntegrationsList(res.integrations);
+                                    else await loadIntegrationsState(true);
+                                    setSaveToast(`Reconnected Gmail (${res.accountLabel || 'Google'})`);
+                                    setTimeout(() => setSaveToast(null), 2500);
+                                  } else {
+                                    setActionError(res.message || 'Gmail reconnection failed.');
+                                  }
+                                }}
+                                className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                {isEmailBusy ? 'Reconnecting...' : 'Reconnect'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isEmailBusy}
+                                onClick={async () => {
+                                  setIsEmailBusy(true);
+                                  const res = await disconnectIntegrationPlugin('gmail');
+                                  setIsEmailBusy(false);
+                                  if (res.ok && res.integrations) setIntegrationsList(res.integrations);
+                                }}
+                                className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                Disconnect
+                              </button>
+                            </>
+                          ) : gmailInt?.connected ? (
                             <button
                               type="button"
                               disabled={isEmailBusy}
@@ -2077,6 +3113,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                   setIsEmailBusy(false);
                                   setEmailResults(qRes.items || []);
                                   setEmailStatusMsg(qRes.message || null);
+                                  if (qRes.needsReconnect || qRes.status === 'expired_reconnect_required') {
+                                    await loadIntegrationsState(true);
+                                  }
                                   if (!qRes.ok && qRes.message) setActionError(qRes.message);
                                 }}
                                 className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#1c1c20] hover:bg-[#26262c] border border-[#32323a] text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
@@ -2106,6 +3145,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {/* CALENDAR (GOOGLE CALENDAR) SUB-PAGE */}
               {activePage === 'calendar' && (() => {
                 const calInt = integrationsList.find((i) => i.id === 'google_calendar');
+                const calExpired = calInt?.status === 'expired_reconnect_required';
                 return (
                   <div className="space-y-4">
                     <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
@@ -2118,24 +3158,64 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               <span
                                 className={cn(
                                   'px-2 py-0.5 rounded-full text-[10px] font-semibold border',
-                                  calInt?.connected
-                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                                    : 'bg-zinc-800 text-zinc-400 border-[#26262a]'
+                                  calExpired
+                                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                    : calInt?.connected
+                                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                      : 'bg-zinc-800 text-zinc-400 border-[#26262a]'
                                 )}
                               >
-                                {calInt?.connected ? 'Connected' : 'Not Connected'}
+                                {calExpired ? 'Expired · Reconnect' : calInt?.connected ? 'Connected' : 'Not Connected'}
                               </span>
                             </div>
                             <p className="text-xs text-zinc-400 truncate">
-                              {calInt?.connected
-                                ? `Synced with ${calInt.accountEmail || calInt.accountLabel || 'Google Calendar'}`
-                                : 'Authorize Google Calendar to inspect upcoming events inside INFRA.'}
+                              {calExpired
+                                ? calInt?.lastError || 'Calendar authorization expired. Please reconnect.'
+                                : calInt?.connected
+                                  ? `Synced with ${calInt.accountEmail || calInt.accountLabel || 'Google Calendar'}`
+                                  : 'Authorize Google Calendar to inspect upcoming events inside INFRA.'}
                             </p>
                           </div>
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
-                          {calInt?.connected ? (
+                          {calExpired ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isCalendarBusy}
+                                onClick={async () => {
+                                  setIsCalendarBusy(true);
+                                  const res = await connectGoogleWorkspacePlugin('google_calendar');
+                                  setIsCalendarBusy(false);
+                                  if (res.ok) {
+                                    if (res.integrations) setIntegrationsList(res.integrations);
+                                    else await loadIntegrationsState(true);
+                                    setSaveToast(`Reconnected Calendar (${res.accountLabel || 'Google'})`);
+                                    setTimeout(() => setSaveToast(null), 2500);
+                                  } else {
+                                    setActionError(res.message || 'Calendar reconnection failed.');
+                                  }
+                                }}
+                                className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                {isCalendarBusy ? 'Reconnecting...' : 'Reconnect'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isCalendarBusy}
+                                onClick={async () => {
+                                  setIsCalendarBusy(true);
+                                  const res = await disconnectIntegrationPlugin('google_calendar');
+                                  setIsCalendarBusy(false);
+                                  if (res.ok && res.integrations) setIntegrationsList(res.integrations);
+                                }}
+                                className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                Disconnect
+                              </button>
+                            </>
+                          ) : calInt?.connected ? (
                             <button
                               type="button"
                               disabled={isCalendarBusy}
@@ -2243,6 +3323,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                   setIsCalendarBusy(false);
                                   setCalendarResults(qRes.items || []);
                                   setCalendarStatusMsg(qRes.message || null);
+                                  if (qRes.needsReconnect || qRes.status === 'expired_reconnect_required') {
+                                    await loadIntegrationsState(true);
+                                  }
                                   if (!qRes.ok && qRes.message) setActionError(qRes.message);
                                 }}
                                 className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#1c1c20] hover:bg-[#26262c] border border-[#32323a] text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
@@ -2809,102 +3892,258 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
 
               {/* NOTIFICATIONS SUB-PAGE */}
-              {activePage === 'notifications' && (
-                <div className="space-y-4">
-                  <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl p-5 space-y-4">
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <div className="text-xs font-bold text-white">Browser Notifications</div>
-                        <div className="text-[11px] text-[#A0A0A0]">Request permission for background completion alerts</div>
+              {activePage === 'notifications' && (() => {
+                const filteredFeed =
+                  notifCategoryFilter === 'all'
+                    ? notificationFeed
+                    : notificationFeed.filter((n) => n.category === notifCategoryFilter);
+                const unreadFeedCount = notificationFeed.filter((n) => !n.read).length;
+
+                return (
+                  <div className="space-y-4">
+                    <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div>
+                          <div className="text-xs font-bold text-white">Browser Notifications</div>
+                          <div className="text-[11px] text-[#A0A0A0]">Request permission for background completion alerts</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button 
+                            type="button"
+                            onClick={handleRequestNotification}
+                            className="px-3 py-1.5 bg-[#4285f4] hover:bg-[#3b78e7] text-white text-xs font-bold rounded-xl transition-colors cursor-pointer min-h-[38px]"
+                          >
+                            Request Permission
+                          </button>
+                          <button 
+                            type="button"
+                            onClick={handleSendTestNotification}
+                            className="px-3 py-1.5 bg-[#0c0c0e] hover:bg-[#1c1c20] text-gray-300 hover:text-white border border-[#26262a] text-xs font-bold rounded-xl transition-colors cursor-pointer min-h-[38px]"
+                          >
+                            Send Test
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <button 
-                          onClick={handleRequestNotification}
-                          className="px-3 py-1.5 bg-[#4285f4] hover:bg-[#3b78e7] text-white text-xs font-bold rounded-xl transition-colors cursor-pointer min-h-[36px]"
-                        >
-                          Request Permission
-                        </button>
-                        <button 
-                          onClick={handleSendTestNotification}
-                          className="px-3 py-1.5 bg-[#1F1F24] hover:bg-[#282830] text-gray-300 hover:text-white border border-[#444444] text-xs font-bold rounded-xl transition-colors cursor-pointer min-h-[36px]"
-                        >
-                          Send Test
-                        </button>
+
+                      <div className="flex items-center justify-between pt-3 border-t border-[#26262a]">
+                        <div>
+                          <div className="text-xs font-bold text-white">Chat Completed Alerts</div>
+                          <div className="text-[11px] text-[#A0A0A0]">Notify when a long response finishes streaming</div>
+                        </div>
+                        <input 
+                          type="checkbox" 
+                          checked={settings.notifications.chatDone} 
+                          onChange={(e) => handleUpdate('notifications', { chatDone: e.target.checked }, "Notification updated")}
+                          className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between pt-2">
+                        <div>
+                          <div className="text-xs font-bold text-white">Security Alerts</div>
+                          <div className="text-[11px] text-[#A0A0A0]">Receive alerts for new sign-ins and security updates</div>
+                        </div>
+                        <input 
+                          type="checkbox" 
+                          checked={settings.notifications.securityAlerts} 
+                          onChange={(e) => handleUpdate('notifications', { securityAlerts: e.target.checked }, "Notification updated")}
+                          className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
+                        />
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between pt-2 border-t border-[#414141]">
-                      <div>
-                        <div className="text-xs font-bold text-white">Chat Completed Alerts</div>
-                        <div className="text-[11px] text-[#A0A0A0]">Notify when a long response finishes streaming</div>
+                    {/* Persistent Server Notification Feed */}
+                    <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-white">
+                            Notification History ({notificationFeed.length})
+                          </div>
+                          <div className="text-[11px] text-zinc-400">
+                            {unreadFeedCount} unread across tokens, storage, chat, security &amp; integrations
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {unreadFeedCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => void NotificationService.markServerNotificationsRead()}
+                              className="min-h-[34px] px-3 py-1 rounded-xl bg-[#0c0c0e] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <CheckCheck size={13} />
+                              <span>Mark all read</span>
+                            </button>
+                          )}
+                          {notificationFeed.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => void NotificationService.clearServerNotifications()}
+                              className="min-h-[34px] px-3 py-1 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-xs font-semibold text-red-300 cursor-pointer"
+                            >
+                              Clear history
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <input 
-                        type="checkbox" 
-                        checked={settings.notifications.chatDone} 
-                        onChange={(e) => handleUpdate('notifications', { chatDone: e.target.checked }, "Notification updated")}
-                        className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
-                      />
-                    </div>
 
-                    <div className="flex items-center justify-between pt-2">
-                      <div>
-                        <div className="text-xs font-bold text-white">Security Alerts</div>
-                        <div className="text-[11px] text-[#A0A0A0]">Receive critical alerts regarding your account</div>
+                      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                        {(['all', 'tokens', 'storage', 'security', 'integrations', 'chat'] as const).map((cat) => (
+                          <button
+                            key={cat}
+                            type="button"
+                            onClick={() => setNotifCategoryFilter(cat)}
+                            className={cn(
+                              'min-h-[32px] px-3 py-1 rounded-lg text-[11px] font-semibold capitalize border whitespace-nowrap cursor-pointer',
+                              notifCategoryFilter === cat
+                                ? 'bg-[#222228] text-white border-[#3a3a42]'
+                                : 'bg-[#0c0c0e] text-zinc-400 border-[#26262a] hover:text-white'
+                            )}
+                          >
+                            {cat}
+                          </button>
+                        ))}
                       </div>
-                      <input 
-                        type="checkbox" 
-                        checked={settings.notifications.securityAlerts} 
-                        onChange={(e) => handleUpdate('notifications', { securityAlerts: e.target.checked }, "Notification updated")}
-                        className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer"
-                      />
+
+                      {filteredFeed.length === 0 ? (
+                        <div className="p-6 text-center rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-zinc-500">
+                          No notifications recorded in this category yet.
+                        </div>
+                      ) : (
+                        <div className="bg-[#0c0c0e] border border-[#26262a] rounded-xl divide-y divide-[#26262a] max-h-72 overflow-y-auto custom-scrollbar">
+                          {filteredFeed.map((item) => (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => {
+                                if (!item.read) {
+                                  void NotificationService.markServerNotificationsRead([item.id]);
+                                }
+                              }}
+                              className={cn(
+                                'w-full px-3.5 py-2.5 text-left hover:bg-[#1c1c20] flex items-start justify-between gap-3 cursor-pointer',
+                                !item.read && 'bg-[#4285f4]/5'
+                              )}
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-xs font-semibold text-white">{item.title}</span>
+                                  <span className="px-1.5 py-0.5 rounded bg-white/5 text-[9px] font-mono text-zinc-400 uppercase">
+                                    {item.category}
+                                  </span>
+                                  {!item.read && <span className="w-2 h-2 rounded-full bg-[#4285f4]" />}
+                                </div>
+                                <p className="text-[11px] text-zinc-400 mt-0.5">{item.message}</p>
+                              </div>
+                              <span className="text-[10px] font-mono text-zinc-500 shrink-0">
+                                {new Date(item.createdAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
-              {/* VOICE SUB-PAGE */}
+              {/* VOICE & SPEECH SUB-PAGE (DYNAMIC PROVIDER CATALOG) */}
               {activePage === 'voice' && (
                 <div className="space-y-4">
-                  <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl p-5 space-y-4">
-                    <div className="space-y-1.5">
-                      <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Speech Synthesis Voice</label>
-                      <select 
-                        value={settings.voice.voiceName}
-                        onChange={(e) => handleUpdate('voice', { voiceName: e.target.value }, "Voice updated")}
-                        className="w-full px-3 py-2 bg-[#1A1A1A] border border-[#414141] rounded-xl text-xs text-white focus:outline-none"
-                      >
-                        <option value="Nova">Nova (Energetic & Natural)</option>
-                        <option value="Alloy">Alloy (Warm & Balanced)</option>
-                        <option value="Echo">Echo (Deep & Grounded)</option>
-                        <option value="Fable">Fable (Expressive & Engaging)</option>
-                        <option value="Onyx">Onyx (Authoritative & Crisp)</option>
-                        <option value="Shimmer">Shimmer (Clear & Friendly)</option>
-                      </select>
+                  <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-white">Active Cloud Voices</div>
+                        <div className="text-[11px] text-zinc-400">
+                          {voiceCatalogLoading
+                            ? 'Loading available voices...'
+                            : voiceCatalog.length > 0
+                            ? `${voiceCatalog.length} real provider voices ready`
+                            : 'No cloud voice provider API key configured on the server.'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[10px] font-mono">
+                        {voiceProviders.geminiConfigured && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                            Gemini TTS
+                          </span>
+                        )}
+                        {voiceProviders.openaiConfigured && (
+                          <span className="px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-300 border border-blue-500/30">
+                            OpenAI TTS
+                          </span>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="space-y-1.5">
+                    {voiceCatalogLoading ? (
+                      <div className="p-6 text-center text-xs text-zinc-500">Loading voice catalog...</div>
+                    ) : voiceCatalog.length === 0 ? (
+                      <div className="p-5 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-zinc-400">
+                        Configure <code className="font-mono text-zinc-200">GEMINI_API_KEY</code> or <code className="font-mono text-zinc-200">OPENAI_API_KEY</code> on the server to enable high-definition voices.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-64 overflow-y-auto custom-scrollbar pr-1">
+                        {voiceCatalog.map((v) => {
+                          const isSelected = settings.voice.voiceName === v.id;
+                          return (
+                            <button
+                              key={v.id}
+                              type="button"
+                              onClick={() => void handleUpdate('voice', { voiceName: v.id }, `Voice set to ${v.label}`)}
+                              className={cn(
+                                'p-3 rounded-xl border text-left transition-colors cursor-pointer space-y-1',
+                                isSelected
+                                  ? 'bg-[#4285f4]/15 border-[#4285f4]/50'
+                                  : 'bg-[#0c0c0e] border-[#26262a] hover:bg-[#1c1c20]'
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-white">{v.label}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-white/5 text-[9px] font-mono text-zinc-300 capitalize">
+                                  {v.gender}
+                                </span>
+                              </div>
+                              <div className="text-[11px] font-medium text-[#60a5fa]">
+                                {v.nature} · {v.providerLabel}
+                              </div>
+                              <div className="text-[10px] text-zinc-400 line-clamp-2">{v.description}</div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5 pt-2 border-t border-[#26262a]">
                       <div className="flex justify-between text-xs">
                         <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Speech Rate</label>
                         <span className="font-mono text-white font-bold">{settings.voice.speechRate}x</span>
                       </div>
                       <input 
                         type="range" 
-                        min="0.8" 
+                        min="0.75" 
                         max="1.5" 
-                        step="0.1" 
+                        step="0.05" 
                         value={settings.voice.speechRate}
                         onChange={(e) => handleUpdate('voice', { speechRate: parseFloat(e.target.value) })}
                         className="w-full accent-[#4285f4] cursor-pointer"
                       />
                     </div>
 
-                    <div className="pt-2 flex gap-3">
+                    {voiceTestError && (
+                      <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-300">
+                        {voiceTestError}
+                      </div>
+                    )}
+
+                    <div className="pt-1 flex gap-3">
                       <button 
-                        onClick={() => handleTestVoice(settings.voice.voiceName, settings.voice.speechRate)}
-                        className="flex-1 py-2.5 bg-[#1A1A1A] hover:bg-[#383838] border border-[#414141] text-xs font-bold text-white rounded-xl transition-colors flex items-center justify-center gap-2"
+                        type="button"
+                        disabled={isTestingVoice || voiceCatalog.length === 0}
+                        onClick={() => void handleTestVoice(settings.voice.voiceName, settings.voice.speechRate)}
+                        className="flex-1 min-h-[44px] py-2.5 bg-[#0c0c0e] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-bold text-white rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                       >
-                        <Volume2 size={16} />
-                        <span>Preview Voice Audio</span>
+                        {isTestingVoice ? <Loader2 size={16} className="animate-spin" /> : <Volume2 size={16} />}
+                        <span>{isTestingVoice ? 'Synthesizing Voice...' : 'Preview Voice Audio'}</span>
                       </button>
                     </div>
                   </div>
@@ -3041,81 +4280,264 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
 
-              {/* STORAGE SUB-PAGE */}
-              {activePage === 'storage' && (
-                <div className="space-y-4">
-                  <div className="bg-[#2C2C2C] border border-[#414141] rounded-2xl p-5 space-y-4">
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <div className="text-xs font-bold text-white">Total Storage Consumed</div>
-                        <div className="text-lg font-bold text-white mt-0.5">
-                          {(realStorageBytes / (1024 * 1024)).toFixed(2)} MB / {(MALIK_CLOUD_QUOTA_BYTES / 1_000_000).toFixed(0)} MB
+              {/* STORAGE SUB-PAGE (SI 350 MB QUOTA, RECONCILE, SEARCH, BULK DELETE, PREVIEW) */}
+              {activePage === 'storage' && (() => {
+                const sq = storageSearch.trim().toLowerCase();
+                const visibleCloudFiles = sq
+                  ? cloudFilesList.filter((cf) => cf.name.toLowerCase().includes(sq) || (cf.mimeType || '').toLowerCase().includes(sq))
+                  : cloudFilesList;
+                const usedPct = Math.min(100, (realStorageBytes / MALIK_CLOUD_QUOTA_BYTES) * 100);
+                const almostFull = usedPct >= 85;
+                const selectedCount = selectedCloudIds.size;
+
+                return (
+                  <div className="space-y-4">
+                    <div className="bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="text-xs font-bold text-white">Total Private Cloud Storage</div>
+                          <div className="text-lg font-bold text-white mt-0.5 font-mono">
+                            {formatSiMb(realStorageBytes)} / {(MALIK_CLOUD_QUOTA_BYTES / 1_000_000).toFixed(0)} MB
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={isReconcilingStorage}
+                            onClick={async () => {
+                              setIsReconcilingStorage(true);
+                              try {
+                                const files = await infCloudService.listUserFiles();
+                                const rec = await infCloudService.reconcileServerQuota(files);
+                                if (rec) {
+                                  setRealStorageBytes(rec.usedBytes);
+                                }
+                                setCloudFilesList(files);
+                                setSaveToast('Storage quota recalculated cleanly');
+                                setTimeout(() => setSaveToast(null), 2500);
+                              } catch (err: any) {
+                                setActionError(err?.message || 'Failed to recalculate cloud storage.');
+                              } finally {
+                                setIsReconcilingStorage(false);
+                              }
+                            }}
+                            className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#0c0c0e] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw size={13} className={isReconcilingStorage ? 'animate-spin' : ''} />
+                            <span>{isReconcilingStorage ? 'Recalculating...' : 'Recalculate'}</span>
+                          </button>
                         </div>
                       </div>
-                      <button 
-                        onClick={async () => {
-                          await infCloudService.clearLocalCache();
-                          await refreshCloudStorageView();
-                          handleUpdate('usage', { storageUsedBytes: realStorageBytes }, "Storage usage refreshed");
-                        }}
-                        className="p-2 rounded-xl bg-[#1A1A1A] hover:bg-[#383838] border border-[#414141] text-[#A0A0A0] hover:text-white transition-colors"
-                        title="Refresh Storage & Clear Temporary Cache"
-                      >
-                        <RefreshCw size={16} />
-                      </button>
+
+                      <div className="w-full h-2.5 bg-[#0c0c0e] rounded-full overflow-hidden">
+                        <div
+                          className={cn(
+                            'h-full transition-all duration-300',
+                            usedPct >= 100 ? 'bg-red-500' : almostFull ? 'bg-amber-400' : 'bg-[#4285f4]'
+                          )}
+                          style={{ width: `${realStorageBytes > 0 ? Math.max(1, usedPct).toFixed(1) : '0'}%` }}
+                        />
+                      </div>
+
+                      <p className="text-[11px] text-[#A0A0A0] leading-relaxed">
+                        Files uploaded in conversations share your 350 MB decimal Private Cloud quota. Recalculating syncs server usage non-destructively without deleting files.
+                      </p>
+
+                      {cloudFilesList.length > 0 && (
+                        <div className="pt-3 border-t border-[#26262a] space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="relative flex-1 min-w-[180px]">
+                              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500" />
+                              <input
+                                type="text"
+                                value={storageSearch}
+                                onChange={(e) => setStorageSearch(e.target.value)}
+                                placeholder="Search stored files..."
+                                className="w-full h-9 pl-8 pr-3 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-500"
+                              />
+                            </div>
+                            {selectedCount > 0 && (
+                              <button
+                                type="button"
+                                disabled={isBulkDeleting}
+                                onClick={() => {
+                                  const targets = cloudFilesList.filter((f) => selectedCloudIds.has(f.id));
+                                  setConfirmModal({
+                                    title: `Delete ${targets.length} selected file(s)?`,
+                                    description: 'Selected files will be permanently removed from your Private Cloud.',
+                                    confirmLabel: 'Delete Selected',
+                                    onConfirm: async () => {
+                                      setIsBulkDeleting(true);
+                                      try {
+                                        for (const cf of targets) {
+                                          await infCloudService.deleteCloudFile(cf);
+                                        }
+                                        setSelectedCloudIds(new Set());
+                                        await refreshCloudStorageView();
+                                        setSaveToast(`Deleted ${targets.length} file(s)`);
+                                        setTimeout(() => setSaveToast(null), 2500);
+                                      } catch (err: any) {
+                                        setActionError(err?.message || 'Bulk delete failed.');
+                                      } finally {
+                                        setIsBulkDeleting(false);
+                                      }
+                                    },
+                                  });
+                                }}
+                                className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-600/20 hover:bg-red-600 border border-red-500/30 text-xs font-semibold text-red-200 hover:text-white cursor-pointer"
+                              >
+                                Delete Selected ({selectedCount})
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="space-y-2 max-h-72 overflow-y-auto custom-scrollbar">
+                            {visibleCloudFiles.map((cf) => {
+                              const isChecked = selectedCloudIds.has(cf.id);
+                              return (
+                                <div key={cf.id} className="flex items-center justify-between gap-3 px-3 py-2.5 bg-[#0c0c0e] border border-[#26262a] rounded-xl">
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={isChecked}
+                                      onChange={(e) => {
+                                        setSelectedCloudIds((prev) => {
+                                          const next = new Set(prev);
+                                          if (e.target.checked) next.add(cf.id);
+                                          else next.delete(cf.id);
+                                          return next;
+                                        });
+                                      }}
+                                      className="w-4 h-4 accent-[#4285f4] rounded cursor-pointer shrink-0"
+                                      aria-label={`Select ${cf.name}`}
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="text-xs font-semibold text-white truncate">{cf.name}</div>
+                                      <div className="text-[10px] text-[#A0A0A0] font-mono">
+                                        {formatSiMb(cf.size)} · {cf.mimeType || 'file'}
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        setPreviewCloudFile(cf);
+                                        setPreviewCloudText(null);
+                                        if (cf.downloadUrl && cf.category !== 'image' && /text|json|javascript|typescript|markdown|csv|xml/i.test(cf.mimeType || cf.name)) {
+                                          setPreviewCloudLoading(true);
+                                          try {
+                                            const r = await fetch(cf.downloadUrl);
+                                            if (r.ok) {
+                                              const txt = await r.text();
+                                              setPreviewCloudText(txt.slice(0, 20000));
+                                            }
+                                          } catch {}
+                                          setPreviewCloudLoading(false);
+                                        }
+                                      }}
+                                      className="p-2 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white transition-colors cursor-pointer"
+                                      title={`Preview ${cf.name}`}
+                                    >
+                                      <Eye size={14} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={deletingCloudFileId === cf.id}
+                                      onClick={async () => {
+                                        setDeletingCloudFileId(cf.id);
+                                        try {
+                                          await infCloudService.deleteCloudFile(cf);
+                                          await refreshCloudStorageView();
+                                          setSaveToast(`Deleted "${cf.name}"`);
+                                          setTimeout(() => setSaveToast(null), 2000);
+                                        } catch (err: any) {
+                                          setActionError(err?.message || `Failed to delete "${cf.name}"`);
+                                        } finally {
+                                          setDeletingCloudFileId(null);
+                                        }
+                                      }}
+                                      className="p-2 rounded-lg hover:bg-red-500/20 text-[#A0A0A0] hover:text-red-400 transition-colors disabled:opacity-40 cursor-pointer"
+                                      title={`Delete ${cf.name}`}
+                                    >
+                                      <Trash2 size={14} />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
-                    <div className="w-full h-2 bg-[#1A1A1A] rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-[#4285f4]"
-                        style={{ width: `${Math.min(100, Math.max(0.5, (realStorageBytes / MALIK_CLOUD_QUOTA_BYTES) * 100)).toFixed(1)}%` }}
-                      />
-                    </div>
-
-                    <p className="text-[11px] text-[#A0A0A0] leading-relaxed">
-                      Files and attachments uploaded in conversations are stored privately under your 350 MB Private Cloud quota. Deleting a file frees its cloud storage space immediately.
-                    </p>
-
-                    {cloudFilesList.length > 0 && (
-                      <div className="pt-3 border-t border-[#414141] space-y-2 max-h-60 overflow-y-auto">
-                        {cloudFilesList.map((cf) => (
-                          <div key={cf.id} className="flex items-center justify-between gap-3 px-3 py-2 bg-[#1A1A1A] border border-[#414141] rounded-xl">
+                    {/* Storage File Preview Modal */}
+                    {previewCloudFile && (
+                      <div className="fixed inset-0 z-[170] flex items-center justify-center p-4 bg-black/85">
+                        <div className="w-full max-w-lg bg-[#141416] border border-[#26262a] rounded-2xl p-5 space-y-4 shadow-2xl">
+                          <div className="flex items-center justify-between gap-2">
                             <div className="min-w-0">
-                              <div className="text-xs font-semibold text-white truncate">{cf.name}</div>
-                              <div className="text-[10px] text-[#A0A0A0] font-mono">
-                                {(cf.size / (1024 * 1024) >= 1
-                                  ? `${(cf.size / (1024 * 1024)).toFixed(2)} MB`
-                                  : `${Math.max(1, Math.round(cf.size / 1024))} KB`)}
+                              <div className="text-sm font-bold text-white truncate">{previewCloudFile.name}</div>
+                              <div className="text-[11px] font-mono text-zinc-400">
+                                {formatSiMb(previewCloudFile.size)} · {previewCloudFile.mimeType || 'file'}
                               </div>
                             </div>
                             <button
                               type="button"
-                              disabled={deletingCloudFileId === cf.id}
-                              onClick={async () => {
-                                setDeletingCloudFileId(cf.id);
-                                try {
-                                  await infCloudService.deleteCloudFile(cf);
-                                  await refreshCloudStorageView();
-                                  setSaveToast(`Deleted "${cf.name}"`);
-                                  setTimeout(() => setSaveToast(null), 2000);
-                                } catch (err: any) {
-                                  setActionError(err?.message || `Failed to delete "${cf.name}"`);
-                                } finally {
-                                  setDeletingCloudFileId(null);
-                                }
-                              }}
-                              className="p-1.5 rounded-lg hover:bg-red-500/20 text-[#A0A0A0] hover:text-red-400 transition-colors disabled:opacity-40 shrink-0"
-                              title={`Delete ${cf.name}`}
+                              onClick={() => setPreviewCloudFile(null)}
+                              className="p-1.5 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white cursor-pointer"
                             >
-                              <Trash2 size={14} />
+                              <X size={16} />
                             </button>
                           </div>
-                        ))}
+
+                          {previewCloudFile.category === 'image' && sanitizeImageSrc(previewCloudFile.downloadUrl) ? (
+                            <div className="rounded-xl overflow-hidden bg-black border border-[#26262a] max-h-80 flex items-center justify-center">
+                              <img
+                                src={sanitizeImageSrc(previewCloudFile.downloadUrl)}
+                                alt={previewCloudFile.name}
+                                className="max-h-80 object-contain"
+                              />
+                            </div>
+                          ) : previewCloudLoading ? (
+                            <div className="p-8 text-center text-xs text-zinc-400">Loading preview...</div>
+                          ) : previewCloudText !== null ? (
+                            <pre className="p-3 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-[11px] font-mono text-zinc-200 max-h-72 overflow-auto whitespace-pre-wrap">
+                              {previewCloudText}
+                            </pre>
+                          ) : (
+                            <div className="p-5 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-zinc-400">
+                              Inline preview is not available for this binary format. You can open or download the file directly.
+                            </div>
+                          )}
+
+                          <div className="flex items-center justify-end gap-2">
+                            {previewCloudFile.downloadUrl && sanitizeExternalHref(previewCloudFile.downloadUrl) && (
+                              <a
+                                href={sanitizeExternalHref(previewCloudFile.downloadUrl)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="min-h-[38px] px-4 py-2 rounded-xl bg-[#4285f4] hover:bg-[#3b78e7] text-white text-xs font-bold inline-flex items-center gap-1.5"
+                              >
+                                <ExternalLink size={13} />
+                                <span>Open / Download</span>
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setPreviewCloudFile(null)}
+                              className="min-h-[38px] px-4 py-2 rounded-xl bg-[#0c0c0e] hover:bg-[#1c1c20] border border-[#26262a] text-xs font-semibold text-white cursor-pointer"
+                            >
+                              Close
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     )}
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* PRIVACY CENTER SUB-PAGE */}
               {activePage === 'privacy' && (
@@ -3164,10 +4586,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             onConfirm: async () => {
                               const currentUid = auth.currentUser?.uid || user?.uid;
                               try {
-                                const idToken = await auth.currentUser?.getIdToken().catch(() => null);
-                                const headers: Record<string, string> = {};
-                                if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-                                await fetch(getApiUrl('/api/privacy/account'), { method: 'DELETE', headers });
+                                const { authFetch } = await import('../../lib/authFetch');
+                                await authFetch('/api/privacy/account', { method: 'DELETE', skipIfUnauthenticated: true });
                               } catch {}
                               await onClearAllMemories?.();
                               await onClearAllSessions?.();

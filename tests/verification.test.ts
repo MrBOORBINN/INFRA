@@ -2785,8 +2785,9 @@ async function runTests() {
     }
 
     const adminSrc = fs.readFileSync(path.join(process.cwd(), "server/firebaseAdmin.ts"), "utf-8");
-    assert(!adminSrc.includes("firebase-admin/firestore"), "Starter-Tier compliance: must not use firebase-admin/firestore");
-    assert(!/verifyIdToken\([^,]+,\s*true\)/.test(adminSrc), "Starter-Tier compliance: must not pass checkRevoked=true");
+    assert(adminSrc.includes("firestoreDatabaseId") && adminSrc.includes("getFirestore(app, dbId)"), "Owned-project Firebase Admin must target explicit firestoreDatabaseId");
+    assert(!adminSrc.includes("metadata.google.internal"), "Firebase Admin must not query GCP instance metadata URLs");
+    assert(!/verifyIdToken\([^,]+,\s*true\)/.test(adminSrc), "Firebase Admin must not pass checkRevoked=true");
   });
 
   // Scenario 79: Verified identity integrity for creditStore & agePolicy
@@ -5011,6 +5012,336 @@ async function runTests() {
       deleteAllUserTasksAndWorkspace(uid);
       workspaceDb.deleteUserRelationalData(uid);
     }
+  });
+
+  // Scenario 118: Server-checked Age Verification (Minimization, <13 Block, Non-Downgrade Teen Lock)
+  await test("Scenario 118: Age verification stores minimized age tier, blocks under-13, and preserves non-downgrade teen lock", async () => {
+    const { deleteUserAgeData, getAgePolicyRecord, lockTeenPresetForUser, verifyUserDob } = await import("../server/ageVerification");
+
+    const uidAdult = `sc118-adult-${Date.now()}`;
+    const uidTeen = `sc118-teen-${Date.now()}`;
+    const uidChild = `sc118-child-${Date.now()}`;
+    try {
+      const adultRes = verifyUserDob(uidAdult, "1995-04-12");
+      assert(adultRes.allowed === true && adultRes.ageTier === "adult_18_plus" && !adultRes.strictTeenMode, "1995 DOB should verify as adult_18_plus");
+      const adultRec: any = getAgePolicyRecord(uidAdult);
+      assert(adultRec.birthYearMonth === "1995-04" && adultRec.dob === undefined && adultRec.birthDate === undefined, "Age record must store only minimized birthYearMonth and never full DOB");
+
+      const teenPreset = lockTeenPresetForUser(uidTeen);
+      assert(teenPreset.allowed === true && teenPreset.ageTier === "teen_13_17" && teenPreset.strictTeenMode === true, "17 or under preset must lock teen_13_17 strict mode");
+      const adultRetry = verifyUserDob(uidTeen, "1990-01-01");
+      assert(adultRetry.ageTier === "teen_13_17" && adultRetry.strictTeenMode === true, "Locked teen account must not downgrade back to adult tier");
+
+      const now = new Date();
+      const childDob = `${now.getUTCFullYear() - 10}-06-15`;
+      const childRes = verifyUserDob(uidChild, childDob);
+      assert(childRes.allowed === false && childRes.ageTier === "under_13_blocked" && childRes.blockedUnder13 === true, "Under-13 DOB must block account access");
+    } finally {
+      deleteUserAgeData(uidAdult);
+      deleteUserAgeData(uidTeen);
+      deleteUserAgeData(uidChild);
+    }
+  });
+
+  // Scenario 119: Strict 350 MB SI Storage Quota & Non-Destructive Reconciliation
+  await test("Scenario 119: Cloud storage enforces decimal 350 MB SI quota thresholds and reconciles drift without deleting files", async () => {
+    const {
+      BYTES_PER_MB,
+      MALIK_CLOUD_QUOTA_BYTES,
+      commitCloudStorage,
+      deleteUserCloudQuota,
+      getCloudQuotaStatus,
+      reconcileCloudStorage,
+      reserveCloudStorage,
+    } = await import("../server/cloudQuotaService");
+
+    assert(BYTES_PER_MB === 1_000_000 && MALIK_CLOUD_QUOTA_BYTES === 350_000_000, "Cloud quota must use exact 350 MB SI decimal limit");
+    const uid = `sc119-${Date.now()}`;
+    try {
+      const res1 = await reserveCloudStorage(uid, "f1", 300_000_000, "archive.zip");
+      assert(res1.ok === true && res1.quota.almostFull === true && res1.quota.isFull === false, "300 MB reservation (85.7%) must trigger almostFull");
+      const com1 = await commitCloudStorage(uid, { reservationId: res1.ok ? res1.reservation.reservationId : undefined, fileId: "f1", size: 300_000_000, name: "archive.zip" });
+      assert(com1.ok === true && com1.quota.usedBytes === 300_000_000, "Commit must record 300 MB used");
+
+      const overflow = await reserveCloudStorage(uid, "f2", 60_000_000, "too-big.bin");
+      assert(overflow.ok === false && overflow.code === "QUOTA_EXCEEDED", "Exceeding 350 MB ceiling must reject reservation");
+
+      const res2 = await reserveCloudStorage(uid, "f2", 50_000_000, "exact-cap.bin");
+      assert(res2.ok === true && res2.quota.isFull === true, "Reaching 350 MB exactly must set isFull=true");
+      await commitCloudStorage(uid, { reservationId: res2.ok ? res2.reservation.reservationId : undefined, fileId: "f2", size: 50_000_000, name: "exact-cap.bin" });
+
+      const reconciled = await reconcileCloudStorage(uid, [
+        { id: "f1", size: 120_000_000, name: "archive.zip" },
+        { id: "f2", size: 30_000_000, name: "exact-cap.bin" },
+      ]);
+      assert(reconciled.usedBytes === 150_000_000 && reconciled.fileCount === 2 && !reconciled.almostFull, "Reconcile must repair drift cleanly while retaining both active files");
+      const fetched = await getCloudQuotaStatus(uid);
+      assert(fetched.usedBytes === 150_000_000, "Updated quota status must persist after reconcile");
+    } finally {
+      await deleteUserCloudQuota(uid);
+    }
+  });
+
+  // Scenario 120: Real Voice Catalog Filtering by Active Server Providers
+  await test("Scenario 120: Voice catalog exposes only voices matching active server API providers", async () => {
+    const { getVoiceCatalog } = await import("../server/voiceService");
+    const uid = `sc120-${Date.now()}`;
+
+    await withServerTestEnv({ geminiApiKey: null, apiKey: null, openAiApiKey: null }, () => {
+      const empty = getVoiceCatalog(uid);
+      assert(empty.voices.length === 0 && !empty.providers.geminiConfigured && !empty.providers.openaiConfigured, "Voice catalog must return empty list when no provider keys exist");
+    });
+
+    await withServerTestEnv({ geminiApiKey: "AIza-test-key", apiKey: null, openAiApiKey: null }, () => {
+      const gemOnly = getVoiceCatalog(uid);
+      assert(gemOnly.providers.geminiConfigured && !gemOnly.providers.openaiConfigured, "Gemini-only config must report geminiConfigured only");
+      assert(gemOnly.voices.length > 0 && gemOnly.voices.every((v) => v.provider === "gemini"), "Gemini-only config must return exclusively Gemini voices");
+    });
+
+    await withServerTestEnv({ geminiApiKey: null, apiKey: null, openAiApiKey: "sk-test-openai-voice" }, () => {
+      const oaiOnly = getVoiceCatalog(uid);
+      assert(!oaiOnly.providers.geminiConfigured && oaiOnly.providers.openaiConfigured, "OpenAI-only config must report openaiConfigured only");
+      assert(oaiOnly.voices.length > 0 && oaiOnly.voices.every((v) => v.provider === "openai"), "OpenAI-only config must return exclusively OpenAI voices");
+    });
+  });
+
+  // Scenario 121: Persistent Notification Center Events, Cooldown Deduplication & Read/Clear State
+  await test("Scenario 121: Notifications emit all 10 event categories with deduplication, read tracking, and clear persistence", async () => {
+    const {
+      clearNotifications,
+      deleteUserNotifications,
+      emitNotification,
+      listNotifications,
+      markNotificationsRead,
+    } = await import("../server/notificationsService");
+
+    const uid = `sc121-${Date.now()}`;
+    try {
+      const events = [
+        "tokens_reset",
+        "low_tokens",
+        "response_ready",
+        "upload_complete",
+        "upload_failed",
+        "storage_almost_full",
+        "storage_full",
+        "new_signin",
+        "security_updated",
+        "integration_attention",
+      ] as const;
+
+      for (const ev of events) {
+        const res = emitNotification(uid, ev, { cooldownMs: 60_000 });
+        assert(res.emitted === true && res.item?.eventKey === ev, `Event ${ev} must emit cleanly`);
+      }
+
+      const dup = emitNotification(uid, "low_tokens", { cooldownMs: 60_000 });
+      assert(dup.emitted === false, "Duplicate low_tokens inside cooldown window must be suppressed");
+
+      const list1 = listNotifications(uid);
+      assert(list1.items.length === 10 && list1.unreadCount === 10, "All 10 distinct notification events must be stored unread");
+
+      const markedOne = markNotificationsRead(uid, [list1.items[0].id]);
+      assert(markedOne.unreadCount === 9, "Marking single notification read must decrement unreadCount");
+
+      const markedAll = markNotificationsRead(uid);
+      assert(markedAll.unreadCount === 0, "Marking all notifications read must zero unreadCount");
+
+      clearNotifications(uid);
+      const afterClear = listNotifications(uid);
+      assert(afterClear.items.length === 0 && afterClear.unreadCount === 0, "Clear must empty notification feed");
+    } finally {
+      deleteUserNotifications(uid);
+    }
+  });
+
+  // Scenario 122: OAuth Redirect APP_BASE_URL Priority, PKCE S256, CSRF Nonce Guard & Reconnect Expiry State
+  await test("Scenario 122: OAuth enforces APP_BASE_URL redirect priority, PKCE challenges, CSRF validation, and expired reconnect states", async () => {
+    const {
+      buildThirdPartyOAuthUrl,
+      completeThirdPartyOAuthCallback,
+      deleteUserIntegrations,
+      getOAuthCallbackUrl,
+      listIntegrationsForUser,
+      markIntegrationAttention,
+    } = await import("../server/integrationsHub");
+
+    const uid = `sc122-${Date.now()}`;
+    const prevBase = process.env.APP_BASE_URL;
+    const prevGitlabId = process.env.GITLAB_CLIENT_ID;
+    const prevGitlabSecret = process.env.GITLAB_CLIENT_SECRET;
+    try {
+      process.env.APP_BASE_URL = "https://ais-dev-gd6n3d5iy5jn2kc2eheoy4-288275379223.asia-east1.run.app/";
+      process.env.GITLAB_CLIENT_ID = "gl-client-test";
+      process.env.GITLAB_CLIENT_SECRET = "gl-secret-test";
+
+      const cb = getOAuthCallbackUrl("https://evil.example.com");
+      assert(
+        cb === "https://ais-dev-gd6n3d5iy5jn2kc2eheoy4-288275379223.asia-east1.run.app/auth/oauth/callback",
+        `APP_BASE_URL must take strict precedence over arbitrary request origins, got ${cb}`
+      );
+
+      const auth = buildThirdPartyOAuthUrl(uid, "gitlab");
+      assert(
+        auth.url.includes("code_challenge_method=S256") && auth.url.includes("code_challenge=") && Boolean(auth.stateNonce),
+        "GitLab OAuth authorize URL must include S256 PKCE challenge and CSRF nonce"
+      );
+
+      let csrfRejected = false;
+      try {
+        await completeThirdPartyOAuthCallback({
+          code: "dummy-code",
+          state: auth.state,
+          nonceCookie: "tampered-nonce",
+        });
+      } catch (err: any) {
+        csrfRejected = /CSRF/i.test(String(err?.message || ""));
+      }
+      assert(csrfRejected, "Mismatched OAuth CSRF nonce must reject callback cleanly");
+
+      // Mark integration attention on a connected-style record via encrypted user file check
+      const fsMod = await import("node:fs");
+      const pathMod = await import("node:path");
+      const recFile = pathMod.join(process.cwd(), "data", "user_integrations", `${uid}.json`);
+      fsMod.writeFileSync(
+        recFile,
+        JSON.stringify({
+          uid,
+          updatedAt: new Date().toISOString(),
+          records: {
+            github: {
+              integrationId: "github",
+              enabled: true,
+              status: "connected",
+              connectedAt: new Date().toISOString(),
+              scopes: ["read:user"],
+              settings: { autoContext: true, readOnly: true, syncNotifications: false },
+              encryptedSecret: { iv: "aa", tag: "bb", ciphertext: "cc" },
+            },
+          },
+        }),
+        "utf8"
+      );
+
+      markIntegrationAttention(uid, "github", "expired_reconnect_required", "HTTP 401 token expired");
+      const list = listIntegrationsForUser(uid);
+      const gh = list.find((i) => i.id === "github");
+      assert(
+        gh?.status === "expired_reconnect_required" && gh.lastError === "HTTP 401 token expired",
+        "markIntegrationAttention must expose expired_reconnect_required status and error detail"
+      );
+    } finally {
+      if (prevBase === undefined) delete process.env.APP_BASE_URL;
+      else process.env.APP_BASE_URL = prevBase;
+      if (prevGitlabId === undefined) delete process.env.GITLAB_CLIENT_ID;
+      else process.env.GITLAB_CLIENT_ID = prevGitlabId;
+      if (prevGitlabSecret === undefined) delete process.env.GITLAB_CLIENT_SECRET;
+      else process.env.GITLAB_CLIENT_SECRET = prevGitlabSecret;
+      deleteUserIntegrations(uid);
+    }
+  });
+
+  // Scenario 123: Explicit Memory Trigger Detection & Ambiguous/Sensitive Guardrails
+  await test("Scenario 123: Explicit memory trigger parses concrete facts, flags bare save requests as ambiguous, and blocks secrets", async () => {
+    const { detectExplicitMemoryTrigger } = await import("../src/services/memoryEngine");
+
+    const explicit = detectExplicitMemoryTrigger("remember this: always answer in dark mode TypeScript");
+    assert(explicit.kind === "explicit" && explicit.fact.includes("always answer in dark mode TypeScript"), "Concrete remember prompt must extract fact");
+
+    const bare1 = detectExplicitMemoryTrigger("save this");
+    const bare2 = detectExplicitMemoryTrigger("remember this");
+    const bare3 = detectExplicitMemoryTrigger("ise save kar");
+    assert(bare1.kind === "ambiguous" && bare2.kind === "ambiguous" && bare3.kind === "ambiguous", "Bare save/remember prompts must return ambiguous");
+
+    const secret = detectExplicitMemoryTrigger("remember this: password = supersecret12345");
+    assert(secret.kind === "sensitive", "Password/secret remember prompt must be blocked as sensitive");
+
+    const normal = detectExplicitMemoryTrigger("Explain how binary search works");
+    assert(normal.kind === "none", "Regular question must not trigger explicit memory save");
+  });
+
+  // Scenario 124: Firebase Admin Token Diagnostics & Preview CORS Allowlist
+  await test("Scenario 124: Firebase token verifier rejects malformed/forged tokens with diagnostics and CORS includes APP_URL & X-Google-Access-Token", async () => {
+    const {
+      verifyRawFirebaseIdTokenDetailed,
+      verifyFirebaseBearerTokenDetailed,
+      resolveFirebaseProjectId,
+      resolveFirestoreDatabaseId,
+    } = await import("../server/firebaseAdmin");
+    const { getAllowedOrigins, isOriginAllowed, buildCorsHeaders } = await import("../server/httpSecurity");
+
+    assert(resolveFirebaseProjectId() === "gen-lang-client-0140681773", "Project ID must resolve to gen-lang-client-0140681773");
+    const prevFbProj = process.env.FIREBASE_PROJECT_ID;
+    try {
+      process.env.FIREBASE_PROJECT_ID = "INFRA@64565";
+      assert(
+        resolveFirebaseProjectId() === "gen-lang-client-0140681773",
+        "Invalid placeholder FIREBASE_PROJECT_ID=INFRA@64565 must be ignored in favor of firebase-applet-config.json"
+      );
+    } finally {
+      if (prevFbProj === undefined) delete process.env.FIREBASE_PROJECT_ID;
+      else process.env.FIREBASE_PROJECT_ID = prevFbProj;
+    }
+    assert(
+      resolveFirestoreDatabaseId() === "ai-studio-androidinfra-2af55c62-67c9-42cb-84cd-284de9b4e041",
+      "Firestore database ID must match firebase-applet-config.json"
+    );
+
+    const missing = await verifyFirebaseBearerTokenDetailed(undefined);
+    assert(missing.user === null && missing.errorCode === "auth/missing-bearer", "Missing Bearer header must return auth/missing-bearer");
+
+    const malformed = await verifyRawFirebaseIdTokenDetailed("not-a-jwt");
+    assert(malformed.user === null && malformed.errorCode === "auth/invalid-jwt-format", "Malformed JWT must fail fast with auth/invalid-jwt-format");
+
+    const fakeJwt = [
+      Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "fakekid" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ iss: "https://securetoken.google.com/gen-lang-client-0140681773", aud: "gen-lang-client-0140681773", sub: "u1", exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url"),
+      "invalid-signature",
+    ].join(".");
+    const forged = await verifyRawFirebaseIdTokenDetailed(fakeJwt);
+    assert(forged.user === null && Boolean(forged.errorCode), "Forged RS256 token must never verify");
+
+    const prevAppUrl = process.env.APP_URL;
+    try {
+      process.env.APP_URL = "https://custom-preview.example.com/subpath";
+      const allowed = getAllowedOrigins();
+      assert(allowed.has("https://custom-preview.example.com"), "getAllowedOrigins must include APP_URL origin");
+      assert(isOriginAllowed("https://ais-dev-gd6n3d5iy5jn2kc2eheoy4-288275379223.asia-east1.run.app"), "Dev Cloud Run origin must be allowed");
+      assert(isOriginAllowed("https://ais-pre-gd6n3d5iy5jn2kc2eheoy4-288275379223.asia-east1.run.app"), "Pre Cloud Run origin must be allowed");
+      const cors = buildCorsHeaders("https://custom-preview.example.com");
+      assert(cors["Access-Control-Allow-Headers"]?.includes("X-Google-Access-Token"), "CORS must allow X-Google-Access-Token header");
+    } finally {
+      if (prevAppUrl === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevAppUrl;
+    }
+  });
+
+  // Scenario 125: Live Google Server Verification (SecureToken Certs, OAuth Discovery, Gemini, Admin Probes)
+  await test("Scenario 125: Server verifies Firebase SecureToken certs, Google OAuth discovery, and Gemini API cleanly with Google", async () => {
+    const { verifyServersWithGoogle } = await import("../server/googleVerification");
+    const report = await verifyServersWithGoogle(null);
+
+    assert(report.projectId === "gen-lang-client-0140681773", "Report projectId must match Firebase config");
+    assert(
+      report.checks.firebaseSecureTokenCerts.status === "verified",
+      `Expected Google SecureToken certs verified, got ${report.checks.firebaseSecureTokenCerts.status}: ${report.checks.firebaseSecureTokenCerts.message}`
+    );
+    assert(
+      report.checks.googleOAuthDiscovery.status === "verified",
+      `Expected Google OAuth discovery verified, got ${report.checks.googleOAuthDiscovery.status}: ${report.checks.googleOAuthDiscovery.message}`
+    );
+    assert(
+      report.checks.geminiApi.status === "verified" || report.checks.geminiApi.status === "unconfigured",
+      `Gemini check must be verified or unconfigured, got ${report.checks.geminiApi.status}: ${report.checks.geminiApi.message}`
+    );
+    assert(
+      ["verified", "iam_permission_required"].includes(report.checks.firebaseAdminAuth.status),
+      `Admin Auth check unexpected status: ${report.checks.firebaseAdminAuth.status}`
+    );
+    assert(
+      ["verified", "iam_permission_required"].includes(report.checks.firebaseAdminFirestore.status),
+      `Admin Firestore check unexpected status: ${report.checks.firebaseAdminFirestore.status}`
+    );
   });
 
   console.log("==================================================");

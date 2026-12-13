@@ -14,13 +14,25 @@ import {
   extractBearerToken,
   VerifiedFirebaseUser,
   verifyFirebaseBearerToken,
+  verifyFirebaseBearerTokenDetailed,
   verifyRawFirebaseIdToken,
 } from "./server/firebaseAdmin";
+import { verifyServersWithGoogle } from "./server/googleVerification";
 import {
   resolveServerAgePolicy,
+  verifyAndPersistAccountAge,
   AuthenticatedIdentityRecord,
 } from "./server/agePolicy";
 import { LiveVoiceBridge, VoiceLanguageMode } from "./server/liveVoiceBridge";
+import { getVoiceCatalog, synthesizeVoiceSpeech } from "./server/voiceService";
+import {
+  clearNotifications,
+  deleteUserNotifications,
+  emitNotification,
+  listNotifications,
+  markNotificationsRead,
+  NotificationEventKey,
+} from "./server/notificationsService";
 import {
   checkRateLimit,
   isVerifiedOwner,
@@ -65,7 +77,7 @@ import {
   revokeAllUserPermissions,
   updateUserPermissions,
 } from "./server/permissionService";
-import { infraCore } from "./server/infraCore";
+import { infraCore, saveUserMemoryDomainEntry } from "./server/infraCore";
 import { runInfraChatPipeline } from "./server/infraOrchestrator";
 import { clearTokenOptimizerCache } from "./server/engines/tokenOptimizer";
 import {
@@ -187,6 +199,7 @@ import {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   const PORT = Math.max(1, Number(process.env.PORT) || 3000);
 
   const standardJsonParser = express.json({ limit: '2mb' });
@@ -222,12 +235,15 @@ async function startServer() {
   }
 
   async function requireAuth(req: express.Request, res: express.Response): Promise<VerifiedFirebaseUser | null> {
-    const authUser = await getAuthenticatedUser(req);
-    if (!authUser || !authUser.uid) {
-      res.status(401).json({ error: "Unauthorized: Valid authentication required." });
+    const result = await verifyFirebaseBearerTokenDetailed(req.headers.authorization);
+    if (!result.user || !result.user.uid) {
+      res.status(401).json({
+        error: "Unauthorized: Valid authentication required.",
+        code: result.errorCode === 'auth/id-token-expired' ? 'TOKEN_EXPIRED' : 'AUTH_REQUIRED',
+      });
       return null;
     }
-    return authUser;
+    return result.user;
   }
 
   function requireNonGuest(authUser: VerifiedFirebaseUser, res: express.Response): boolean {
@@ -369,9 +385,75 @@ async function startServer() {
     return res.json({
       status: "active",
       mode: policy.teenSafetyMode ? "teen" : "standard",
+      ageTier: policy.ageTier,
+      verificationStatus: policy.verificationStatus || "unverified",
+      teenSafetyMode: policy.teenSafetyMode,
       isOwner: isVerifiedOwner(authUser),
       isGuest: false,
       emailVerified: authUser.emailVerified,
+      email: authUser.email || null,
+      phoneNumber: authUser.phoneNumber || null,
+    });
+  });
+
+  app.get("/api/account/age", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const policy = await resolveServerAgePolicy(toAgePolicyIdentity(authUser));
+    return res.json({
+      success: true,
+      ageTier: policy.ageTier,
+      blocked: policy.blocked,
+      teenSafetyMode: policy.teenSafetyMode,
+      verificationStatus: policy.verificationStatus || "unverified",
+      source: policy.source,
+    });
+  });
+
+  app.post("/api/account/age/verify", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireNonGuest(authUser, res)) return;
+    const mode = req.body?.mode === "teen_preset" ? "teen_preset" : "birthdate";
+    const birthdate = typeof req.body?.birthdate === "string" ? req.body.birthdate.trim() : undefined;
+    const guardianEmail = typeof req.body?.guardianEmail === "string" ? req.body.guardianEmail.trim() : undefined;
+
+    const result = await verifyAndPersistAccountAge({
+      uid: authUser.uid,
+      mode,
+      birthdate,
+      guardianEmail,
+    });
+
+    if (result.policy.blocked) {
+      return res.status(403).json({
+        success: false,
+        code: "AGE_ELIGIBILITY_BLOCKED",
+        error: result.message,
+        policy: result.policy,
+      });
+    }
+    if (!result.ok) {
+      return res.status(400).json({
+        success: false,
+        error: result.message,
+        policy: result.policy,
+      });
+    }
+
+    emitNotification(authUser.uid, "security_updated", {
+      dedupeKey: `age_verified_${result.policy.ageTier}`,
+      message: result.policy.teenSafetyMode
+        ? "Age tier updated to Teen Safety Mode (13–17)."
+        : "Account age tier verified cleanly.",
+    });
+
+    return res.json({
+      success: true,
+      message: result.message,
+      verifiedAt: result.verifiedAt,
+      policy: result.policy,
     });
   });
 
@@ -426,6 +508,20 @@ async function startServer() {
 
   app.get("/api/infra/health", handleInfraHealth);
   app.get("/api/brain/status", handleInfraHealth);
+
+  // GET /api/infra/google-verify — Live server-to-Google verification (Firebase certs, OAuth, Gemini, Admin SDK)
+  app.get("/api/infra/google-verify", async (req, res) => {
+    try {
+      const bearerToken = extractBearerToken(req.headers.authorization);
+      const report = await verifyServersWithGoogle(bearerToken);
+      res.json(report);
+    } catch (err: any) {
+      res.status(500).json({
+        overallStatus: "degraded",
+        error: err?.message || "Google server verification check failed.",
+      });
+    }
+  });
 
   // GET /api/brain/models — List active INFRA models (including fast & deep tiers)
   app.get("/api/brain/models", (_req, res) => {
@@ -538,6 +634,129 @@ async function startServer() {
       typeof assistantResponse === 'string' ? assistantResponse.slice(0, 20000) : undefined
     );
     return res.json({ extracted });
+  });
+
+  app.post("/api/memories/save", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+
+    const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    const category = typeof req.body?.category === 'string' ? req.body.category.slice(0, 32) : 'fact';
+    if (!rawText || rawText.length < 3) {
+      return res.status(400).json({ saved: false, error: "Memory text is required." });
+    }
+    if (isSensitive(rawText)) {
+      return res.status(400).json({
+        saved: false,
+        code: "SENSITIVE_MEMORY_BLOCKED",
+        error: "Passwords, API keys, and payment secrets cannot be stored in long-term memory.",
+      });
+    }
+
+    const entry = saveUserMemoryDomainEntry({
+      uid: authUser.uid,
+      domain: category === 'preference' ? 'user_preference' : 'project',
+      title: rawText.slice(0, 80),
+      content: rawText.slice(0, 1500),
+      tags: ['explicit', category],
+      relevanceScore: 1,
+    });
+    return res.json({ success: true, saved: true, memory: entry });
+  });
+
+  // =========================================================================
+  // Voice Catalog & Cloud TTS Endpoints (Gemini / OpenAI only when configured)
+  // =========================================================================
+  app.get("/api/voice/catalog", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    return res.json({ success: true, ...getVoiceCatalog(authUser.uid) });
+  });
+
+  app.post("/api/voice/synthesize", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    if (!checkRateLimit(`voice:${authUser.uid}`, 30, 60_000)) {
+      return res.status(429).json({ error: "Too many voice synthesis requests. Please wait briefly." });
+    }
+    const { voiceId, text, speed } = req.body || {};
+    const out = await synthesizeVoiceSpeech({
+      uid: authUser.uid,
+      voiceId: typeof voiceId === "string" ? voiceId : undefined,
+      text: typeof text === "string" ? text : "",
+      speed: typeof speed === "number" ? speed : undefined,
+    });
+    if (!out.ok) {
+      const errOut = out as { ok: false; code: string; status: number; message: string };
+      return res.status(errOut.status).json({
+        success: false,
+        code: errOut.code,
+        error: errOut.message,
+      });
+    }
+    return res.json({
+      success: true,
+      audioBase64: out.audioBase64,
+      mimeType: out.mimeType,
+      voice: out.voice,
+    });
+  });
+
+  // =========================================================================
+  // Persistent User Notification Center Endpoints
+  // =========================================================================
+  const CLIENT_EMITTABLE_NOTIFICATIONS = new Set<NotificationEventKey>([
+    'new_signin',
+    'security_updated',
+    'upload_complete',
+    'upload_failed',
+    'storage_almost_full',
+    'storage_full',
+  ]);
+
+  app.get("/api/notifications", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    const feed = listNotifications(authUser.uid);
+    return res.json({ success: true, ...feed });
+  });
+
+  app.post("/api/notifications/read", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    const ids = Array.isArray(req.body?.ids)
+      ? req.body.ids.filter((x: any) => typeof x === 'string').slice(0, 100)
+      : undefined;
+    const updated = markNotificationsRead(authUser.uid, ids);
+    return res.json({ success: true, ...updated });
+  });
+
+  app.delete("/api/notifications", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    clearNotifications(authUser.uid);
+    return res.json({ success: true, items: [], unreadCount: 0 });
+  });
+
+  app.post("/api/notifications/emit", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    const eventKey = String(req.body?.eventKey || '').trim() as NotificationEventKey;
+    if (!CLIENT_EMITTABLE_NOTIFICATIONS.has(eventKey)) {
+      return res.status(400).json({ error: "Unsupported notification eventKey." });
+    }
+    const out = emitNotification(authUser.uid, eventKey, {
+      message: typeof req.body?.message === 'string' ? req.body.message.slice(0, 240) : undefined,
+      dedupeKey: typeof req.body?.dedupeKey === 'string' ? req.body.dedupeKey.slice(0, 80) : undefined,
+    });
+    return res.json({ success: true, ...out });
   });
 
   // Personalization Preferences Endpoints (Per-UID isolated)
@@ -717,6 +936,7 @@ async function startServer() {
     deleteUserPermissions(uid);
     deleteUserAiConnections(uid);
     deleteUserIntegrations(uid);
+    deleteUserNotifications(uid);
     clearInfraUserUsage(uid);
     clearTokenOptimizerCache(uid);
     workspaceDb.deleteUserRelationalData(uid);
@@ -799,6 +1019,18 @@ async function startServer() {
       idToken,
       authUser.isAnonymous
     );
+    const ownerAccount = isVerifiedOwner(authUser);
+    if (status.lastRefillAt > 0 && Date.now() - status.lastRefillAt < 5 * 60_000 && status.credits >= status.refillAmount) {
+      emitNotification(authUser.uid, 'tokens_reset', {
+        dedupeKey: `tokens_reset_${status.lastRefillAt}`,
+        message: 'Your tokens have been reset.',
+      });
+    }
+    if (!ownerAccount && status.credits < 20) {
+      emitNotification(authUser.uid, 'low_tokens', {
+        message: `Your token balance is running low (${status.credits} remaining).`,
+      });
+    }
     res.json({
       credits: status.credits,
       creditsAllocated: status.creditsAllocated,
@@ -813,7 +1045,7 @@ async function startServer() {
       countdownHHMMSS: status.countdownHHMMSS,
       tier: status.summary.tier,
       isGuest: Boolean(authUser.isAnonymous),
-      isOwner: isVerifiedOwner(authUser),
+      isOwner: ownerAccount,
     });
   });
 
@@ -1133,6 +1365,16 @@ async function startServer() {
       }, runInfraChatPipeline);
 
       if (!pipelineRes.handledEarly && pipelineRes.reply && !authUser.isAnonymous) {
+        emitNotification(userId, 'response_ready', {
+          dedupeKey: `response_ready_${chatId || 'chat'}`,
+          cooldownMs: 3_000,
+          message: 'Your response is ready.',
+        });
+        if (!isVerifiedOwner(authUser) && typeof pipelineRes.creditsRemaining === 'number' && pipelineRes.creditsRemaining < 20) {
+          emitNotification(userId, 'low_tokens', {
+            message: `Your token balance is running low (${pipelineRes.creditsRemaining} remaining).`,
+          });
+        }
         if (chatId && messageText.trim()) {
           const ts = Date.now();
           const safeTitle = typeof req.body?.chatTitle === 'string' ? req.body.chatTitle.slice(0, 120) : 'Conversation';
@@ -2093,6 +2335,24 @@ async function startServer() {
     res.json({ success: true, integrations });
   });
 
+  function parseCookieValue(req: express.Request, name: string): string | undefined {
+    const raw = req.headers.cookie;
+    if (!raw || typeof raw !== 'string') return undefined;
+    for (const part of raw.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      const k = part.slice(0, eq).trim();
+      if (k === name) {
+        try {
+          return decodeURIComponent(part.slice(eq + 1).trim());
+        } catch {
+          return part.slice(eq + 1).trim();
+        }
+      }
+    }
+    return undefined;
+  }
+
   app.post("/api/integrations/:id/oauth/url", async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
@@ -2103,7 +2363,14 @@ async function startServer() {
     }
     try {
       const result = buildThirdPartyOAuthUrl(authUser.uid, id, getRequestOrigin(req));
-      res.json({ success: true, ...result });
+      res.cookie('infra_oauth_nonce', result.stateNonce, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        path: '/auth/oauth/callback',
+        maxAge: 10 * 60 * 1000,
+      });
+      res.json({ success: true, url: result.url, callbackUrl: result.callbackUrl, state: result.state });
     } catch (err: any) {
       const status = err?.code === 'CONFIG_REQUIRED' ? 503 : 400;
       res.status(status).json({
@@ -2191,6 +2458,12 @@ async function startServer() {
       id,
       typeof req.body?.query === 'string' ? req.body.query.slice(0, 300) : undefined
     );
+    if (!result.ok && result.needsReconnect) {
+      emitNotification(authUser.uid, 'integration_attention', {
+        dedupeKey: `integration_attention_${id}`,
+        message: `${id.replace(/_/g, ' ')} connection expired. Reconnect required.`,
+      });
+    }
     res.status(result.ok ? 200 : 400).json(result);
   });
 
@@ -2200,6 +2473,13 @@ async function startServer() {
     const state = typeof req.query.state === 'string' ? req.query.state : '';
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+    const nonceCookie = parseCookieValue(req, 'infra_oauth_nonce');
+    res.clearCookie('infra_oauth_nonce', {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/auth/oauth/callback',
+    });
 
     const allowedOrigins = (process.env.ALLOWED_ORIGIN || '')
       .split(',')
@@ -2232,7 +2512,11 @@ async function startServer() {
     }
 
     try {
-      const done = await completeThirdPartyOAuthCallback({ code, state });
+      const done = await completeThirdPartyOAuthCallback({
+        code,
+        state,
+        ...(nonceCookie !== undefined ? { nonceCookie } : {}),
+      });
       const safeId = JSON.stringify(done.integrationId);
       const safeLabel = JSON.stringify(done.accountLabel);
       return res.send(`<!doctype html><html><body style="background:#000;color:#fff;font-family:sans-serif;padding:24px"><script>
@@ -2540,11 +2824,25 @@ async function startServer() {
     const result = await reserveCloudStorage(authUser.uid, fileId, requestedBytes, typeof name === 'string' ? name : undefined);
     if (!result.ok) {
       const errResult = result as { ok: false; code?: string; message?: string; quota: any };
+      emitNotification(authUser.uid, 'storage_full', {
+        message: 'Your storage is full.',
+      });
+      emitNotification(authUser.uid, 'upload_failed', {
+        dedupeKey: `upload_failed_${fileId}`,
+        message: `Upload blocked for ${typeof name === 'string' ? name : 'file'}: 350 MB limit reached.`,
+      });
       return res.status(413).json({
         success: false,
         code: errResult.code || 'QUOTA_EXCEEDED',
         error: errResult.message,
         quota: errResult.quota,
+      });
+    }
+    if (result.quota?.isFull) {
+      emitNotification(authUser.uid, 'storage_full', { message: 'Your storage is full.' });
+    } else if (result.quota?.almostFull) {
+      emitNotification(authUser.uid, 'storage_almost_full', {
+        message: `Your storage is almost full (${result.quota.percentUsed}% of 350 MB used).`,
       });
     }
     return res.json({
@@ -2580,11 +2878,27 @@ async function startServer() {
     });
     if (!result.ok) {
       const errResult = result as { ok: false; code?: string; message?: string; quota: any };
+      emitNotification(authUser.uid, 'storage_full', { message: 'Your storage is full.' });
+      emitNotification(authUser.uid, 'upload_failed', {
+        dedupeKey: `upload_failed_${fileId}`,
+        message: `Your file upload failed (${typeof name === 'string' ? name : 'file'}).`,
+      });
       return res.status(413).json({
         success: false,
         code: errResult.code || 'QUOTA_EXCEEDED',
         error: errResult.message,
         quota: errResult.quota,
+      });
+    }
+    emitNotification(authUser.uid, 'upload_complete', {
+      dedupeKey: `upload_complete_${fileId}`,
+      message: `${typeof name === 'string' ? name : 'File'} uploaded successfully.`,
+    });
+    if (result.quota?.isFull) {
+      emitNotification(authUser.uid, 'storage_full', { message: 'Your storage is full.' });
+    } else if (result.quota?.almostFull) {
+      emitNotification(authUser.uid, 'storage_almost_full', {
+        message: `Your storage is almost full (${result.quota.percentUsed}% of 350 MB used).`,
       });
     }
     return res.json({

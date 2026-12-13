@@ -1,0 +1,167 @@
+INFRA — MAJOR AUTHENTICATION, PROFILE, SETTINGS & WORKSPACE UPDATE
+COMPLETE IMPLEMENTATION SPECIFICATION FOR THE EXISTING PROJECT
+
+This is a major functional update to the existing INFRA application. Implement the complete scope below; do not treat it as a visual mockup or a new standalone app.
+
+IMPORTANT EXECUTION RULES
+1. Work inside the existing INFRA project. Preserve its architecture, branding, working features, user IDs, chats, and existing data.
+2. Inspect the codebase before changing anything. Identify the current auth flow, profile/settings routes, Firebase setup, storage, notifications, voice/TTS, memory, workspace, plugins, and deployment configuration.
+3. Remove and replace the OLD authentication/sign-in UI. There must be one consistent authentication flow, not two competing systems.
+4. The supplied screenshots are references for layout and behavior only. Use INFRA branding and the actual INFRA logo. Never use ChatGPT branding or logo.
+5. Apply a slightly larger, more comfortable mobile UI than the current app: increase small text, labels, input heights, touch targets, row spacing, and card padding modestly. Keep the hierarchy balanced. Do NOT make everything huge, oversized, crowded, or excessively bold. Body text should be easy to read on Android without dominating the screen.
+6. Use a dark/black base, rounded dark-grey cards, subtle borders, and mostly grey/white icons and text. Use accent colour only for meaningful selected states, primary actions, warnings, or status indicators. Special brand/provider icons may retain their recognizable colours where necessary.
+7. Every visible control must perform its real action. No dead buttons, fake integrations, sample account data, fake notifications, fake voice previews, or decorative-only progress indicators.
+8. Never expose API keys, OAuth secrets, service-account credentials, private endpoints, or internal console links in client-side code.
+9. Implement incrementally, preserve backwards compatibility, run builds/tests, fix regressions, and report what is genuinely complete versus blocked by owner credentials or provider setup.
+
+A. AUTHENTICATION — REPLACE THE OLD SIGN-IN UI
+Build the sign-in/sign-up flow shown in the supplied references:
+- Dark screen with INFRA logo centered near the top.
+- Clear “Log in or sign up” heading and concise supporting text.
+- Email entry and the appropriate email sign-in/sign-up plus verification flow.
+- “Continue with Google” using Firebase Google Authentication.
+- “Continue with phone” using Firebase Phone Authentication.
+- Country/region selector, with India (+91) available.
+- Terms of Use and Privacy Policy links at the bottom.
+- Proper loading, validation, retry, duplicate-submit prevention, and useful error states.
+- Ensure popup/redirect OAuth works on the actual deployed domain and configured localhost.
+- Fix Firebase `auth/unauthorized-domain` by checking the real deployed hostname(s), Firebase Authentication authorized domains, provider settings, and redirect/callback configuration. Do not hide or swallow the error.
+- Preserve existing users and accounts. Do not wipe Firebase data or force account recreation.
+- No guest/demo login.
+- After successful login, load the authenticated user's real INFRA profile and existing data.
+
+B. AGE PAGE — ACCESSIBLE FROM PROFILE, NOT INITIAL SIGN-IN
+- Do NOT put the age-verification page in the initial sign-in flow.
+- Add an Age row to the profile page. Tapping it opens the separate Age page.
+- Match the supplied age reference: a clear “17 or under” option and “Verify age” action, with concise information that teen accounts receive additional safeguards.
+- Implement verification only through a legitimate, privacy-conscious provider or the project's supported verification process.
+- Never fake verification or allow a client-side flag to bypass it.
+- Store and process only the minimum required verification data; do not request unnecessary identity documents.
+- Enforce age-appropriate safeguards in backend logic as well as the UI.
+
+C. PROFILE PAGE
+- Match the first supplied profile reference: back button, circular avatar with edit action, display name/initials, and a rounded settings card.
+- Include Email, Age, Subscription, Upgrade (only if supported), Add account, and Log out.
+- Show actual account and subscription values, never sample values.
+- Age opens the separate Age page described above.
+- Add account launches the supported account-linking flow.
+- Log out securely signs out and clears session-only state without deleting account data.
+- Keep the profile layout clean and readable, with appropriately sized touch targets.
+
+D. PRIVATE FILE STORAGE + FILE LIBRARY + FILE PICKER
+Build the File Storage screen shown in the supplied reference:
+- Header with back navigation, “File Storage”, information action, and close action where appropriate.
+- Horizontally scrollable settings category tabs, including the relevant existing sections such as Plugins, Memory, Personality, Email, Calendar, and other supported settings. Tabs must navigate to real sections.
+- Storage card displays actual consumed storage and quota, using the existing 350 MB per-user quota if that is the configured product limit. Do not invent a new quota.
+- Show `used / total`, a progress bar, and a refresh/recalculate action.
+- Store uploaded conversation files and attachments privately under the authenticated user's account, with strict per-user authorization.
+- Show the user's real saved files and images in a library. Allow supported previews/opening, search, selection, and safe deletion.
+- The “Add files” picker should follow the last supplied reference: upload files action, recent files in a responsive grid/list, selection controls, and a Search library field. Use the native Android/system file picker where appropriate. Never fabricate recent files.
+- Calculate file sizes on the backend. Prevent quota bypass through parallel uploads, duplicate requests, or client-edited size values.
+- When quota is full, block additional uploads and clearly explain that files must be deleted to free space. Never silently discard files or claim an upload succeeded when it did not.
+- Deleting a file must delete its stored object and metadata safely. Update usage only after backend confirmation.
+- Provide reset/recalculate only if its behavior is safe and clear. Resetting the usage counter must NEVER delete files accidentally.
+- File storage and long-term memory are separate systems. Memory must not consume the 350 MB file quota.
+
+E. NOTIFICATIONS
+Build the Notifications settings page from the supplied reference:
+- Browser notification permission request.
+- “Send Test” sends a real test notification only after permission is granted.
+- Persist Chat Completed Alerts and Security Alerts toggles per account.
+- Add a useful in-app notification center with approximately 6–10 event types, including:
+  1. “Your tokens have been reset.”
+  2. “Your token balance is running low.”
+  3. “Your response is ready.”
+  4. “Your file upload is complete.”
+  5. “Your file upload failed.”
+  6. “Your storage is almost full.”
+  7. “Your storage is full.”
+  8. “A new sign-in was detected.”
+  9. “Your account security settings were updated.”
+  10. “A connected integration needs attention.”
+- Use the INFRA logo/branding in notification presentation.
+- Notifications must be triggered by actual app/backend events, not random timers or hard-coded examples.
+- Avoid duplicates. Include timestamps and read/unread state; add read-all/clear controls if supported.
+- Use neutral wording unless the user's real display name is appropriate.
+
+F. VOICE & SPEECH
+Build the Voice & Speech page from the supplied reference:
+- Offer multiple real built-in voice options with distinct names and short descriptions. Include a balanced range of masculine- and feminine-sounding options.
+- Give each voice a predefined, consistent voice identity/nature (for example calm, warm, clear, energetic, deep, gentle). Users can choose a voice but cannot manually rewrite its underlying personality.
+- Do not invent voice names or display voices that the active provider does not actually support. Populate choices from the real configured provider(s).
+- Include speech-rate control and a “Preview Voice Audio” action.
+- Preview must play a real sample from the selected voice provider.
+- Persist the selected voice and rate per user and apply them to actual spoken responses.
+- If a voice/provider is unavailable, show a clear error and a working fallback; never present a non-working voice as available.
+- Make controls comfortable to use on Android.
+
+G. WORKSPACE & EXPORT
+Improve the existing “Workspace & Export” entry into a useful personal workspace:
+- Create a polished workspace landing page with clear areas for recent work, files, drafts/projects, and exports, limited to capabilities the app really supports.
+- Allow users to create, open, rename, organize, and delete their own workspace items where supported.
+- Add practical export formats for content the app can correctly produce, such as TXT, Markdown, PDF, or code files.
+- Show genuine progress, success, and failure states for export operations.
+- Keep workspace data private and scoped to the authenticated user.
+- Do not add nonfunctional buttons or claim unsupported integrations.
+
+H. LONG-TERM MEMORY — GRADUAL AND USER-CONTROLLED
+- Recognize explicit requests such as “save this”, “remember this”, “please remember”, and “ise save kar”.
+- When the user clearly asks to save a specific, non-sensitive fact or preference, save or update it through the backend. If the intended memory is unclear or sensitive, ask for clarification/confirmation instead of guessing.
+- Support updating an existing memory rather than creating duplicates.
+- Memory should grow gradually as the user uses INFRA. Do not store every chat message or entire conversations as memory.
+- Keep memory separate from file storage; memory entries must not consume the 350 MB file quota.
+- Provide a Memory settings page with enable/disable control and a clear saved-memory count/list or summary.
+- Let users correct remembered information and request changes. Provide a reliable way to disable memory.
+- Never automatically store passwords, authentication secrets, payment details, or sensitive personal information.
+- Do not claim a memory was saved until the backend confirms it. Handle offline/failure states and duplicate writes.
+
+I. PLUGIN CONNECTIONS — AUDIT AND FIX THE ACTUAL ERRORS
+- Audit all existing plugin/integration connection flows. Identify and fix the real cause of failures instead of only changing the UI.
+- Check OAuth redirect URI mismatch, unauthorized domains, missing scopes, token exchange errors, expired tokens, CORS, callback routes, and incorrect client/server credential handling as applicable.
+- Use Authorization Code with PKCE where supported and appropriate. Validate state/nonce and verify callback responses server-side.
+- Store access/refresh tokens securely on the backend, encrypted where supported. Never put provider secrets or long-lived tokens in browser storage or source code.
+- Provide truthful states: Not connected, Connecting, Connected, Expired/Reconnect required, and Error.
+- Implement connect, disconnect, reconnect, and permission explanation actions.
+- Request minimum required scopes only.
+- Test the full deployed flow: authorization, callback, token storage, refresh, disconnect, and recovery.
+- If owner credentials, provider approval, or a console action is required, show the exact missing step. Never label an incomplete integration as Connected.
+
+J. ENVIRONMENT VARIABLES — ONLY 5–6 WORTHWHILE VARIABLES
+- Do not add a large list of environment variables.
+- Reuse existing working variable names and configuration conventions where possible.
+- Aim for only 5–6 essential server-side variables, consolidated where practical. Candidate set:
+  1. FIREBASE_PROJECT_ID
+  2. FIREBASE_CLIENT_EMAIL
+  3. FIREBASE_PRIVATE_KEY
+  4. GOOGLE_OAUTH_CLIENT_ID
+  5. GOOGLE_OAUTH_CLIENT_SECRET
+  6. APP_BASE_URL
+- This is a target, not permission to break existing configuration. Do not duplicate or rename working variables unnecessarily.
+- If another provider genuinely requires a separate secret, explain why and add only what is essential.
+- Keep Admin SDK credentials and OAuth client secrets server-side. Public Firebase web configuration may be exposed only where Firebase explicitly designates it as public configuration.
+
+K. SECURITY, DATA INTEGRITY, RESPONSIVE UI & TESTING
+- Enforce user ownership for every profile, file, memory, notification, workspace item, and integration record.
+- Review Firebase Authentication authorized domains, Firestore rules, Storage rules, backend authorization, and CORS.
+- Validate inputs server-side and rate-limit sensitive/resource-consuming endpoints.
+- Keep logout separate from account deletion.
+- Test Android mobile layouts and desktop layouts.
+- Slightly enlarge text, inputs, cards, row heights, and touch targets for comfortable readability; avoid excessive scaling or oversized UI.
+- Keep iconography mostly grey/white, with only meaningful status/action accents and necessary recognizable provider/brand icons.
+- Test email, Google, and phone authentication where enabled; profile and age routing; upload, preview, delete, quota; notification permission/test/event delivery; voice selection/preview; memory save/update; workspace actions/export; and each plugin connection flow.
+- Run lint/build/tests and fix all errors introduced by the update.
+- Do not break existing chats, user IDs, saved data, or currently working features.
+
+DELIVERY CHECKLIST
+At completion, report:
+1. Features actually implemented and tested.
+2. Existing files/modules changed.
+3. Firebase Console changes the owner must make, especially authorized domains and OAuth providers.
+4. Exact required 5–6 environment variables, with placeholder examples only (never real secrets).
+5. Which integrations work fully and which still require owner credentials/provider approval.
+6. Known limitations and unresolved blockers.
+7. Build/test results.
+Do not mark unfinished work as complete.
+
+FINAL PRIORITY
+This is a major INFRA update. Functionality, secure authentication, real persistence, reliable integrations, data integrity, and comfortable mobile usability take priority over decorative polish. Preserve INFRA's identity and existing working product. Replace or redesign only the explicitly requested authentication, profile, age, settings, file storage, notifications, voice, workspace, memory, and plugin areas.

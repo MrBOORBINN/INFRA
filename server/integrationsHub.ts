@@ -198,6 +198,13 @@ export const INTEGRATION_CATALOG: IntegrationDefinition[] = [
   },
 ];
 
+export type IntegrationStatus =
+  | 'not_connected'
+  | 'connecting'
+  | 'connected'
+  | 'expired_reconnect_required'
+  | 'error';
+
 export interface IntegrationSettings {
   autoContext: boolean;
   readOnly: boolean;
@@ -207,7 +214,10 @@ export interface IntegrationSettings {
 interface StoredIntegrationRecord {
   integrationId: IntegrationId;
   enabled: boolean;
+  status?: IntegrationStatus;
   connectedAt: string;
+  expiresAt?: number;
+  lastError?: string;
   accountLabel?: string;
   accountEmail?: string;
   scopes: string[];
@@ -232,8 +242,11 @@ export interface IntegrationPublicView {
   defaultActionLabel: string;
   configured: boolean;
   connected: boolean;
+  status: IntegrationStatus;
   enabled: boolean;
   connectedAt?: string;
+  expiresAt?: number;
+  lastError?: string;
   accountLabel?: string;
   accountEmail?: string;
   settings: IntegrationSettings;
@@ -251,6 +264,8 @@ interface PendingOAuthState {
   uid: string;
   integrationId: IntegrationId;
   redirectUri: string;
+  nonceHash?: string;
+  codeVerifier?: string;
   createdAt: number;
 }
 
@@ -258,16 +273,31 @@ const DATA_DIR = path.join(process.cwd(), 'data', 'user_integrations');
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
+const INTEGRATION_KEY_FILE = path.join(process.cwd(), 'data', '.integration_key');
 
 let cachedEncryptionKey: Buffer | null = null;
 const pendingStates = new Map<string, PendingOAuthState>();
 
 function getEncryptionKey(): Buffer {
   if (cachedEncryptionKey) return cachedEncryptionKey;
-  const secret =
+  let secret =
     process.env.INFRA_AI_CONN_ENCRYPTION_SECRET?.trim() ||
     process.env.JWT_SECRET?.trim() ||
-    crypto.randomBytes(32).toString('hex');
+    '';
+
+  if (!secret) {
+    try {
+      if (fs.existsSync(INTEGRATION_KEY_FILE)) {
+        secret = fs.readFileSync(INTEGRATION_KEY_FILE, 'utf8').trim();
+      }
+      if (!secret) {
+        secret = crypto.randomBytes(32).toString('hex');
+        fs.writeFileSync(INTEGRATION_KEY_FILE, secret, { encoding: 'utf8', mode: 0o600 });
+      }
+    } catch {
+      secret = crypto.randomBytes(32).toString('hex');
+    }
+  }
   cachedEncryptionKey = crypto.createHash('sha256').update(secret).digest();
   return cachedEncryptionKey;
 }
@@ -347,6 +377,7 @@ export function getIntegrationDefinition(id: IntegrationId): IntegrationDefiniti
 
 export function resolveOAuthAppBaseUrl(requestOrigin?: string): string {
   const envUrl =
+    process.env.APP_BASE_URL?.trim() ||
     process.env.APP_URL?.trim() ||
     process.env.PUBLIC_APP_URL?.trim() ||
     '';
@@ -375,19 +406,34 @@ function defaultSettings(): IntegrationSettings {
   return { autoContext: true, readOnly: true, syncNotifications: false };
 }
 
+function computeIntegrationStatus(rec?: StoredIntegrationRecord): IntegrationStatus {
+  if (!rec || !rec.encryptedSecret) return 'not_connected';
+  if (rec.status === 'expired_reconnect_required' || rec.status === 'error') {
+    return rec.status;
+  }
+  if (typeof rec.expiresAt === 'number' && rec.expiresAt > 0 && Date.now() >= rec.expiresAt) {
+    return 'expired_reconnect_required';
+  }
+  return 'connected';
+}
+
 export function listIntegrationsForUser(uid: string, requestOrigin?: string): IntegrationPublicView[] {
   const file = loadUserFile(uid);
   const callbackUrl = getOAuthCallbackUrl(requestOrigin);
 
   return INTEGRATION_CATALOG.map((def) => {
     const rec = file.records[def.id];
-    const connected = Boolean(rec && rec.encryptedSecret);
+    const status = computeIntegrationStatus(rec);
+    const connected = status === 'connected' || status === 'expired_reconnect_required';
     return {
       ...def,
       configured: isIntegrationConfigured(def),
       connected,
+      status,
       enabled: connected ? rec!.enabled !== false : false,
       connectedAt: rec?.connectedAt,
+      expiresAt: rec?.expiresAt,
+      lastError: rec?.lastError,
       accountLabel: rec?.accountLabel,
       accountEmail: rec?.accountEmail,
       settings: rec?.settings ? { ...defaultSettings(), ...rec.settings } : defaultSettings(),
@@ -400,14 +446,17 @@ function saveConnectionRecord(
   uid: string,
   integrationId: IntegrationId,
   tokenPayload: Record<string, any>,
-  meta: { accountLabel?: string; accountEmail?: string; scopes?: string[] }
+  meta: { accountLabel?: string; accountEmail?: string; scopes?: string[]; expiresAt?: number }
 ): IntegrationPublicView[] {
   const file = loadUserFile(uid);
   const prev = file.records[integrationId];
   file.records[integrationId] = {
     integrationId,
     enabled: true,
+    status: 'connected',
     connectedAt: new Date().toISOString(),
+    expiresAt: meta.expiresAt,
+    lastError: undefined,
     accountLabel: meta.accountLabel || prev?.accountLabel,
     accountEmail: meta.accountEmail || prev?.accountEmail,
     scopes: meta.scopes || getIntegrationDefinition(integrationId).scopes,
@@ -416,6 +465,21 @@ function saveConnectionRecord(
   };
   saveUserFile(uid, file);
   return listIntegrationsForUser(uid);
+}
+
+export function markIntegrationAttention(
+  uid: string,
+  integrationId: IntegrationId,
+  status: 'expired_reconnect_required' | 'error',
+  lastError: string
+): void {
+  const file = loadUserFile(uid);
+  const existing = file.records[integrationId];
+  if (!existing) return;
+  existing.status = status;
+  existing.lastError = lastError.slice(0, 240);
+  file.records[integrationId] = existing;
+  saveUserFile(uid, file);
 }
 
 export function updateIntegrationSettings(
@@ -481,6 +545,9 @@ export async function connectGoogleWorkspaceToken(
   const accountEmail = typeof info.email === 'string' ? info.email : undefined;
   const accountLabel = accountEmail || 'Google Workspace Account';
 
+  const expiresInSec = Number(info.expires_in);
+  const expiresAt = Number.isFinite(expiresInSec) && expiresInSec > 0 ? Date.now() + expiresInSec * 1000 : undefined;
+
   const updated = saveConnectionRecord(
     uid,
     integrationId,
@@ -489,6 +556,7 @@ export async function connectGoogleWorkspaceToken(
       accountLabel,
       accountEmail,
       scopes: grantedScopeStr ? grantedScopeStr.split(/\s+/).filter(Boolean) : def.scopes,
+      expiresAt,
     }
   );
   return { integrations: updated, accountLabel };
@@ -501,11 +569,17 @@ function prunePendingStates() {
   }
 }
 
+function createPkcePair(): { codeVerifier: string; codeChallenge: string } {
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  return { codeVerifier, codeChallenge };
+}
+
 export function buildThirdPartyOAuthUrl(
   uid: string,
   integrationId: IntegrationId,
   requestOrigin?: string
-): { url: string; callbackUrl: string; state: string } {
+): { url: string; callbackUrl: string; state: string; stateNonce: string } {
   const def = getIntegrationDefinition(integrationId);
   if (def.authType === 'google_workspace') {
     throw new Error('Google Workspace integrations authenticate via Firebase Google OAuth popup.');
@@ -522,13 +596,19 @@ export function buildThirdPartyOAuthUrl(
 
   prunePendingStates();
   const state = crypto.randomBytes(24).toString('hex');
+  const stateNonce = crypto.randomBytes(24).toString('base64url');
+  const nonceHash = crypto.createHash('sha256').update(stateNonce).digest('hex');
   const callbackUrl = getOAuthCallbackUrl(requestOrigin);
+  const usePkce = integrationId === 'gitlab' || integrationId === 'dropbox' || integrationId === 'onedrive';
+  const pkce = usePkce ? createPkcePair() : undefined;
 
   pendingStates.set(state, {
     state,
     uid,
     integrationId,
     redirectUri: callbackUrl,
+    nonceHash,
+    codeVerifier: pkce?.codeVerifier,
     createdAt: Date.now(),
   });
 
@@ -539,7 +619,7 @@ export function buildThirdPartyOAuthUrl(
       scope: def.scopes.join(' '),
       state,
     });
-    return { url: `https://github.com/login/oauth/authorize?${params}`, callbackUrl, state };
+    return { url: `https://github.com/login/oauth/authorize?${params}`, callbackUrl, state, stateNonce };
   }
 
   if (integrationId === 'gitlab') {
@@ -549,8 +629,9 @@ export function buildThirdPartyOAuthUrl(
       response_type: 'code',
       scope: def.scopes.join(' '),
       state,
+      ...(pkce ? { code_challenge: pkce.codeChallenge, code_challenge_method: 'S256' } : {}),
     });
-    return { url: `https://gitlab.com/oauth/authorize?${params}`, callbackUrl, state };
+    return { url: `https://gitlab.com/oauth/authorize?${params}`, callbackUrl, state, stateNonce };
   }
 
   if (integrationId === 'discord') {
@@ -561,7 +642,7 @@ export function buildThirdPartyOAuthUrl(
       scope: def.scopes.join(' '),
       state,
     });
-    return { url: `https://discord.com/oauth2/authorize?${params}`, callbackUrl, state };
+    return { url: `https://discord.com/oauth2/authorize?${params}`, callbackUrl, state, stateNonce };
   }
 
   if (integrationId === 'notion') {
@@ -572,7 +653,7 @@ export function buildThirdPartyOAuthUrl(
       owner: 'user',
       state,
     });
-    return { url: `https://api.notion.com/v1/oauth/authorize?${params}`, callbackUrl, state };
+    return { url: `https://api.notion.com/v1/oauth/authorize?${params}`, callbackUrl, state, stateNonce };
   }
 
   if (integrationId === 'dropbox') {
@@ -582,8 +663,9 @@ export function buildThirdPartyOAuthUrl(
       response_type: 'code',
       token_access_type: 'offline',
       state,
+      ...(pkce ? { code_challenge: pkce.codeChallenge, code_challenge_method: 'S256' } : {}),
     });
-    return { url: `https://www.dropbox.com/oauth2/authorize?${params}`, callbackUrl, state };
+    return { url: `https://www.dropbox.com/oauth2/authorize?${params}`, callbackUrl, state, stateNonce };
   }
 
   if (integrationId === 'onedrive') {
@@ -593,11 +675,13 @@ export function buildThirdPartyOAuthUrl(
       response_type: 'code',
       scope: def.scopes.join(' '),
       state,
+      ...(pkce ? { code_challenge: pkce.codeChallenge, code_challenge_method: 'S256' } : {}),
     });
     return {
       url: `https://login.microsoftonline.com/common/oauth2/v2.0/authorize?${params}`,
       callbackUrl,
       state,
+      stateNonce,
     };
   }
 
@@ -608,7 +692,7 @@ export function buildThirdPartyOAuthUrl(
       user_scope: def.scopes.join(','),
       state,
     });
-    return { url: `https://slack.com/oauth/v2/authorize?${params}`, callbackUrl, state };
+    return { url: `https://slack.com/oauth/v2/authorize?${params}`, callbackUrl, state, stateNonce };
   }
 
   if (integrationId === 'figma') {
@@ -619,7 +703,7 @@ export function buildThirdPartyOAuthUrl(
       response_type: 'code',
       state,
     });
-    return { url: `https://www.figma.com/oauth?${params}`, callbackUrl, state };
+    return { url: `https://www.figma.com/oauth?${params}`, callbackUrl, state, stateNonce };
   }
 
   if (integrationId === 'trello') {
@@ -632,7 +716,7 @@ export function buildThirdPartyOAuthUrl(
       key: process.env.TRELLO_API_KEY!.trim(),
       return_url: returnUrl,
     });
-    return { url: `https://trello.com/1/authorize?${params}`, callbackUrl, state };
+    return { url: `https://trello.com/1/authorize?${params}`, callbackUrl, state, stateNonce };
   }
 
   throw new Error(`Unsupported OAuth integration: ${integrationId}`);
@@ -641,6 +725,7 @@ export function buildThirdPartyOAuthUrl(
 export async function completeThirdPartyOAuthCallback(params: {
   code?: string;
   state?: string;
+  nonceCookie?: string;
 }): Promise<{ integrationId: IntegrationId; uid: string; accountLabel: string }> {
   const cleanState = String(params.state || '').trim();
   const cleanCode = String(params.code || '').trim();
@@ -650,11 +735,20 @@ export async function completeThirdPartyOAuthCallback(params: {
   }
   pendingStates.delete(cleanState);
 
+  if (pending.nonceHash && params.nonceCookie !== undefined) {
+    const suppliedHash = crypto.createHash('sha256').update(String(params.nonceCookie)).digest('hex');
+    const a = Buffer.from(pending.nonceHash, 'utf8');
+    const b = Buffer.from(suppliedHash, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      throw new Error('OAuth CSRF verification failed. Please retry from the same browser session.');
+    }
+  }
+
   if (!cleanCode) {
     throw new Error('Authorization code was not returned by provider.');
   }
 
-  const { uid, integrationId, redirectUri } = pending;
+  const { uid, integrationId, redirectUri, codeVerifier } = pending;
 
   if (integrationId === 'github') {
     const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
@@ -696,6 +790,7 @@ export async function completeThirdPartyOAuthCallback(params: {
         code: cleanCode,
         grant_type: 'authorization_code',
         redirect_uri: redirectUri,
+        ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
       }),
       signal: AbortSignal.timeout(8000),
     });
@@ -709,7 +804,8 @@ export async function completeThirdPartyOAuthCallback(params: {
     });
     const glUser: any = userRes.ok ? await userRes.json() : {};
     const accountLabel = glUser.username ? `@${glUser.username}` : 'GitLab User';
-    saveConnectionRecord(uid, integrationId, { accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token }, { accountLabel, accountEmail: glUser.email });
+    const expiresAt = Number(tokenData.expires_in) > 0 ? Date.now() + Number(tokenData.expires_in) * 1000 : undefined;
+    saveConnectionRecord(uid, integrationId, { accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token }, { accountLabel, accountEmail: glUser.email, expiresAt });
     return { integrationId, uid, accountLabel };
   }
 
@@ -736,7 +832,8 @@ export async function completeThirdPartyOAuthCallback(params: {
     });
     const dUser: any = userRes.ok ? await userRes.json() : {};
     const accountLabel = dUser.username || 'Discord User';
-    saveConnectionRecord(uid, integrationId, { accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token }, { accountLabel, accountEmail: dUser.email });
+    const expiresAt = Number(tokenData.expires_in) > 0 ? Date.now() + Number(tokenData.expires_in) * 1000 : undefined;
+    saveConnectionRecord(uid, integrationId, { accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token }, { accountLabel, accountEmail: dUser.email, expiresAt });
     return { integrationId, uid, accountLabel };
   }
 
@@ -776,6 +873,7 @@ export async function completeThirdPartyOAuthCallback(params: {
         client_id: process.env.DROPBOX_CLIENT_ID!.trim(),
         client_secret: process.env.DROPBOX_CLIENT_SECRET!.trim(),
         redirect_uri: redirectUri,
+        ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
       }),
       signal: AbortSignal.timeout(8000),
     });
@@ -790,7 +888,8 @@ export async function completeThirdPartyOAuthCallback(params: {
     });
     const dbxUser: any = userRes.ok ? await userRes.json() : {};
     const accountLabel = dbxUser.name?.display_name || dbxUser.email || 'Dropbox Account';
-    saveConnectionRecord(uid, integrationId, { accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token }, { accountLabel, accountEmail: dbxUser.email });
+    const expiresAt = Number(tokenData.expires_in) > 0 ? Date.now() + Number(tokenData.expires_in) * 1000 : undefined;
+    saveConnectionRecord(uid, integrationId, { accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token }, { accountLabel, accountEmail: dbxUser.email, expiresAt });
     return { integrationId, uid, accountLabel };
   }
 
@@ -804,6 +903,7 @@ export async function completeThirdPartyOAuthCallback(params: {
         code: cleanCode,
         grant_type: 'authorization_code',
         redirect_uri: redirectUri,
+        ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
       }),
       signal: AbortSignal.timeout(8000),
     });
@@ -817,7 +917,8 @@ export async function completeThirdPartyOAuthCallback(params: {
     });
     const me: any = meRes.ok ? await meRes.json() : {};
     const accountLabel = me.displayName || me.userPrincipalName || 'OneDrive Account';
-    saveConnectionRecord(uid, integrationId, { accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token }, { accountLabel, accountEmail: me.mail || me.userPrincipalName });
+    const expiresAt = Number(tokenData.expires_in) > 0 ? Date.now() + Number(tokenData.expires_in) * 1000 : undefined;
+    saveConnectionRecord(uid, integrationId, { accessToken: tokenData.access_token, refreshToken: tokenData.refresh_token }, { accountLabel, accountEmail: me.mail || me.userPrincipalName, expiresAt });
     return { integrationId, uid, accountLabel };
   }
 
@@ -908,8 +1009,9 @@ export async function completeTrelloFragmentAuth(
 export async function executeIntegrationQuery(
   uid: string,
   integrationId: IntegrationId,
-  query?: string
-): Promise<{ ok: boolean; items: Array<{ title: string; subtitle?: string; url?: string }>; message: string }> {
+  query?: string,
+  allowAutoRefresh: boolean = true
+): Promise<{ ok: boolean; items: Array<{ title: string; subtitle?: string; url?: string }>; message: string; needsReconnect?: boolean }> {
   const file = loadUserFile(uid);
   const rec = file.records[integrationId];
   if (!rec || !rec.encryptedSecret) {
@@ -918,15 +1020,29 @@ export async function executeIntegrationQuery(
   if (!rec.enabled) {
     return { ok: false, items: [], message: `${getIntegrationDefinition(integrationId).name} is currently disabled.` };
   }
+  if (allowAutoRefresh && typeof rec.expiresAt === 'number' && rec.expiresAt > 0 && Date.now() >= rec.expiresAt - 30_000) {
+    const refreshed = await refreshIntegrationToken(uid, integrationId);
+    if (!refreshed.ok) {
+      markIntegrationAttention(uid, integrationId, 'expired_reconnect_required', refreshed.message);
+      return { ok: false, items: [], message: `${getIntegrationDefinition(integrationId).name} session expired. Reconnect required.`, needsReconnect: true };
+    }
+    return executeIntegrationQuery(uid, integrationId, query, false);
+  }
   const decryptedRaw = decryptSecret(rec.encryptedSecret);
   if (!decryptedRaw) {
-    return { ok: false, items: [], message: 'Stored integration token could not be decrypted. Reconnect to refresh.' };
+    markIntegrationAttention(uid, integrationId, 'expired_reconnect_required', 'Stored token could not be decrypted.');
+    return { ok: false, items: [], message: 'Stored integration token could not be decrypted. Reconnect to refresh.', needsReconnect: true };
   }
   const tokenObj = JSON.parse(decryptedRaw);
   const accessToken = String(tokenObj.accessToken || '');
   const q = (query || '').trim();
 
-  try {
+  const runProviderQuery = async (): Promise<{
+    ok: boolean;
+    items: Array<{ title: string; subtitle?: string; url?: string }>;
+    message: string;
+    httpStatus?: number;
+  }> => {
     switch (integrationId) {
       case 'google_drive': {
         const searchQ = q ? `&q=${encodeURIComponent(`name contains '${q.replace(/'/g, "\\'")}' and trashed = false`)}` : `&q=${encodeURIComponent('trashed = false')}`;
@@ -934,7 +1050,7 @@ export async function executeIntegrationQuery(
           `https://www.googleapis.com/drive/v3/files?pageSize=8&fields=files(id,name,mimeType,webViewLink)${searchQ}`,
           { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(7000) }
         );
-        if (!r.ok) return { ok: false, items: [], message: `Google Drive returned HTTP ${r.status}. Reconnect if session expired.` };
+        if (!r.ok) return { ok: false, items: [], message: `Google Drive returned HTTP ${r.status}. Reconnect if session expired.`, httpStatus: r.status };
         const d: any = await r.json();
         const items = (d.files || []).map((f: any) => ({ title: f.name, subtitle: f.mimeType, url: f.webViewLink }));
         return { ok: true, items, message: `Loaded ${items.length} Google Drive file(s).` };
@@ -945,7 +1061,7 @@ export async function executeIntegrationQuery(
           `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=6${q ? `&q=${encodeURIComponent(q)}` : ''}`,
           { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(7000) }
         );
-        if (!r.ok) return { ok: false, items: [], message: `Gmail returned HTTP ${r.status}. Reconnect if session expired.` };
+        if (!r.ok) return { ok: false, items: [], message: `Gmail returned HTTP ${r.status}. Reconnect if session expired.`, httpStatus: r.status };
         const d: any = await r.json();
         const ids: string[] = (d.messages || []).slice(0, 5).map((m: any) => m.id);
         const items: Array<{ title: string; subtitle?: string }> = [];
@@ -970,7 +1086,7 @@ export async function executeIntegrationQuery(
           `https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=8&singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(new Date().toISOString())}`,
           { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(7000) }
         );
-        if (!r.ok) return { ok: false, items: [], message: `Google Calendar returned HTTP ${r.status}. Reconnect if session expired.` };
+        if (!r.ok) return { ok: false, items: [], message: `Google Calendar returned HTTP ${r.status}. Reconnect if session expired.`, httpStatus: r.status };
         const d: any = await r.json();
         const items = (d.items || []).map((ev: any) => ({
           title: ev.summary || '(Untitled Event)',
@@ -985,7 +1101,7 @@ export async function executeIntegrationQuery(
           `https://www.googleapis.com/drive/v3/files?pageSize=8&q=${encodeURIComponent("mimeType='application/vnd.google-apps.spreadsheet' and trashed = false")}&fields=files(id,name,webViewLink)`,
           { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(7000) }
         );
-        if (!r.ok) return { ok: false, items: [], message: `Google Sheets access returned HTTP ${r.status}. Connect Google Drive or re-authorize Sheets.` };
+        if (!r.ok) return { ok: false, items: [], message: `Google Sheets access returned HTTP ${r.status}. Connect Google Drive or re-authorize Sheets.`, httpStatus: r.status };
         const d: any = await r.json();
         const items = (d.files || []).map((f: any) => ({ title: f.name, subtitle: f.id, url: f.webViewLink }));
         return { ok: true, items, message: `Verified Sheets connection (${items.length} spreadsheet(s) visible).` };
@@ -996,7 +1112,7 @@ export async function executeIntegrationQuery(
           headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': 'INFRA-Workspace/1.0' },
           signal: AbortSignal.timeout(7000),
         });
-        if (!r.ok) return { ok: false, items: [], message: `GitHub API returned HTTP ${r.status}.` };
+        if (!r.ok) return { ok: false, items: [], message: `GitHub API returned HTTP ${r.status}.`, httpStatus: r.status };
         const repos: any[] = await r.json();
         const items = repos.map((repo) => ({
           title: repo.full_name,
@@ -1011,7 +1127,7 @@ export async function executeIntegrationQuery(
           headers: { Authorization: `Bearer ${accessToken}` },
           signal: AbortSignal.timeout(7000),
         });
-        if (!r.ok) return { ok: false, items: [], message: `GitLab API returned HTTP ${r.status}.` };
+        if (!r.ok) return { ok: false, items: [], message: `GitLab API returned HTTP ${r.status}.`, httpStatus: r.status };
         const projects: any[] = await r.json();
         const items = projects.map((p) => ({
           title: p.path_with_namespace,
@@ -1032,7 +1148,7 @@ export async function executeIntegrationQuery(
           body: JSON.stringify({ page_size: 8, ...(q ? { query: q } : {}) }),
           signal: AbortSignal.timeout(7000),
         });
-        if (!r.ok) return { ok: false, items: [], message: `Notion API returned HTTP ${r.status}.` };
+        if (!r.ok) return { ok: false, items: [], message: `Notion API returned HTTP ${r.status}.`, httpStatus: r.status };
         const d: any = await r.json();
         const items = (d.results || []).map((page: any) => ({
           title:
@@ -1052,7 +1168,7 @@ export async function executeIntegrationQuery(
           `https://api.trello.com/1/members/me/boards?fields=name,url,closed&key=${encodeURIComponent(apiKey)}&token=${encodeURIComponent(accessToken)}`,
           { signal: AbortSignal.timeout(7000) }
         );
-        if (!r.ok) return { ok: false, items: [], message: `Trello API returned HTTP ${r.status}.` };
+        if (!r.ok) return { ok: false, items: [], message: `Trello API returned HTTP ${r.status}.`, httpStatus: r.status };
         const boards: any[] = await r.json();
         const items = boards.slice(0, 8).map((b) => ({ title: b.name, subtitle: b.closed ? 'Closed' : 'Open', url: b.url }));
         return { ok: true, items, message: `Loaded ${items.length} Trello board(s).` };
@@ -1065,7 +1181,7 @@ export async function executeIntegrationQuery(
           body: JSON.stringify({ path: '', limit: 8 }),
           signal: AbortSignal.timeout(7000),
         });
-        if (!r.ok) return { ok: false, items: [], message: `Dropbox API returned HTTP ${r.status}.` };
+        if (!r.ok) return { ok: false, items: [], message: `Dropbox API returned HTTP ${r.status}.`, httpStatus: r.status };
         const d: any = await r.json();
         const items = (d.entries || []).map((e: any) => ({ title: e.name, subtitle: e['.tag'] }));
         return { ok: true, items, message: `Loaded ${items.length} Dropbox entry(ies).` };
@@ -1076,7 +1192,7 @@ export async function executeIntegrationQuery(
           headers: { Authorization: `Bearer ${accessToken}` },
           signal: AbortSignal.timeout(7000),
         });
-        if (!r.ok) return { ok: false, items: [], message: `OneDrive Graph API returned HTTP ${r.status}.` };
+        if (!r.ok) return { ok: false, items: [], message: `OneDrive Graph API returned HTTP ${r.status}.`, httpStatus: r.status };
         const d: any = await r.json();
         const items = (d.value || []).map((it: any) => ({
           title: it.name,
@@ -1092,7 +1208,10 @@ export async function executeIntegrationQuery(
           signal: AbortSignal.timeout(7000),
         });
         const d: any = await r.json();
-        if (!d.ok) return { ok: false, items: [], message: `Slack API error: ${d.error || r.status}` };
+        if (!d.ok) {
+          const isAuthErr = d.error === 'invalid_auth' || d.error === 'token_revoked' || d.error === 'token_expired';
+          return { ok: false, items: [], message: `Slack API error: ${d.error || r.status}`, httpStatus: isAuthErr ? 401 : r.status };
+        }
         const items = (d.channels || []).map((c: any) => ({ title: `#${c.name}`, subtitle: `${c.num_members || 0} members` }));
         return { ok: true, items, message: `Loaded ${items.length} Slack channel(s).` };
       }
@@ -1102,7 +1221,7 @@ export async function executeIntegrationQuery(
           headers: { Authorization: `Bearer ${accessToken}` },
           signal: AbortSignal.timeout(7000),
         });
-        if (!r.ok) return { ok: false, items: [], message: `Discord API returned HTTP ${r.status}.` };
+        if (!r.ok) return { ok: false, items: [], message: `Discord API returned HTTP ${r.status}.`, httpStatus: r.status };
         const guilds: any[] = await r.json();
         const items = guilds.map((g) => ({ title: g.name, subtitle: g.owner ? 'Owner' : 'Member' }));
         return { ok: true, items, message: `Loaded ${items.length} Discord server(s).` };
@@ -1113,7 +1232,7 @@ export async function executeIntegrationQuery(
           headers: { Authorization: `Bearer ${accessToken}` },
           signal: AbortSignal.timeout(7000),
         });
-        if (!r.ok) return { ok: false, items: [], message: `Figma API returned HTTP ${r.status}.` };
+        if (!r.ok) return { ok: false, items: [], message: `Figma API returned HTTP ${r.status}.`, httpStatus: r.status };
         const me: any = await r.json();
         return {
           ok: true,
@@ -1122,8 +1241,38 @@ export async function executeIntegrationQuery(
         };
       }
     }
+  };
+
+  try {
+    const out = await runProviderQuery();
+    if (out.ok) {
+      if (rec.status && rec.status !== 'connected') {
+        rec.status = 'connected';
+        rec.lastError = undefined;
+        file.records[integrationId] = rec;
+        saveUserFile(uid, file);
+      }
+      return { ok: true, items: out.items, message: out.message };
+    }
+
+    const isAuthExpired = out.httpStatus === 401 || /\b401\b|invalid_auth|token_expired|token_revoked|expired/i.test(out.message);
+    if (isAuthExpired) {
+      if (allowAutoRefresh) {
+        const refreshed = await refreshIntegrationToken(uid, integrationId);
+        if (refreshed.ok) {
+          return executeIntegrationQuery(uid, integrationId, query, false);
+        }
+      }
+      markIntegrationAttention(uid, integrationId, 'expired_reconnect_required', out.message);
+      return { ok: false, items: [], message: out.message, needsReconnect: true };
+    }
+
+    markIntegrationAttention(uid, integrationId, 'error', out.message);
+    return { ok: false, items: [], message: out.message };
   } catch (err: any) {
-    return { ok: false, items: [], message: redactSecrets(err?.message || 'Integration query failed.') };
+    const errMsg = redactSecrets(err?.message || 'Integration query failed.');
+    markIntegrationAttention(uid, integrationId, 'error', errMsg);
+    return { ok: false, items: [], message: errMsg };
   }
 }
 
@@ -1202,6 +1351,7 @@ export async function refreshIntegrationToken(
       };
     }
 
+    const expiresAt = Number(data.expires_in) > 0 ? Date.now() + Number(data.expires_in) * 1000 : undefined;
     saveConnectionRecord(
       uid,
       integrationId,
@@ -1211,7 +1361,7 @@ export async function refreshIntegrationToken(
         refreshToken: data.refresh_token || refreshToken,
         refreshedAt: Date.now(),
       },
-      { accountLabel: rec.accountLabel, accountEmail: rec.accountEmail, scopes: rec.scopes }
+      { accountLabel: rec.accountLabel, accountEmail: rec.accountEmail, scopes: rec.scopes, expiresAt }
     );
     return { ok: true, refreshed: true, message: `${def.name} access token refreshed cleanly.` };
   } catch (err: any) {

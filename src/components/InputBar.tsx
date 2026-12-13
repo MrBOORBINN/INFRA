@@ -17,11 +17,13 @@ import {
   Sparkles,
   Bot,
   AtSign,
+  Upload,
+  HardDrive,
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { Attachment, ComposerMode } from '../types';
 import { processUploadedFile } from '../utils/fileProcessor';
-import { infCloudService } from '../services/infCloudService';
+import { infCloudService, CloudFileDoc, formatSiMb } from '../services/infCloudService';
 import VoiceInputButton from './chat/VoiceInputButton';
 import { InfraIcon, InfraIconName } from './icons/InfraIconSystem';
 
@@ -134,6 +136,59 @@ const InputBar: React.FC<InputBarProps> = ({
   const replaceIndexRef = useRef<number | null>(null);
   const [isAtMenuPinnedOpen, setIsAtMenuPinnedOpen] = useState(false);
   const [atSelectedIndex, setAtSelectedIndex] = useState(0);
+  const [isAddFilesOpen, setIsAddFilesOpen] = useState(false);
+  const [cloudFiles, setCloudFiles] = useState<CloudFileDoc[]>([]);
+  const [cloudSearch, setCloudSearch] = useState('');
+  const [cloudLoading, setCloudLoading] = useState(false);
+
+  useEffect(() => {
+    if (!isAddFilesOpen) return;
+    let active = true;
+    setCloudLoading(true);
+    infCloudService
+      .listUserFiles()
+      .then((files) => {
+        if (active) setCloudFiles(files);
+      })
+      .catch(() => {
+        if (active) setCloudFiles([]);
+      })
+      .finally(() => {
+        if (active) setCloudLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAddFilesOpen]);
+
+  const filteredCloudFiles = useMemo(() => {
+    const q = cloudSearch.trim().toLowerCase();
+    if (!q) return cloudFiles;
+    return cloudFiles.filter(
+      (f) =>
+        f.name.toLowerCase().includes(q) ||
+        (f.mimeType || '').toLowerCase().includes(q) ||
+        (f.category || '').toLowerCase().includes(q)
+    );
+  }, [cloudFiles, cloudSearch]);
+
+  const handleAttachCloudFile = (cf: CloudFileDoc) => {
+    const alreadyAdded = attachments.some((a) => a.cloudFileId && a.cloudFileId === cf.id);
+    if (!alreadyAdded) {
+      const nextAtt: Attachment = {
+        type: cf.category === 'image' ? 'image' : 'document',
+        name: cf.name,
+        mimeType: cf.mimeType || 'application/octet-stream',
+        data: cf.downloadUrl || '',
+        cloudFileId: cf.id,
+        storagePath: cf.storagePath,
+        downloadUrl: cf.downloadUrl,
+        sizeBytes: cf.size,
+      };
+      setAttachments((prev) => [...prev, nextAtt]);
+    }
+    setIsAddFilesOpen(false);
+  };
 
   const atTokenMatch = useMemo(() => /(?:^|\s)@([a-z0-9_-]*)$/i.exec(input), [input]);
   const isAtMenuOpen = isAtMenuPinnedOpen || Boolean(atTokenMatch);
@@ -583,8 +638,8 @@ const InputBar: React.FC<InputBarProps> = ({
                       type="button"
                       onClick={() => {
                         setIsToolsMenuOpen(false);
-                        replaceIndexRef.current = null;
-                        filesInputRef.current?.click();
+                        setCloudSearch('');
+                        setIsAddFilesOpen(true);
                       }}
                       className="w-full min-h-[44px] flex items-center gap-3 px-3 py-2 rounded-xl hover:bg-white/10 text-left transition-colors cursor-pointer"
                     >
@@ -592,8 +647,8 @@ const InputBar: React.FC<InputBarProps> = ({
                         <FileText size={16} />
                       </div>
                       <div>
-                        <div className="text-xs font-semibold text-white">Files</div>
-                        <div className="text-[10px] text-[#8e918f]">PDF, Docs, Code &amp; Archives</div>
+                        <div className="text-xs font-semibold text-white">Add files</div>
+                        <div className="text-[10px] text-[#8e918f]">Device upload, media &amp; cloud files</div>
                       </div>
                     </button>
 
@@ -762,6 +817,132 @@ const InputBar: React.FC<InputBarProps> = ({
           INFRA can make mistakes. Verify important facts, code, and documents.
         </p>
       </div>
+
+      {/* Add Files Modal Sheet */}
+      <AnimatePresence>
+        {isAddFilesOpen && (
+          <div className="fixed inset-0 z-[130] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/80 backdrop-blur-sm">
+            <motion.div
+              initial={{ opacity: 0, y: 24 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 24 }}
+              transition={{ duration: 0.18 }}
+              className="w-full sm:max-w-md bg-[#141416] border border-[#26262a] rounded-t-3xl sm:rounded-3xl p-5 space-y-4 shadow-2xl max-h-[85vh] flex flex-col"
+            >
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-bold text-white">Add files</h3>
+                  <p className="text-[11px] text-zinc-400">Upload from device or attach from your Private Cloud</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsAddFilesOpen(false)}
+                  className="min-h-[38px] min-w-[38px] rounded-xl hover:bg-[#1c1c20] text-zinc-400 hover:text-white flex items-center justify-center cursor-pointer"
+                  aria-label="Close Add files"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsAddFilesOpen(false);
+                    replaceIndexRef.current = null;
+                    filesInputRef.current?.click();
+                  }}
+                  className="min-h-[52px] p-3 rounded-2xl bg-[#0c0c0e] hover:bg-[#1c1c20] border border-[#26262a] flex items-center gap-2.5 text-left transition-colors cursor-pointer"
+                >
+                  <div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center shrink-0">
+                    <Upload size={16} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-white truncate">Device Files</div>
+                    <div className="text-[10px] text-zinc-400 truncate">PDF, Docs, Code</div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsAddFilesOpen(false);
+                    replaceIndexRef.current = null;
+                    photosInputRef.current?.click();
+                  }}
+                  className="min-h-[52px] p-3 rounded-2xl bg-[#0c0c0e] hover:bg-[#1c1c20] border border-[#26262a] flex items-center gap-2.5 text-left transition-colors cursor-pointer"
+                >
+                  <div className="w-9 h-9 rounded-xl bg-pink-500/15 text-pink-400 flex items-center justify-center shrink-0">
+                    <ImageIcon size={16} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-white truncate">Photos &amp; Media</div>
+                    <div className="text-[10px] text-zinc-400 truncate">Images &amp; scans</div>
+                  </div>
+                </button>
+              </div>
+
+              <div className="space-y-2 flex-1 min-h-0 flex flex-col">
+                <div className="relative">
+                  <Search size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    type="text"
+                    value={cloudSearch}
+                    onChange={(e) => setCloudSearch(e.target.value)}
+                    placeholder="Search your uploaded cloud files..."
+                    className="w-full h-10 pl-9 pr-8 rounded-xl bg-[#0c0c0e] border border-[#26262a] text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-zinc-500"
+                  />
+                  {cloudSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setCloudSearch('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white cursor-pointer"
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                </div>
+
+                <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 px-1 pt-1">
+                  Recent Cloud Files ({filteredCloudFiles.length})
+                </div>
+
+                <div className="flex-1 overflow-y-auto custom-scrollbar bg-[#0c0c0e] border border-[#26262a] rounded-2xl divide-y divide-[#26262a] min-h-[140px] max-h-60">
+                  {cloudLoading ? (
+                    <div className="p-6 text-center text-xs text-zinc-500">Loading cloud files...</div>
+                  ) : filteredCloudFiles.length === 0 ? (
+                    <div className="p-6 text-center space-y-1.5">
+                      <HardDrive size={18} className="mx-auto text-zinc-600" />
+                      <p className="text-xs text-zinc-500">
+                        {cloudFiles.length === 0 ? 'No cloud files uploaded yet.' : 'No matching cloud files.'}
+                      </p>
+                    </div>
+                  ) : (
+                    filteredCloudFiles.slice(0, 20).map((cf) => (
+                      <button
+                        key={cf.id}
+                        type="button"
+                        onClick={() => handleAttachCloudFile(cf)}
+                        className="w-full min-h-[48px] px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-[#1c1c20] text-left transition-colors cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-white truncate">{cf.name}</div>
+                          <div className="text-[10px] font-mono text-zinc-400 truncate">
+                            {formatSiMb(cf.size)} · {cf.mimeType || 'file'}
+                          </div>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-lg bg-[#4285f4]/15 border border-[#4285f4]/30 text-[11px] font-semibold text-[#60a5fa] shrink-0">
+                          Attach
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

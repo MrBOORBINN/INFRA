@@ -436,12 +436,11 @@ export const PrivateWorkspaceDrawer: React.FC<PrivateWorkspaceDrawerProps> = ({
       const targetUrl = isHttp
         ? browserUrl
         : `https://html.duckduckgo.com/html/?q=${encodeURIComponent(browserUrl)}`;
-      const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-      const res = await fetch(getApiUrl('/api/fetch-url'), {
+      const { authFetch } = await import('../../lib/authFetch');
+      const res = await authFetch('/api/fetch-url', {
         method: 'POST',
-        headers,
+        json: true,
+        skipIfUnauthenticated: true,
         body: JSON.stringify({ url: targetUrl }),
       });
       const data = await res.json().catch(() => ({}));

@@ -130,6 +130,49 @@ export function detectUserCorrection(userText: string): UserCorrection {
   return { isCorrection: false, action: 'none' };
 }
 
+export type ExplicitMemoryTriggerResult =
+  | { kind: 'none' }
+  | { kind: 'ambiguous' }
+  | { kind: 'sensitive' }
+  | { kind: 'explicit'; fact: string };
+
+/**
+ * Detects explicit user save/remember requests ("save this", "remember this", "please remember", "ise save kar")
+ * and distinguishes concrete facts from bare ambiguous prompts.
+ */
+export function detectExplicitMemoryTrigger(userText: string): ExplicitMemoryTriggerResult {
+  const trimmed = (userText || '').trim();
+  if (!trimmed) return { kind: 'none' };
+
+  const bareAmbiguous = /^(?:please\s+)?(?:save\s+(?:this|it)|remember\s+(?:this|that|it)|ise\s+save\s+kar(?:o|na)?|isko\s+save\s+kar(?:o|na)?)[.!?:\s]*$/i;
+  if (bareAmbiguous.test(trimmed)) {
+    return { kind: 'ambiguous' };
+  }
+
+  const explicitPatterns = [
+    /^(?:please\s+)?remember\s+(?:that|this)?\s*[:,\-]?\s*(.+)$/i,
+    /^(?:please\s+)?save\s+(?:this|that|to\s+memory)?\s*[:,\-]?\s*(.+)$/i,
+    /^(?:ise|isko|ye)\s+save\s+kar(?:o|na)?\s*[:,\-]?\s*(.+)$/i,
+    /^(?:always\s+remember|keep\s+in\s+mind|note\s+down)\s+(?:that)?\s*[:,\-]?\s*(.+)$/i,
+  ];
+
+  for (const rx of explicitPatterns) {
+    const match = trimmed.match(rx);
+    if (match && match[1]) {
+      const candidate = match[1].trim().replace(/^[,\-:\s]+/, '');
+      if (!candidate || /^(?:this|that|it)$/i.test(candidate) || candidate.length < 4) {
+        return { kind: 'ambiguous' };
+      }
+      if (isSensitive(candidate) || isSensitive(trimmed)) {
+        return { kind: 'sensitive' };
+      }
+      return { kind: 'explicit', fact: candidate };
+    }
+  }
+
+  return { kind: 'none' };
+}
+
 /**
  * Tokenize string into meaningful stems/words for semantic & keyword relevance
  */

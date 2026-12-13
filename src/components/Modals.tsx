@@ -221,7 +221,7 @@ export const HelpModal = ({ isOpen, onClose }: { isOpen: boolean; onClose: () =>
 
             <div className="p-6 bg-white/5 border-t border-white/5 text-center shrink-0">
               <p className="text-sm text-[#8e918f]">
-                Need more help? Contact us at <span className="text-[#4285f4]">infbuisness01@gmail.com</span>
+                Need more help? Contact us at <span className="text-[#4285f4]">infbot.ai@gmail.com</span>
               </p>
             </div>
           </motion.div>

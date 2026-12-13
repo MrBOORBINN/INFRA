@@ -178,10 +178,10 @@ export async function getInfBrainStatus(): Promise<BrainStatus> {
 
 export async function getProvidersStatus(idToken?: string): Promise<ProviderStatusEntry[]> {
   try {
-    const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
-    const headers: Record<string, string> = {};
-    if (resolvedToken) headers['Authorization'] = `Bearer ${resolvedToken}`;
-    const res = await fetch(getApiUrl('/api/providers/status'), { headers });
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/providers/status', {
+      headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+    });
     if (res.ok) {
       const data = await res.json();
       return Array.isArray(data?.providers) ? data.providers : [];
@@ -194,10 +194,11 @@ export async function getProvidersStatus(idToken?: string): Promise<ProviderStat
 
 export async function getInfBrainQuota(idToken?: string): Promise<BrainQuota> {
   try {
-    const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
-    const headers: Record<string, string> = {};
-    if (resolvedToken) headers['Authorization'] = `Bearer ${resolvedToken}`;
-    const res = await fetch(getApiUrl('/api/brain/quota'), { headers });
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/brain/quota', {
+      skipIfUnauthenticated: !idToken,
+      headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+    });
     if (res.ok) {
       return await res.json();
     }
@@ -214,12 +215,13 @@ export async function getInfBrainQuota(idToken?: string): Promise<BrainQuota> {
 
 export async function generateChatTitle(prompt: string, idToken?: string): Promise<string> {
   try {
-    const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
+    const { authFetch, getFreshIdToken } = await import('../lib/authFetch');
+    const resolvedToken = idToken || (await getFreshIdToken());
     if (resolvedToken) {
-      const res = await fetch(getApiUrl('/api/title'), {
+      const res = await authFetch('/api/title', {
         method: 'POST',
+        json: true,
         headers: {
-          'Content-Type': 'application/json',
           'Authorization': `Bearer ${resolvedToken}`,
         },
         body: JSON.stringify({ message: prompt })
@@ -293,7 +295,8 @@ export async function* getChatResponseStream(
     `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
   try {
-    const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
+    const { getFreshIdToken } = await import('../lib/authFetch');
+    let resolvedToken = idToken || (await getFreshIdToken());
     if (!resolvedToken) {
       yield {
         type: 'error',
@@ -303,10 +306,6 @@ export async function* getChatResponseStream(
       };
       return;
     }
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${resolvedToken}`
-    };
 
     const requestPayload = safeStringify({
       requestId,
@@ -342,10 +341,28 @@ export async function* getChatResponseStream(
       try {
         response = await fetch(getApiUrl('/api/chat'), {
           method: 'POST',
-          headers,
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${resolvedToken}`
+          },
           signal: options?.signal,
           body: requestPayload
         });
+        if (response.status === 401 && auth.currentUser) {
+          const refreshed = await getFreshIdToken({ forceRefresh: true });
+          if (refreshed && refreshed !== resolvedToken) {
+            resolvedToken = refreshed;
+            response = await fetch(getApiUrl('/api/chat'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${resolvedToken}`
+              },
+              signal: options?.signal,
+              body: requestPayload
+            });
+          }
+        }
         break;
       } catch (fetchErr: any) {
         if (fetchErr?.name === 'AbortError' || options?.signal?.aborted) {
@@ -483,10 +500,14 @@ export interface AccountSessionPolicy {
 
 export async function fetchAccountSessionPolicy(idToken?: string): Promise<AccountSessionPolicy> {
   try {
-    const resolvedToken = idToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
-    const headers: Record<string, string> = {};
-    if (resolvedToken) headers['Authorization'] = `Bearer ${resolvedToken}`;
-    const res = await fetch(getApiUrl('/api/account/session-policy'), { headers });
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/account/session-policy', {
+      skipIfUnauthenticated: !idToken,
+      headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+    });
+    if (res.status === 401) {
+      return { status: 'active', mode: 'standard', isOwner: false, isGuest: false };
+    }
     const data = await res.json();
     if (res.status === 403 || data?.status === 'blocked') {
       return {

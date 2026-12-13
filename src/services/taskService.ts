@@ -98,11 +98,8 @@ export class TaskService {
    */
   public async syncFromBackend(userId: string): Promise<AgentTask[]> {
     try {
-      const idToken = await auth.currentUser?.getIdToken();
-      const headers: Record<string, string> = {};
-      if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-      const res = await fetch(getApiUrl('/api/tasks'), { headers });
+      const { authFetch } = await import('../lib/authFetch');
+      const res = await authFetch('/api/tasks', { skipIfUnauthenticated: true });
       if (res.ok) {
         const tasks: AgentTask[] = await res.json();
         for (const t of tasks) {
@@ -194,13 +191,12 @@ export class TaskService {
     // 2. Dispatch to server backend for execution if registered (non-guest) user
     if (user && !user.isAnonymous) {
       try {
-        const idToken = await user.getIdToken();
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-        await fetch(getApiUrl('/api/tasks'), {
+        const { authFetch } = await import('../lib/authFetch');
+        await authFetch('/api/tasks', {
           method: 'POST',
-          headers,
+          json: true,
+          fallbackUser: user,
+          skipIfUnauthenticated: true,
           body: JSON.stringify({
             taskId,
             title: params.title,
@@ -262,13 +258,12 @@ export class TaskService {
     const user = auth.currentUser;
     if (user && !user.isAnonymous) {
       try {
-        const idToken = await user.getIdToken();
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-        await fetch(getApiUrl(`/api/tasks/${taskId}/cancel`), {
+        const { authFetch } = await import('../lib/authFetch');
+        await authFetch(`/api/tasks/${taskId}/cancel`, {
           method: 'POST',
-          headers
+          json: true,
+          fallbackUser: user,
+          skipIfUnauthenticated: true,
         });
       } catch (err) {
         console.warn("[TaskService] Server cancellation note:", err);

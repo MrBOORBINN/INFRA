@@ -36,20 +36,17 @@ export const CreditTopUpModal: React.FC<CreditTopUpModalProps> = ({
     setErrorMessage(null);
     setSuccessMessage(null);
     try {
-      const idToken =
-        (await auth.currentUser?.getIdToken().catch(() => null)) ||
-        (user?.getIdToken ? await user.getIdToken().catch(() => null) : null);
+      const { authFetch, getFreshIdToken } = await import('../lib/authFetch');
+      const idToken = await getFreshIdToken({ fallbackUser: user });
       if (!idToken) {
         throw new Error('Authentication required. Please sign in to continue.');
       }
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${idToken}`,
-      };
 
-      const res = await fetch(getApiUrl('/api/credits/topup'), {
+      const res = await authFetch('/api/credits/topup', {
         method: 'POST',
-        headers,
+        json: true,
+        fallbackUser: user,
+        skipIfUnauthenticated: true,
         body: JSON.stringify({ amount: selectedAmount })
       });
 

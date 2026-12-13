@@ -1,8 +1,11 @@
 /**
- * INFRA Real Android & Web Push Notification Service
- * Handles notification channels, Android 13+ permissions, service worker push,
- * category filtering, and token lifecycle.
+ * INFRA Real Android & Web Push Notification Service + Persistent Notification Center
  */
+
+import { auth } from '../firebase';
+import { getApiUrl } from '../lib/apiBase';
+import { NotificationEventKey, NotificationFeedItem } from '../types';
+import { getLocalSettings } from './settingsService';
 
 export type NotificationChannel = 'task_completion' | 'chat_response' | 'system_updates';
 
@@ -23,6 +26,12 @@ export interface NotificationSettings {
   vibrate: boolean;
 }
 
+export interface NotificationFeedSnapshot {
+  items: NotificationFeedItem[];
+  unreadCount: number;
+  loading: boolean;
+}
+
 const SETTINGS_KEY = 'infra_notification_settings_v1';
 const DEVICE_TOKEN_KEY = 'infra_device_push_token_v1';
 
@@ -38,10 +47,136 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
 export class NotificationService {
   private static swRegistration: ServiceWorkerRegistration | null = null;
   private static isInitialized = false;
+  private static feedItems: NotificationFeedItem[] = [];
+  private static unreadCount = 0;
+  private static feedLoading = false;
+  private static feedListeners = new Set<(snap: NotificationFeedSnapshot) => void>();
 
-  /**
-   * Initializes the Service Worker and listeners
-   */
+  private static notifyFeedListeners(): void {
+    const snap: NotificationFeedSnapshot = {
+      items: this.feedItems,
+      unreadCount: this.unreadCount,
+      loading: this.feedLoading,
+    };
+    for (const listener of this.feedListeners) {
+      try {
+        listener(snap);
+      } catch {}
+    }
+  }
+
+  public static subscribeFeed(listener: (snap: NotificationFeedSnapshot) => void): () => void {
+    this.feedListeners.add(listener);
+    listener({
+      items: this.feedItems,
+      unreadCount: this.unreadCount,
+      loading: this.feedLoading,
+    });
+    return () => {
+      this.feedListeners.delete(listener);
+    };
+  }
+
+  public static resetLocalFeed(): void {
+    this.feedItems = [];
+    this.unreadCount = 0;
+    this.notifyFeedListeners();
+  }
+
+  private static async getAuthHeaders(): Promise<Record<string, string> | null> {
+    try {
+      const { buildAuthHeaders } = await import('../lib/authFetch');
+      return await buildAuthHeaders({ json: true });
+    } catch {
+      return null;
+    }
+  }
+
+  public static async fetchServerNotifications(): Promise<NotificationFeedSnapshot> {
+    const headers = await this.getAuthHeaders();
+    if (!headers) {
+      this.feedItems = [];
+      this.unreadCount = 0;
+      this.notifyFeedListeners();
+      return { items: [], unreadCount: 0, loading: false };
+    }
+
+    this.feedLoading = true;
+    this.notifyFeedListeners();
+    try {
+      const res = await fetch(getApiUrl('/api/notifications'), { headers });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        this.feedItems = Array.isArray(data.items) ? data.items : [];
+        this.unreadCount = Number(data.unreadCount) || 0;
+      }
+    } catch {
+      // preserve current snapshot
+    } finally {
+      this.feedLoading = false;
+      this.notifyFeedListeners();
+    }
+    return { items: this.feedItems, unreadCount: this.unreadCount, loading: false };
+  }
+
+  public static async markServerNotificationsRead(ids?: string[]): Promise<NotificationFeedSnapshot> {
+    const headers = await this.getAuthHeaders();
+    if (!headers) return { items: this.feedItems, unreadCount: this.unreadCount, loading: false };
+    try {
+      const res = await fetch(getApiUrl('/api/notifications/read'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(ids && ids.length > 0 ? { ids } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        this.feedItems = Array.isArray(data.items) ? data.items : this.feedItems;
+        this.unreadCount = Number(data.unreadCount) || 0;
+        this.notifyFeedListeners();
+      }
+    } catch {}
+    return { items: this.feedItems, unreadCount: this.unreadCount, loading: false };
+  }
+
+  public static async clearServerNotifications(): Promise<NotificationFeedSnapshot> {
+    const headers = await this.getAuthHeaders();
+    if (!headers) return { items: [], unreadCount: 0, loading: false };
+    try {
+      const res = await fetch(getApiUrl('/api/notifications'), {
+        method: 'DELETE',
+        headers,
+      });
+      if (res.ok) {
+        this.feedItems = [];
+        this.unreadCount = 0;
+        this.notifyFeedListeners();
+      }
+    } catch {}
+    return { items: this.feedItems, unreadCount: this.unreadCount, loading: false };
+  }
+
+  public static async emitServerNotification(
+    eventKey: Extract<
+      NotificationEventKey,
+      'new_signin' | 'security_updated' | 'upload_complete' | 'upload_failed' | 'storage_almost_full' | 'storage_full'
+    >,
+    message?: string,
+    dedupeKey?: string
+  ): Promise<void> {
+    const headers = await this.getAuthHeaders();
+    if (!headers) return;
+    try {
+      const res = await fetch(getApiUrl('/api/notifications/emit'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ eventKey, message, dedupeKey }),
+      });
+      if (res.ok) {
+        await this.fetchServerNotifications();
+      }
+    } catch {}
+  }
+
   public static async init(): Promise<boolean> {
     if (this.isInitialized) return true;
 
@@ -50,7 +185,6 @@ export class NotificationService {
         const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
         this.swRegistration = reg;
         this.isInitialized = true;
-        console.log('[NotificationService] Service Worker registered with scope:', reg.scope);
         return true;
       } catch (err) {
         console.warn('[NotificationService] Service Worker registration failed:', err);
@@ -59,24 +193,15 @@ export class NotificationService {
     return false;
   }
 
-  /**
-   * Returns whether the browser/device supports notifications
-   */
   public static isSupported(): boolean {
     return typeof window !== 'undefined' && 'Notification' in window;
   }
 
-  /**
-   * Gets the current permission status
-   */
   public static getPermission(): NotificationPermission {
     if (!this.isSupported()) return 'denied';
     return Notification.permission;
   }
 
-  /**
-   * Requests permission on Android 13+ / Web
-   */
   public static async requestPermission(): Promise<boolean> {
     if (!this.isSupported()) return false;
 
@@ -84,7 +209,6 @@ export class NotificationService {
       await this.init();
       const result = await Notification.requestPermission();
       if (result === 'granted') {
-        // Register or retrieve device token
         await this.syncDeviceToken();
         return true;
       }
@@ -95,9 +219,6 @@ export class NotificationService {
     }
   }
 
-  /**
-   * Generates or retrieves a persistent device notification token for the user session
-   */
   public static async syncDeviceToken(): Promise<string> {
     let token = localStorage.getItem(DEVICE_TOKEN_KEY);
     if (!token) {
@@ -107,12 +228,12 @@ export class NotificationService {
     return token;
   }
 
-  /**
-   * Cleans up device tokens upon user logout
-   */
   public static async cleanupOnLogout(): Promise<void> {
     try {
       localStorage.removeItem(DEVICE_TOKEN_KEY);
+      this.feedItems = [];
+      this.unreadCount = 0;
+      this.notifyFeedListeners();
       if (this.swRegistration?.pushManager) {
         const subscription = await this.swRegistration.pushManager.getSubscription();
         if (subscription) {
@@ -124,33 +245,39 @@ export class NotificationService {
     }
   }
 
-  /**
-   * Gets notification category settings
-   */
   public static getSettings(): NotificationSettings {
+    const appSettings = getLocalSettings().notifications;
     try {
       const stored = localStorage.getItem(SETTINGS_KEY);
-      if (stored) return { ...DEFAULT_NOTIFICATION_SETTINGS, ...JSON.parse(stored) };
-    } catch (e) {}
-    return DEFAULT_NOTIFICATION_SETTINGS;
+      const parsed = stored ? JSON.parse(stored) : {};
+      return {
+        ...DEFAULT_NOTIFICATION_SETTINGS,
+        ...parsed,
+        enabled: appSettings.enabled,
+        chatResponses: appSettings.chatDone,
+        updates: appSettings.securityAlerts,
+        sound: appSettings.soundAlerts,
+      };
+    } catch {
+      return {
+        ...DEFAULT_NOTIFICATION_SETTINGS,
+        enabled: appSettings.enabled,
+        chatResponses: appSettings.chatDone,
+        updates: appSettings.securityAlerts,
+        sound: appSettings.soundAlerts,
+      };
+    }
   }
 
-  /**
-   * Saves notification category settings
-   */
   public static saveSettings(settings: Partial<NotificationSettings>): NotificationSettings {
     const current = this.getSettings();
     const updated = { ...current, ...settings };
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(updated));
-    } catch (e) {}
+    } catch {}
     return updated;
   }
 
-  /**
-   * Dispatches a notification if permission is granted and category is active.
-   * Seamlessly falls back between ServiceWorker background notification and window notification.
-   */
   public static async send(payload: NotificationPayload): Promise<boolean> {
     if (!this.isSupported() || Notification.permission !== 'granted') {
       return false;
@@ -159,7 +286,6 @@ export class NotificationService {
     const settings = this.getSettings();
     if (!settings.enabled) return false;
 
-    // Check category channels
     const channel = payload.channel || 'task_completion';
     if (channel === 'task_completion' && !settings.taskDone) return false;
     if (channel === 'chat_response' && !settings.chatResponses) return false;
@@ -167,8 +293,8 @@ export class NotificationService {
 
     const notificationOptions: any = {
       body: payload.body,
-      icon: '/favicon.ico',
-      badge: '/favicon.ico',
+      icon: '/favicon.svg',
+      badge: '/favicon.svg',
       tag: `infra-${channel}-${Date.now()}`,
       vibrate: settings.vibrate ? [120, 80, 120] : undefined,
       silent: !settings.sound,
@@ -181,7 +307,6 @@ export class NotificationService {
     };
 
     try {
-      // Prefer ServiceWorker for Android background notifications
       if (this.swRegistration && 'showNotification' in this.swRegistration) {
         await this.swRegistration.showNotification(payload.title, notificationOptions);
         return true;
@@ -199,9 +324,6 @@ export class NotificationService {
     }
   }
 
-  /**
-   * Send notification specifically when the document or tab is in the background
-   */
   public static async sendIfBackground(payload: NotificationPayload): Promise<boolean> {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
       return this.send(payload);
@@ -209,3 +331,4 @@ export class NotificationService {
     return false;
   }
 }
+

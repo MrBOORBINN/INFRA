@@ -6,12 +6,19 @@ const DEFAULT_DEV_ORIGINS = [
   'http://localhost:3000',
   'https://localhost:3000',
   'http://127.0.0.1:3000',
+  'https://ais-dev-gd6n3d5iy5jn2kc2eheoy4-288275379223.asia-east1.run.app',
+  'https://ais-pre-gd6n3d5iy5jn2kc2eheoy4-288275379223.asia-east1.run.app',
 ];
 
 export function getAllowedOrigins(): Set<string> {
   const allowed = new Set<string>(DEFAULT_DEV_ORIGINS);
-  const raw = process.env.ALLOWED_ORIGIN || '';
-  for (const item of raw.split(',')) {
+  const envOriginCandidates = [
+    ...(process.env.ALLOWED_ORIGIN || '').split(','),
+    process.env.APP_URL || '',
+    process.env.APP_BASE_URL || '',
+    process.env.PUBLIC_APP_URL || '',
+  ];
+  for (const item of envOriginCandidates) {
     const trimmed = item.trim();
     if (!trimmed) continue;
     try {
@@ -43,7 +50,7 @@ export function buildCorsHeaders(
     'Access-Control-Allow-Origin': normalized,
     Vary: 'Origin',
     'Access-Control-Allow-Methods': methods,
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-admin-token',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-admin-token, X-Google-Access-Token',
   };
 }
 
@@ -57,7 +64,7 @@ export function strictCorsMiddleware(
     res.setHeader('Access-Control-Allow-Origin', new URL(reqOrigin).origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-admin-token');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-admin-token, X-Google-Access-Token');
   }
   if (req.method === 'OPTIONS') {
     res.sendStatus(204);

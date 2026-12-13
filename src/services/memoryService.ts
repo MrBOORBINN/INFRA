@@ -196,6 +196,75 @@ export async function handleCorrectionIfPresent(
   return { handled: false };
 }
 
+export async function confirmAndSaveExplicitMemory(
+  fact: string,
+  existingMemories: Memory[],
+  idToken?: string
+): Promise<{ saved: boolean; memoryId?: string; message: string }> {
+  const cleanFact = (fact || '').trim();
+  if (!cleanFact || cleanFact.length < 4) {
+    return { saved: false, message: 'What exact detail should I save to your memory?' };
+  }
+  if (isSensitive(cleanFact)) {
+    return {
+      saved: false,
+      message: 'For your security, passwords, API keys, and payment secrets are never saved to memory.',
+    };
+  }
+  if (!auth.currentUser || auth.currentUser.isAnonymous) {
+    return { saved: false, message: 'Sign in with a verified account to save long-term memories.' };
+  }
+
+  const { authFetch, getFreshIdToken } = await import('../lib/authFetch');
+  const resolvedToken = idToken || (await getFreshIdToken());
+  let serverConfirmed = false;
+  if (resolvedToken) {
+    try {
+      const res = await authFetch('/api/memories/save', {
+        method: 'POST',
+        json: true,
+        skipIfUnauthenticated: true,
+        body: JSON.stringify({ text: cleanFact, category: 'preference' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          saved: false,
+          message: data?.error || 'Could not confirm memory save with the server.',
+        };
+      }
+      serverConfirmed = Boolean(data?.saved);
+    } catch {
+      serverConfirmed = false;
+    }
+  }
+
+  const savedId = await saveOrUpdateMemory(
+    {
+      user_id: auth.currentUser.uid,
+      memory: cleanFact,
+      category: 'preference',
+      importance: 90,
+      confidence: 100,
+      source: 'user_explicit',
+    },
+    existingMemories
+  );
+
+  if (!savedId && !serverConfirmed) {
+    return {
+      saved: false,
+      message: 'Failed to persist that memory cleanly. Please try again.',
+    };
+  }
+
+  return {
+    saved: true,
+    memoryId: savedId || undefined,
+    message: `Saved to your long-term memory: "${cleanFact}"`,
+  };
+}
+
 /**
  * Asynchronous background memory extraction after a conversation turn
  * (Requirement 11 & 13)
@@ -213,14 +282,14 @@ export async function runBackgroundMemoryExtraction(
   }
 
   // 1. Try server extraction pipeline endpoint first
-  if (idToken) {
+  const { authFetch, getFreshIdToken } = await import('../lib/authFetch');
+  const resolvedToken = idToken || (await getFreshIdToken());
+  if (resolvedToken) {
     try {
-      const res = await fetch(getApiUrl('/api/memories/extract'), {
+      const res = await authFetch('/api/memories/extract', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${idToken}`
-        },
+        json: true,
+        skipIfUnauthenticated: true,
         body: JSON.stringify({
           userText,
           assistantResponse,

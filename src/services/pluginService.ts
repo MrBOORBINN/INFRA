@@ -36,11 +36,8 @@ export interface PluginExecutionResult {
  */
 export async function getPlugins(): Promise<PluginItem[]> {
   try {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-    const headers: Record<string, string> = {};
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-    const res = await fetch(getApiUrl('/api/plugins'), { headers });
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/plugins', { skipIfUnauthenticated: true });
     if (!res.ok) throw new Error(`HTTP error ${res.status}`);
     const data = await res.json();
     return data.plugins || [];
@@ -55,13 +52,11 @@ export async function getPlugins(): Promise<PluginItem[]> {
  */
 export async function togglePlugin(pluginId: string, isEnabled: boolean): Promise<boolean> {
   try {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-    const res = await fetch(getApiUrl('/api/plugins/toggle'), {
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/plugins/toggle', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ pluginId, isEnabled })
     });
 
@@ -77,13 +72,11 @@ export async function togglePlugin(pluginId: string, isEnabled: boolean): Promis
  */
 export async function installPlugin(plugin: Partial<PluginItem>): Promise<boolean> {
   try {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-    const res = await fetch(getApiUrl('/api/plugins/install'), {
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/plugins/install', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ plugin })
     });
 
@@ -99,13 +92,11 @@ export async function installPlugin(plugin: Partial<PluginItem>): Promise<boolea
  */
 export async function uninstallPlugin(pluginId: string): Promise<boolean> {
   try {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-    const res = await fetch(getApiUrl('/api/plugins/uninstall'), {
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/plugins/uninstall', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ pluginId })
     });
 
@@ -126,13 +117,11 @@ export async function executePlugin(
 ): Promise<PluginExecutionResult> {
   const t0 = performance.now();
   try {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-    const res = await fetch(getApiUrl('/api/plugins/execute'), {
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/plugins/execute', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ pluginId, action, params })
     });
 
@@ -163,13 +152,11 @@ export async function executePlugin(
  */
 export async function inspectGitHubRepository(repoUrl: string): Promise<{ success: boolean; repo?: RepoInspectionResult; error?: string }> {
   try {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-
-    const res = await fetch(getApiUrl('/api/repo/inspect'), {
+    const { authFetch } = await import('../lib/authFetch');
+    const res = await authFetch('/api/repo/inspect', {
       method: 'POST',
-      headers,
+      json: true,
+      skipIfUnauthenticated: true,
       body: JSON.stringify({ repoUrl })
     });
 

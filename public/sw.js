@@ -27,7 +27,7 @@ self.addEventListener('push', (event) => {
   let data = {
     title: 'INFRA AI',
     body: 'Your AI task has completed.',
-    icon: '/favicon.ico',
+    icon: '/favicon.svg',
     tag: 'infra-notification',
     data: { url: '/' }
   };
@@ -42,8 +42,8 @@ self.addEventListener('push', (event) => {
 
   const options = {
     body: data.body,
-    icon: data.icon || '/favicon.ico',
-    badge: data.icon || '/favicon.ico',
+    icon: data.icon || '/favicon.svg',
+    badge: data.icon || '/favicon.svg',
     tag: data.tag || 'infra-task-notification',
     vibrate: [100, 50, 100],
     data: data.data || { url: '/' },

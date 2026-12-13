@@ -55,11 +55,9 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({ onClos
   const [resetTargetUid, setResetTargetUid] = useState('');
   const [busyReset, setBusyReset] = useState(false);
 
-  const getHeaders = async (json = false): Promise<Record<string, string>> => {
-    const idToken = await auth.currentUser?.getIdToken().catch(() => undefined);
+  const getAdminExtraHeaders = (json = false): Record<string, string> => {
     const headers: Record<string, string> = {};
     if (json) headers['Content-Type'] = 'application/json';
-    if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
     if (adminToken.trim()) headers['x-admin-token'] = adminToken.trim();
     return headers;
   };
@@ -69,11 +67,12 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({ onClos
     setError(null);
     setUnconfiguredError(null);
     try {
-      const headers = await getHeaders(false);
+      const { authFetch } = await import('../../lib/authFetch');
+      const headers = getAdminExtraHeaders(false);
       const [usageRes, telemetryRes, auditRes] = await Promise.all([
-        fetch(getApiUrl('/api/admin/usage'), { headers }),
-        fetch(getApiUrl('/api/admin/telemetry'), { headers }),
-        fetch(getApiUrl('/api/system/audit-cycle'), { headers }),
+        authFetch('/api/admin/usage', { headers, skipIfUnauthenticated: true }),
+        authFetch('/api/admin/telemetry', { headers, skipIfUnauthenticated: true }),
+        authFetch('/api/system/audit-cycle', { headers, skipIfUnauthenticated: true }),
       ]);
 
       const usageJson = await usageRes.json().catch(() => ({}));
@@ -111,10 +110,13 @@ export const OwnerDashboardModal: React.FC<OwnerDashboardModalProps> = ({ onClos
     setError(null);
     setNotice(null);
     try {
-      const headers = await getHeaders(true);
-      const res = await fetch(getApiUrl('/api/admin/reset-quota'), {
+      const { authFetch } = await import('../../lib/authFetch');
+      const headers = getAdminExtraHeaders(true);
+      const res = await authFetch('/api/admin/reset-quota', {
         method: 'POST',
+        json: true,
         headers,
+        skipIfUnauthenticated: true,
         body: JSON.stringify(targetUid ? { targetUid } : {}),
       });
       const data = await res.json().catch(() => ({}));

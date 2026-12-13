@@ -219,7 +219,8 @@ export const InfraLiveVoiceModal: React.FC<InfraLiveVoiceModalProps> = ({
       setInfraCaption('Connecting to live voice session...');
       let idToken = '';
       try {
-        idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+        const { getFreshIdToken } = await import('../../lib/authFetch');
+        idToken = (await getFreshIdToken({ forceRefresh: true })) || '';
       } catch {}
 
       if (cancelled) return;
