@@ -30,7 +30,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
     codeFirst: false,
     provider: 'auto',
     allowFallback: true,
-    defaultModel: 'atom',
+    defaultModel: 'astra',
   },
   memory: {
     enabled: true,
@@ -94,15 +94,12 @@ export const DEFAULT_SETTINGS: UserSettings = {
 const STORAGE_KEY = 'infra_user_settings_v2';
 const LEGACY_STORAGE_KEY = 'infbott_user_settings_v2';
 
-function normalizeDefaultModel(val: any): 'atom' | 'volt' | 'core' | 'code' | 'vision' | 'research' {
+function normalizeDefaultModel(val: any): 'astra' | 'fable' | 'forge' | 'voxel' {
   const s = String(val || '').trim().toLowerCase();
-  if (s === 'volt' || s === 'fast' || s === 'flash') return 'volt';
-  if (s === 'core') return 'core';
-  if (s === 'code') return 'code';
-  if (s === 'vision') return 'vision';
-  if (s === 'research') return 'research';
-  if (s === 'atom' || s === 'pro') return 'atom';
-  return 'atom';
+  if (s === 'fable' || s === 'turbo' || s === 'creative' || s === 'writer') return 'fable';
+  if (s === 'forge' || s === 'code' || s === 'coding' || s === 'codex') return 'forge';
+  if (s === 'voxel' || s === 'blender' || s === 'godot' || s === '3d' || s === 'game') return 'voxel';
+  return 'astra';
 }
 
 export function getLocalSettings(): UserSettings {

@@ -343,6 +343,36 @@ export function clearTokenOptimizerCache(uid?: string): void {
   }
 }
 
+export function buildCompactProjectDiffContext(params: {
+  goal: string;
+  architecture?: string;
+  changedFiles: Array<{ path: string; diffOrSnippet: string }>;
+  maxChars?: number;
+}): { context: string; estimatedTokens: number } {
+  const maxChars = Math.max(800, Math.min(12_000, params.maxChars ?? 3600));
+  const lines: string[] = [];
+  lines.push(`[GOAL] ${params.goal.trim().slice(0, 400)}`);
+  if (params.architecture?.trim()) {
+    lines.push(`[ARCH] ${params.architecture.trim().slice(0, 600)}`);
+  }
+  lines.push('[CHANGED_FILES]');
+  let used = lines.join('\n').length;
+  for (const file of params.changedFiles || []) {
+    const cleanPath = String(file.path || '').trim();
+    const snippet = String(file.diffOrSnippet || '').trim().slice(0, 900);
+    if (!cleanPath || !snippet) continue;
+    const block = `--- ${cleanPath} ---\n${snippet}`;
+    if (used + block.length + 2 > maxChars) break;
+    lines.push(block);
+    used += block.length + 2;
+  }
+  const context = lines.join('\n');
+  return {
+    context,
+    estimatedTokens: estimateTokenCount(context),
+  };
+}
+
 export function getTokenOptimizerMetrics() {
   return {
     totalOptimizationsRun,

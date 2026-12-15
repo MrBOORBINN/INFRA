@@ -129,9 +129,18 @@ import {
   buildGodotProjectFiles,
   exportGodotProjectZip,
   GodotGenre,
+  inspectGodotWorkspaceProject,
+  repairGodotSceneReferences,
   scaffoldGodotProjectToWorkspace,
+  updateGodotProjectConfig,
   validateGodotWorkspaceProject,
 } from '../engines/godotEngine';
+import {
+  BlenderTaskMode,
+  detectBlenderBinary,
+  executeBlenderTask,
+  inspectBlenderProject,
+} from '../engines/blenderEngine';
 import {
   commitGitHubFiles,
   createGitHubBranch,
@@ -1586,6 +1595,117 @@ export function registerEngineRoutes(app: express.Express, deps: EngineRouteDeps
       });
     } catch (err: any) {
       res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Godot ZIP export failed.') });
+    }
+  });
+
+  app.post('/api/v1/engine/godot/inspect', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    try {
+      const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : 'default';
+      const inspection = await inspectGodotWorkspaceProject(authUser.uid, workspaceId);
+      res.json({ success: true, inspection });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Godot project inspection failed.') });
+    }
+  });
+
+  app.post('/api/v1/engine/godot/config', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : 'default';
+    if (!enforceOpPerm(authUser.uid, 'file_modification', res, { workspaceId, relativePath: 'project.godot', approved: req.body?.approved === true })) return;
+    try {
+      const out = await updateGodotProjectConfig({
+        uid: authUser.uid,
+        workspaceId,
+        projectName: typeof req.body?.projectName === 'string' ? req.body.projectName : undefined,
+        mainScene: typeof req.body?.mainScene === 'string' ? req.body.mainScene : undefined,
+        settings: req.body?.settings && typeof req.body.settings === 'object' ? req.body.settings : undefined,
+        autoloads: req.body?.autoloads && typeof req.body.autoloads === 'object' ? req.body.autoloads : undefined,
+        inputActions: Array.isArray(req.body?.inputActions) ? req.body.inputActions : undefined,
+        androidExport: req.body?.androidExport && typeof req.body.androidExport === 'object' ? req.body.androidExport : undefined,
+        approved: req.body?.approved === true,
+      });
+      res.status(out.ok ? 200 : 422).json({ success: out.ok, ...out });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Godot config update failed.') });
+    }
+  });
+
+  app.post('/api/v1/engine/godot/repair', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : 'default';
+    const dryRun = Boolean(req.body?.dryRun);
+    if (!dryRun && !enforceOpPerm(authUser.uid, 'file_modification', res, { workspaceId, approved: req.body?.approved === true })) return;
+    try {
+      const out = await repairGodotSceneReferences({
+        uid: authUser.uid,
+        workspaceId,
+        scenePath: typeof req.body?.scenePath === 'string' ? req.body.scenePath : undefined,
+        dryRun,
+        approved: req.body?.approved === true,
+      });
+      res.status(out.ok ? 200 : 422).json({ success: out.ok, ...out });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Godot scene repair failed.') });
+    }
+  });
+
+  // Blender 3D Workspace Engine (VOXEL)
+  app.get('/api/v1/engine/blender/status', async (_req, res) => {
+    try {
+      const status = await detectBlenderBinary();
+      res.json({ success: true, ...status });
+    } catch (err: any) {
+      res.status(500).json({ success: false, available: false, error: redactSecrets(err?.message || 'Failed checking Blender runtime.') });
+    }
+  });
+
+  app.post('/api/v1/engine/blender/execute', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : 'default';
+    const approved = req.body?.approved === true;
+    if (!enforceOpPerm(authUser.uid, 'file_creation', res, { workspaceId, approved })) return;
+    if (!enforceOpPerm(authUser.uid, 'terminal_access', res, { workspaceId, approved })) return;
+    try {
+      const result = await executeBlenderTask({
+        uid: authUser.uid,
+        workspaceId,
+        taskPrompt: typeof req.body?.taskPrompt === 'string' ? req.body.taskPrompt : undefined,
+        bpyScript: typeof req.body?.bpyScript === 'string' ? req.body.bpyScript : undefined,
+        mode: (typeof req.body?.mode === 'string' ? req.body.mode : 'asset') as BlenderTaskMode,
+        assetName: typeof req.body?.assetName === 'string' ? req.body.assetName : undefined,
+        optimizeLowPoly: Boolean(req.body?.optimizeLowPoly),
+        blendOutputPath: typeof req.body?.blendOutputPath === 'string' ? req.body.blendOutputPath : undefined,
+        exportGltfPath: typeof req.body?.exportGltfPath === 'string' ? req.body.exportGltfPath : undefined,
+        objects: Array.isArray(req.body?.objects) ? req.body.objects : undefined,
+        approved,
+      });
+      const statusCode = result.ok ? 200 : result.code === 'BLENDER_BINARY_MISSING' ? 424 : 422;
+      res.status(statusCode).json({ success: result.ok, ...result });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Blender execution failed.') });
+    }
+  });
+
+  app.post('/api/v1/engine/blender/inspect', async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser || !requireVerifiedAccount(authUser, res)) return;
+    if (!validateRequiredStringFields(req.body, ['relativePath'], res)) return;
+    try {
+      const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId : 'default';
+      const inspection = await inspectBlenderProject({
+        uid: authUser.uid,
+        workspaceId,
+        relativePath: req.body.relativePath,
+      });
+      const statusCode = inspection.ok ? 200 : inspection.code === 'BLENDER_BINARY_MISSING' ? 424 : 422;
+      res.status(statusCode).json({ success: inspection.ok, ...inspection });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: redactSecrets(err?.message || 'Blender asset inspection failed.') });
     }
   });
 

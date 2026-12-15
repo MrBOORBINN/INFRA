@@ -265,7 +265,7 @@ export function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [modelType, setModelType] = useState<ModelType>(() =>
-    normalizeClientModelType(getLocalSettings().personalization.defaultModel || 'atom')
+    normalizeClientModelType(getLocalSettings().personalization.defaultModel || 'astra')
   );
   const [thinkHarder, setThinkHarder] = useState<boolean>(false);
   const [isSearchEnabled, setIsSearchEnabled] = useState<boolean>(() => getLocalSettings().plugins.webGrounding);

@@ -17,7 +17,7 @@ import {
 } from './executionEngine';
 import { checkUserPermission, PermissionScope } from './permissionService';
 import { executeInfraModel, hasAnyProviderKeyConfigured } from './aiProviders';
-import { ProviderPreference } from './infraConfig';
+import { InfraModelMode, ProviderPreference } from './infraConfig';
 import { redactSecrets } from './safetyEngine';
 import { workspaceDb } from './core/workspaceSchema';
 import { analyzeStackTraceInWorkspace, classifyRuntimeError, createMinimalUnifiedDiff } from './engines/debuggerEngine';
@@ -304,7 +304,7 @@ async function runDeterministicVerification(
 
 async function runAgentPipeline(
   run: InternalRunState,
-  options: { providerPreference?: ProviderPreference; modelMode?: 'atom' | 'volt' }
+  options: { providerPreference?: ProviderPreference; modelMode?: InfraModelMode | string }
 ) {
   const signal = run.abortController.signal;
 
@@ -399,10 +399,14 @@ async function runAgentPipeline(
 
     if (hasAnyProviderKeyConfigured(run.userId)) {
       try {
+        const inferredMode: InfraModelMode =
+          /\b(blender|bpy|godot|gdscript|\.tscn|3d|mesh|glb)\b/i.test(run.goal) || architecture.frameworks.includes('Godot 4')
+            ? 'voxel'
+            : 'forge';
         const res = await executeInfraModel({
           uid: run.userId,
           isTeen: false,
-          modelMode: options.modelMode || 'atom',
+          modelMode: options.modelMode || inferredMode,
           providerPreference: options.providerPreference || 'codex',
           allowFallback: true,
           systemInstruction:
@@ -526,7 +530,7 @@ async function runAgentPipeline(
         const debugModelRes = await executeInfraModel({
           uid: run.userId,
           isTeen: false,
-          modelMode: options.modelMode || 'atom',
+          modelMode: options.modelMode || 'forge',
           providerPreference: options.providerPreference || 'codex',
           allowFallback: true,
           systemInstruction:
@@ -613,7 +617,7 @@ export function startAutonomousAgentRun(params: {
   goal: string;
   workspaceId?: string;
   providerPreference?: ProviderPreference;
-  modelMode?: 'atom' | 'volt';
+  modelMode?: InfraModelMode | 'atom' | 'volt';
   approvedScopes?: PermissionScope[];
 }): AgentRunRecord {
   const id = sanitizeId(`agent_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);

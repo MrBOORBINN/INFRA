@@ -167,6 +167,13 @@ export default async (req: Request): Promise<Response> => {
           safeEnqueue(`data: ${JSON.stringify(obj)}\n\n`);
         };
 
+        // Flush SSE stream immediately so Netlify edge sees instant TTFB and never aborts waiting for first byte
+        safeEnqueue(': connected\n\n');
+        send({ type: 'status', status: { icon: 'brain', text: 'Connecting to INFRA...' } });
+        const keepAliveTimer = setInterval(() => {
+          safeEnqueue(': keepalive\n\n');
+        }, 7500);
+
         try {
           await infraCore.executeRequest(
             {
@@ -220,16 +227,9 @@ export default async (req: Request): Promise<Response> => {
               })
             );
             const safeMsg =
-              errCode === 'NO_AI_PROVIDER_CONFIGURED' ||
-              errCode === 'AGE_ELIGIBILITY_BLOCKED' ||
-              errCode === 'CREDITS_EXHAUSTED' ||
-              errCode === 'MODEL_CONFIG_INVALID' ||
-              errCode === 'PROVIDER_AUTH_FAILED' ||
-              errCode === 'MODEL_NOT_FOUND' ||
-              errCode === 'PROVIDER_RATE_LIMITED' ||
-              errCode === 'PROVIDER_TIMEOUT'
-                ? rawErrMsg
-                : INFRA_FRIENDLY_BUSY_MESSAGE;
+              errCode === 'PROVIDER_OVERLOADED'
+                ? INFRA_FRIENDLY_BUSY_MESSAGE
+                : rawErrMsg || INFRA_FRIENDLY_BUSY_MESSAGE;
             send({
               type: 'error',
               code: errCode,
@@ -238,6 +238,7 @@ export default async (req: Request): Promise<Response> => {
             });
           }
         } finally {
+          clearInterval(keepAliveTimer);
           safeEnqueue('data: [DONE]\n\n');
           if (!closed) {
             closed = true;

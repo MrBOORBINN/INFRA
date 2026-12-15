@@ -208,7 +208,20 @@ export async function verifyFirebaseBearerTokenDetailed(authHeader?: string | nu
   return verifyRawFirebaseIdTokenDetailed(token);
 }
 
-export async function verifyFirebaseBearerToken(authHeader?: string | null): Promise<VerifiedFirebaseUser | null> {
-  const result = await verifyFirebaseBearerTokenDetailed(authHeader);
-  return result.user;
+export function verifyFirebaseBearerToken(authHeader?: string | null): Promise<VerifiedFirebaseUser | null> {
+  return verifyFirebaseBearerTokenDetailed(authHeader).then((result) => result.user);
+}
+
+export function seedVerifiedTokenForTests(token: string, user: VerifiedFirebaseUser): void {
+  if (process.env.NODE_ENV === 'production' || process.env.NETLIFY === 'true') {
+    throw new Error('Test token seeding is disabled in production.');
+  }
+  if (!isPlausibleJwt(token)) {
+    throw new Error('Test token must be a plausible 3-segment JWT.');
+  }
+  verifiedTokenCache.set(token.trim(), { expiresAt: Date.now() + 60_000, user });
+}
+
+export function clearVerifiedTokenCacheForTests(): void {
+  verifiedTokenCache.clear();
 }

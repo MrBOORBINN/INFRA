@@ -35,22 +35,14 @@ import InfraLogo from './InfraLogo';
 
 function getModelIcon(id: InfraModelId) {
   switch (id) {
-    case 'atom':
-      return <Brain size={17} className="text-white" />;
-    case 'volt':
-      return <Zap size={17} className="text-[#4285f4]" />;
-    case 'turbo':
+    case 'astra':
+      return <Sparkles size={17} className="text-white" />;
+    case 'fable':
       return <Flame size={17} className="text-amber-400" />;
-    case 'core':
-      return <Cpu size={17} className="text-[#8b5cf6]" />;
-    case 'apex':
-      return <Sparkles size={17} className="text-purple-400" />;
-    case 'code':
+    case 'forge':
       return <Code2 size={17} className="text-emerald-400" />;
-    case 'vision':
-      return <Eye size={17} className="text-pink-400" />;
-    case 'research':
-      return <Globe size={17} className="text-[#22d3ee]" />;
+    case 'voxel':
+      return <Cpu size={17} className="text-[#22d3ee]" />;
   }
 }
 

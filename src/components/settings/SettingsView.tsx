@@ -629,7 +629,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     return [
       { id: 'plugins', title: 'Plugins', desc: 'Enable or disable web search, vision & library tools', icon: Puzzle, iconName: 'plugins', keywords: 'plugins tools web search code sandbox vision library' },
       { id: 'memory', title: 'Memory', desc: 'Persistent preferences, project memory, controls', icon: Brain, iconName: 'memory', keywords: 'memory context recall facts remember delete' },
-      { id: 'personalization', title: 'Personality', desc: 'Default INFRA model, tone, languages, custom instructions', icon: Sliders, iconName: 'personality', keywords: 'personality model atom volt core code vision research style instructions hinglish tone length' },
+      { id: 'personalization', title: 'Personality', desc: 'Default INFRA model, tone, languages, custom instructions', icon: Sliders, iconName: 'personality', keywords: 'personality model astra fable forge voxel blender godot style instructions hinglish tone length' },
       { id: 'email', title: 'Email', desc: 'Connect Gmail inbox & search recent messages', icon: Bell, iconName: 'email', keywords: 'email gmail inbox mail oauth connect read' },
       { id: 'calendar', title: 'Calendar', desc: 'Connect Google Calendar events & schedules', icon: Clock, iconName: 'calendar', keywords: 'calendar google schedule events meetings reminders' },
       { id: 'contacts', title: 'Contacts', desc: 'Coming Soon — contact directory sync', icon: User, iconName: 'contacts', keywords: 'contacts address book people sync coming soon' },
@@ -2456,7 +2456,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <div className="space-y-1.5">
                         <label className="text-[11px] font-bold text-[#A0A0A0] uppercase">Default INFRA Model</label>
                         <select
-                          value={settings.personalization.defaultModel || 'atom'}
+                          value={settings.personalization.defaultModel || 'astra'}
                           onChange={(e) => handleUpdate('personalization', { defaultModel: e.target.value as any }, "Default model updated")}
                           className="w-full px-3 py-2 bg-[#0c0c0e] border border-[#26262a] rounded-xl text-xs text-white focus:outline-none"
                         >

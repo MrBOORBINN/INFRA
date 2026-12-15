@@ -12,7 +12,7 @@ import {
 } from '../executionEngine';
 import { checkOperationPermission } from '../permissionService';
 import { redactSecrets } from '../safetyEngine';
-import { buildValidatedZipArchive, ZipExportMetadata } from '../zipBuilder';
+import { buildValidatedZipArchive, isSecretArchivePath, ZipExportMetadata } from '../zipBuilder';
 import { createPreEditSnapshot } from './gitEngine';
 
 const execFileAsync = promisify(execFile);
@@ -1057,6 +1057,18 @@ export function validateGodotFilesStatic(files: GodotProjectFile[]): {
 }
 
 async function detectGodotBinary(): Promise<string | null> {
+  const configured = process.env.GODOT_BIN?.trim();
+  if (configured) {
+    if (fs.existsSync(configured)) return configured;
+    try {
+      const { stdout } = await execFileAsync('which', [configured], {
+        timeout: 1500,
+        env: buildSanitizedChildEnv(),
+      });
+      const resolved = String(stdout || '').trim();
+      if (resolved) return resolved;
+    } catch {}
+  }
   for (const candidate of ['godot4', 'godot']) {
     try {
       const { stdout } = await execFileAsync('which', [candidate], {
@@ -1213,6 +1225,527 @@ export async function scaffoldGodotProjectToWorkspace(params: {
   };
 }
 
+export interface GodotProjectInspection {
+  ok: boolean;
+  workspaceId: string;
+  hasProjectGodot: boolean;
+  godotVersionTarget: string;
+  configVersion: number | null;
+  projectName: string | null;
+  mainScene: string | null;
+  features: string[];
+  autoloads: Record<string, string>;
+  inputActions: string[];
+  hasAndroidExportPreset: boolean;
+  counts: {
+    totalFiles: number;
+    scripts: number;
+    scenes: number;
+    resources: number;
+    shaders: number;
+    assets: number;
+  };
+  files: {
+    scripts: string[];
+    scenes: string[];
+    resources: string[];
+    shaders: string[];
+    assets: string[];
+    config: string[];
+  };
+  brokenReferences: Array<{ file: string; target: string; line?: number }>;
+  nativeGodotBinaryFound: boolean;
+}
+
+interface IniSection {
+  name: string; // '' for top-level before first [section]
+  lines: string[];
+}
+
+function parseGodotIniBlocks(raw: string): IniSection[] {
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  const sections: IniSection[] = [{ name: '', lines: [] }];
+  for (const line of lines) {
+    const headerMatch = line.match(/^\s*\[([^\]]+)\]\s*$/);
+    if (headerMatch) {
+      sections.push({ name: headerMatch[1].trim(), lines: [] });
+    } else {
+      sections[sections.length - 1].lines.push(line);
+    }
+  }
+  return sections;
+}
+
+function setKeyInIniSection(section: IniSection, key: string, valueLiteral: string): void {
+  const keyPrefix = `${key}=`;
+  const keyRe = new RegExp(`^\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=`);
+  const idx = section.lines.findIndex((l) => keyRe.test(l));
+  if (idx === -1) {
+    section.lines.push(`${keyPrefix}${valueLiteral}`);
+    return;
+  }
+
+  // Handle multi-line block values such as { ... } in [input]
+  let endIdx = idx;
+  const firstVal = section.lines[idx].slice(section.lines[idx].indexOf('=') + 1);
+  let braceDepth = (firstVal.match(/\{/g) || []).length - (firstVal.match(/\}/g) || []).length;
+  while (braceDepth > 0 && endIdx + 1 < section.lines.length) {
+    endIdx += 1;
+    const nextLine = section.lines[endIdx];
+    braceDepth += (nextLine.match(/\{/g) || []).length - (nextLine.match(/\}/g) || []).length;
+  }
+
+  section.lines.splice(idx, endIdx - idx + 1, `${keyPrefix}${valueLiteral}`);
+}
+
+function serializeGodotIniBlocks(sections: IniSection[]): string {
+  const chunks: string[] = [];
+  for (const sec of sections) {
+    const trimmedLines = [...sec.lines];
+    while (trimmedLines.length > 0 && trimmedLines[trimmedLines.length - 1] === '') {
+      trimmedLines.pop();
+    }
+    if (sec.name === '') {
+      if (trimmedLines.length > 0) chunks.push(trimmedLines.join('\n'));
+    } else {
+      chunks.push([`[${sec.name}]`, ...trimmedLines].join('\n'));
+    }
+  }
+  return chunks.join('\n\n') + '\n';
+}
+
+function extractIniKeyMap(sectionLines: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of sectionLines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith(';') || trimmed.startsWith('#')) continue;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const k = line.slice(0, eqIdx).trim();
+    const v = line.slice(eqIdx + 1).trim();
+    if (k && /^[A-Za-z0-9_./:-]+$/.test(k)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function unquoteGodotString(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const m = raw.trim().match(/^"(.*)"$/);
+  return m ? m[1] : raw.trim();
+}
+
+export async function inspectGodotWorkspaceProject(
+  uid: string,
+  workspaceId: string = 'default'
+): Promise<GodotProjectInspection> {
+  const allEntries = listWorkspaceFiles(uid, workspaceId).filter((e) => !e.isDirectory);
+  const exactFileSet = new Set(allEntries.map((e) => e.path));
+
+  const scripts: string[] = [];
+  const scenes: string[] = [];
+  const resources: string[] = [];
+  const shaders: string[] = [];
+  const assets: string[] = [];
+  const config: string[] = [];
+
+  for (const entry of allEntries) {
+    const p = entry.path;
+    if (/\.gd$/i.test(p)) scripts.push(p);
+    else if (/\.tscn$/i.test(p)) scenes.push(p);
+    else if (/\.tres$/i.test(p)) resources.push(p);
+    else if (/\.(gdshader|shader)$/i.test(p)) shaders.push(p);
+    else if (/\.(png|jpe?g|webp|svg|glb|gltf|obj|fbx|blend|ogg|wav|mp3|ttf|otf)$/i.test(p)) assets.push(p);
+    else if (p === 'project.godot' || p === 'export_presets.cfg' || /\.cfg$/i.test(p)) config.push(p);
+  }
+
+  let hasProjectGodot = false;
+  let configVersion: number | null = null;
+  let projectName: string | null = null;
+  let mainScene: string | null = null;
+  let features: string[] = [];
+  const autoloads: Record<string, string> = {};
+  const inputActions: string[] = [];
+
+  if (exactFileSet.has('project.godot')) {
+    hasProjectGodot = true;
+    const full = resolveSafeWorkspacePath(uid, workspaceId, 'project.godot');
+    const raw = fs.readFileSync(full, 'utf-8');
+    const sections = parseGodotIniBlocks(raw);
+    const rootMap = extractIniKeyMap(sections.find((s) => s.name === '')?.lines || []);
+    if (rootMap.config_version) {
+      const parsedVer = Number(rootMap.config_version);
+      if (Number.isFinite(parsedVer)) configVersion = parsedVer;
+    }
+
+    const appMap = extractIniKeyMap(sections.find((s) => s.name === 'application')?.lines || []);
+    projectName = unquoteGodotString(appMap['config/name']);
+    mainScene = unquoteGodotString(appMap['run/main_scene']);
+    if (appMap['config/features']) {
+      features = Array.from(appMap['config/features'].matchAll(/"([^"]+)"/g)).map((m) => m[1]);
+    }
+
+    const autoMap = extractIniKeyMap(sections.find((s) => s.name === 'autoload')?.lines || []);
+    for (const [k, v] of Object.entries(autoMap)) {
+      const clean = unquoteGodotString(v);
+      if (clean) autoloads[k] = clean;
+    }
+
+    const inputSec = sections.find((s) => s.name === 'input');
+    if (inputSec) {
+      const inputMap = extractIniKeyMap(inputSec.lines);
+      inputActions.push(...Object.keys(inputMap));
+    }
+  }
+
+  let hasAndroidExportPreset = false;
+  if (exactFileSet.has('export_presets.cfg')) {
+    try {
+      const fullCfg = resolveSafeWorkspacePath(uid, workspaceId, 'export_presets.cfg');
+      const cfgRaw = fs.readFileSync(fullCfg, 'utf-8');
+      hasAndroidExportPreset = /platform\s*=\s*"Android"/i.test(cfgRaw);
+    } catch {}
+  }
+
+  const brokenReferences: Array<{ file: string; target: string; line?: number }> = [];
+  for (const relPath of [...scenes, ...resources, ...scripts]) {
+    try {
+      const full = resolveSafeWorkspacePath(uid, workspaceId, relPath);
+      const content = fs.readFileSync(full, 'utf-8');
+      const lines = content.split(/\r?\n/);
+      lines.forEach((lineText, idx) => {
+        for (const m of lineText.matchAll(/res:\/\/([^"'\s\)]+)/g)) {
+          const target = m[1];
+          if (!exactFileSet.has(target)) {
+            brokenReferences.push({ file: relPath, target, line: idx + 1 });
+          }
+        }
+      });
+    } catch {}
+  }
+
+  const nativeGodotBinaryFound = Boolean(await detectGodotBinary());
+
+  return {
+    ok: hasProjectGodot && brokenReferences.length === 0,
+    workspaceId,
+    hasProjectGodot,
+    godotVersionTarget: features[0] || '4.3',
+    configVersion,
+    projectName,
+    mainScene,
+    features,
+    autoloads,
+    inputActions,
+    hasAndroidExportPreset,
+    counts: {
+      totalFiles: allEntries.length,
+      scripts: scripts.length,
+      scenes: scenes.length,
+      resources: resources.length,
+      shaders: shaders.length,
+      assets: assets.length,
+    },
+    files: { scripts, scenes, resources, shaders, assets, config },
+    brokenReferences,
+    nativeGodotBinaryFound,
+  };
+}
+
+function buildGodotKeyInputLiteral(keycode: string, physicalKeycode?: number): string {
+  const cleanKey = keycode.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '') || 'SPACE';
+  const code = physicalKeycode ?? (cleanKey.length === 1 ? cleanKey.charCodeAt(0) : 32);
+  return `{
+"deadzone": 0.5,
+"events": [Object(InputEventKey,"resource_local_to_scene":false,"resource_name":"","device":-1,"window_id":0,"alt_pressed":false,"shift_pressed":false,"ctrl_pressed":false,"meta_pressed":false,"pressed":false,"keycode":0,"physical_keycode":${code},"key_label":0,"unicode":0,"location":0,"echo":false,"script":null)
+]
+}`;
+}
+
+export async function updateGodotProjectConfig(params: {
+  uid: string;
+  workspaceId?: string;
+  projectName?: string;
+  mainScene?: string;
+  settings?: Record<string, Record<string, string | number | boolean>>;
+  autoloads?: Record<string, string>;
+  inputActions?: Array<{ name: string; keycode?: string; physicalKeycode?: number }>;
+  androidExport?: {
+    packageName?: string;
+    appName?: string;
+    minSdk?: number;
+    targetSdk?: number;
+  };
+  approved?: boolean;
+}): Promise<{
+  ok: boolean;
+  workspaceId: string;
+  snapshotId?: string;
+  updatedFiles: string[];
+  inspection: GodotProjectInspection;
+  validation: GodotValidationReport;
+}> {
+  const workspaceId = params.workspaceId || 'default';
+  const perm = checkOperationPermission(params.uid, 'file_modification', {
+    workspaceId,
+    relativePath: 'project.godot',
+    approved: params.approved,
+  });
+  if (!perm.allowed) {
+    throw new Error(perm.reason || 'File modification permission denied for project.godot.');
+  }
+
+  let snapshotId: string | undefined;
+  try {
+    const snap = await createPreEditSnapshot({
+      uid: params.uid,
+      workspaceId,
+      reason: 'Before Godot 4 config update',
+    });
+    snapshotId = snap.id;
+  } catch {}
+
+  let existingRaw = `; Godot 4 Project Configuration\nconfig_version=5\n\n[application]\nconfig/name="INFRA Godot Game"\nconfig/features=PackedStringArray("4.3", "Forward Plus")\n`;
+  try {
+    const full = resolveSafeWorkspacePath(params.uid, workspaceId, 'project.godot');
+    if (fs.existsSync(full)) {
+      existingRaw = fs.readFileSync(full, 'utf-8');
+    }
+  } catch {}
+
+  const sections = parseGodotIniBlocks(existingRaw);
+  const ensureSection = (secName: string): IniSection => {
+    let sec = sections.find((s) => s.name === secName);
+    if (!sec) {
+      sec = { name: secName, lines: [] };
+      sections.push(sec);
+    }
+    return sec;
+  };
+
+  if (params.projectName) {
+    const appSec = ensureSection('application');
+    setKeyInIniSection(appSec, 'config/name', `"${sanitizeProjectTitle(params.projectName)}"`);
+  }
+  if (params.mainScene) {
+    const normScene = params.mainScene.startsWith('res://') ? params.mainScene : `res://${params.mainScene.replace(/^\/+/, '')}`;
+    const appSec = ensureSection('application');
+    setKeyInIniSection(appSec, 'run/main_scene', `"${normScene}"`);
+  }
+
+  if (params.autoloads) {
+    const autoSec = ensureSection('autoload');
+    for (const [alias, rawPath] of Object.entries(params.autoloads)) {
+      const cleanAlias = alias.trim();
+      if (!cleanAlias) continue;
+      let normalized = rawPath.trim();
+      if (!normalized.startsWith('*res://')) {
+        normalized = normalized.startsWith('res://') ? `*${normalized}` : `*res://${normalized.replace(/^\/+/, '')}`;
+      }
+      setKeyInIniSection(autoSec, cleanAlias, `"${normalized}"`);
+    }
+  }
+
+  if (params.inputActions && params.inputActions.length > 0) {
+    const inputSec = ensureSection('input');
+    for (const action of params.inputActions) {
+      const cleanName = (action.name || '').trim();
+      if (!cleanName) continue;
+      setKeyInIniSection(inputSec, cleanName, buildGodotKeyInputLiteral(action.keycode || 'SPACE', action.physicalKeycode));
+    }
+  }
+
+  if (params.settings) {
+    for (const [sectionName, kvMap] of Object.entries(params.settings)) {
+      const sec = ensureSection(sectionName.trim());
+      for (const [k, v] of Object.entries(kvMap)) {
+        let literal: string;
+        if (typeof v === 'string') {
+          const t = v.trim();
+          literal =
+            t.startsWith('"') ||
+            t.startsWith('Packed') ||
+            t.startsWith('Vector') ||
+            t.startsWith('Color') ||
+            /^(true|false|-?\d+(\.\d+)?)$/.test(t)
+              ? t
+              : `"${t.replace(/"/g, '')}"`;
+        } else {
+          literal = String(v);
+        }
+        setKeyInIniSection(sec, k.trim(), literal);
+      }
+    }
+  }
+
+  const nextProjectGodot = serializeGodotIniBlocks(sections);
+  saveWorkspaceFile(params.uid, workspaceId, 'project.godot', nextProjectGodot);
+  const updatedFiles = ['project.godot'];
+
+  if (params.androidExport) {
+    const pkg = (params.androidExport.packageName || 'com.infra.godotgame').replace(/[^a-zA-Z0-9._]/g, '');
+    const appName = sanitizeProjectTitle(params.androidExport.appName || params.projectName || 'INFRA Godot Game');
+    const minSdk = params.androidExport.minSdk ?? 24;
+    const targetSdk = params.androidExport.targetSdk ?? 34;
+    const presetRaw = `[preset.0]
+
+name="Android"
+platform="Android"
+runnable=true
+dedicated_server=false
+custom_features=""
+export_filter="all_resources"
+include_filter=""
+exclude_filter=""
+export_path="build/android/game.apk"
+
+[preset.0.options]
+
+package/unique_name="${pkg}"
+package/name="${appName}"
+version/code=1
+version/name="1.0.0"
+gradle_build/use_gradle_build=true
+gradle_build/min_sdk=${minSdk}
+gradle_build/target_sdk=${targetSdk}
+permissions/internet=true
+`;
+    saveWorkspaceFile(params.uid, workspaceId, 'export_presets.cfg', presetRaw);
+    updatedFiles.push('export_presets.cfg');
+  }
+
+  const inspection = await inspectGodotWorkspaceProject(params.uid, workspaceId);
+  const validation = await validateGodotWorkspaceProject(params.uid, workspaceId);
+
+  return {
+    ok: validation.ok,
+    workspaceId,
+    snapshotId,
+    updatedFiles,
+    inspection,
+    validation,
+  };
+}
+
+export async function repairGodotSceneReferences(params: {
+  uid: string;
+  workspaceId?: string;
+  scenePath?: string;
+  dryRun?: boolean;
+  approved?: boolean;
+}): Promise<{
+  ok: boolean;
+  workspaceId: string;
+  dryRun: boolean;
+  snapshotId?: string;
+  repaired: Array<{ file: string; oldTarget: string; newTarget: string }>;
+  unresolved: Array<{ file: string; target: string }>;
+  modifiedFiles: string[];
+  validation: GodotValidationReport;
+}> {
+  const workspaceId = params.workspaceId || 'default';
+  const dryRun = Boolean(params.dryRun);
+
+  if (!dryRun) {
+    const perm = checkOperationPermission(params.uid, 'file_modification', {
+      workspaceId,
+      relativePath: params.scenePath,
+      approved: params.approved,
+    });
+    if (!perm.allowed) {
+      throw new Error(perm.reason || 'File modification permission denied for Godot scene repair.');
+    }
+  }
+
+  const allEntries = listWorkspaceFiles(params.uid, workspaceId).filter((e) => !e.isDirectory);
+  const exactSet = new Set(allEntries.map((e) => e.path));
+  const lowerMap = new Map<string, string>();
+  const basenameMap = new Map<string, string[]>();
+
+  for (const e of allEntries) {
+    lowerMap.set(e.path.toLowerCase(), e.path);
+    const base = path.posix.basename(e.path).toLowerCase();
+    const list = basenameMap.get(base) || [];
+    list.push(e.path);
+    basenameMap.set(base, list);
+  }
+
+  const targetFiles = allEntries
+    .map((e) => e.path)
+    .filter((p) => {
+      if (params.scenePath) return p === params.scenePath.replace(/^res:\/\//, '').replace(/^\/+/, '');
+      return /\.(tscn|tres|gd|godot)$/i.test(p);
+    });
+
+  let snapshotId: string | undefined;
+  if (!dryRun && targetFiles.length > 0) {
+    try {
+      const snap = await createPreEditSnapshot({
+        uid: params.uid,
+        workspaceId,
+        reason: 'Before Godot 4 reference repair',
+      });
+      snapshotId = snap.id;
+    } catch {}
+  }
+
+  const repaired: Array<{ file: string; oldTarget: string; newTarget: string }> = [];
+  const unresolved: Array<{ file: string; target: string }> = [];
+  const modifiedFiles: string[] = [];
+
+  for (const relPath of targetFiles) {
+    const full = resolveSafeWorkspacePath(uidOrPath(params.uid), workspaceId, relPath);
+    const original = fs.readFileSync(full, 'utf-8');
+    let changed = false;
+
+    const updated = original.replace(/res:\/\/([^"'\s\)]+)/g, (fullMatch, resTarget: string) => {
+      if (exactSet.has(resTarget)) return fullMatch;
+
+      let candidate = lowerMap.get(resTarget.toLowerCase());
+      if (!candidate) {
+        const baseMatches = basenameMap.get(path.posix.basename(resTarget).toLowerCase()) || [];
+        if (baseMatches.length === 1) {
+          candidate = baseMatches[0];
+        }
+      }
+
+      if (candidate && candidate !== resTarget) {
+        repaired.push({ file: relPath, oldTarget: resTarget, newTarget: candidate });
+        changed = true;
+        return `res://${candidate}`;
+      }
+
+      unresolved.push({ file: relPath, target: resTarget });
+      return fullMatch;
+    });
+
+    if (changed) {
+      if (!dryRun) {
+        saveWorkspaceFile(params.uid, workspaceId, relPath, updated);
+      }
+      modifiedFiles.push(relPath);
+    }
+  }
+
+  const validation = await validateGodotWorkspaceProject(params.uid, workspaceId);
+
+  return {
+    ok: unresolved.length === 0 && validation.ok,
+    workspaceId,
+    dryRun,
+    snapshotId,
+    repaired,
+    unresolved,
+    modifiedFiles,
+    validation,
+  };
+}
+
+function uidOrPath(uid: string): string {
+  return uid;
+}
+
 export async function exportGodotProjectZip(params: {
   uid: string;
   workspaceId?: string;
@@ -1221,17 +1754,22 @@ export async function exportGodotProjectZip(params: {
 }): Promise<{ metadata: ZipExportMetadata; buffer: Buffer }> {
   const workspaceId = params.workspaceId || 'default';
   const entries = listWorkspaceFiles(params.uid, workspaceId).filter(
-    (f) => !f.isDirectory && f.size < 2 * 1024 * 1024 && !f.path.startsWith('.git/')
+    (f) =>
+      !f.isDirectory &&
+      f.size < 5 * 1024 * 1024 &&
+      !f.path.startsWith('.git/') &&
+      !f.path.startsWith('.godot/') &&
+      !isSecretArchivePath(f.path)
   );
   if (entries.length === 0) {
     throw new Error('Workspace has no files to export as a Godot project archive.');
   }
-  const files: Array<{ path: string; content: string }> = [];
-  for (const entry of entries.slice(0, 100)) {
+  const files: Array<{ path: string; content: Buffer }> = [];
+  for (const entry of entries.slice(0, 400)) {
     const full = resolveSafeWorkspacePath(params.uid, workspaceId, entry.path);
     files.push({
       path: entry.path,
-      content: fs.readFileSync(full, 'utf-8'),
+      content: fs.readFileSync(full),
     });
   }
   return buildValidatedZipArchive({

@@ -4,6 +4,7 @@ import {
   getInfraModelProfile,
   getProviderDisplayName,
   InfraModelMode,
+  normalizeModelMode,
   normalizeProviderPreference,
   parseBoundedIntEnv,
   ProviderId,
@@ -90,7 +91,7 @@ export interface InfraExecutionParams {
   isTeen: boolean;
   isOwner?: boolean;
   availableCredits?: number;
-  modelMode: InfraModelMode;
+  modelMode: InfraModelMode | string;
   thinkHarder?: boolean;
   providerPreference?: ProviderPreference | string;
   allowFallback?: boolean;
@@ -1309,7 +1310,9 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
     );
   }
 
-  const profile = getInfraModelProfile(modelMode);
+  const rawRequestedMode = String(modelMode || '').trim().toLowerCase();
+  const normalizedMode = normalizeModelMode(modelMode);
+  const profile = getInfraModelProfile(normalizedMode);
   const startMs = Date.now();
   const hasImages = attachments.some((a) => a?.type === 'image');
   const hasPdfs = pdfParts.length > 0;
@@ -1337,7 +1340,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
       new Error(
         missingModelOnly
           ? 'Configured provider has no model environment variable set.'
-          : INFRA_FRIENDLY_BUSY_MESSAGE
+          : 'No eligible AI provider is currently available for this request. Check AI Connections or provider keys.'
       ),
       {
         code: missingModelOnly ? 'MODEL_CONFIG_INVALID' : 'NO_AI_PROVIDER_CONFIGURED',
@@ -1356,7 +1359,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
     serverlessMode ? 1 : 2
   );
   const overallDeadlineMs = serverlessMode
-    ? parseBoundedIntEnv(process.env.INFRA_SERVERLESS_DEADLINE_MS, 22_000, 8_000, 26_000)
+    ? parseBoundedIntEnv(process.env.INFRA_SERVERLESS_DEADLINE_MS, 9_200, 6_000, 26_000)
     : 240_000;
   const overallDeadlineAt = startMs + overallDeadlineMs;
 
@@ -1467,7 +1470,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
           }
           const resolvedThinking = params.thinkHarder
             ? ThinkingLevel.HIGH
-            : candidate.tier === 'volt' && (modelMode === 'volt' || modelMode === 'turbo')
+            : candidate.tier === 'volt' && (rawRequestedMode === 'volt' || rawRequestedMode === 'turbo' || normalizedMode === 'fable')
             ? ThinkingLevel.MINIMAL
             : profile.geminiThinking;
           const gemOut = await runGeminiTurn({
@@ -1481,8 +1484,8 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
             attachments,
             pdfParts,
             functionDecls: geminiDecls,
-              useGoogleSearchGrounding:
-              (modelMode === 'research' || composerMode === 'browsing' || composerMode === 'deep_research') &&
+            useGoogleSearchGrounding:
+              (rawRequestedMode === 'research' || composerMode === 'browsing' || composerMode === 'deep_research') &&
               pluginPermissions.webGrounding !== false &&
               candidate.capabilities.includes('search_grounding'),
             timeoutMs: candidateTimeoutMs,
@@ -1575,7 +1578,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
           reply: finalReply,
           provider: candidate.provider,
           model: candidate.modelId,
-          modelTier: modelMode,
+          modelTier: normalizedMode,
           complexity: routing.complexity,
           thinkingLevel: candidate.provider === 'gemini' ? String(profile.geminiThinking) : undefined,
           fallbackUsed,
@@ -1671,6 +1674,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
     })
   );
 
+  const rawInternalReason = redactSecrets(terminalFailure?.message || 'All configured models unavailable.');
   const publicDiagnosticMessage = (() => {
     switch (terminalCode) {
       case 'PROVIDER_AUTH_FAILED':
@@ -1682,6 +1686,15 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
         return 'Upstream AI rate limit or billing quota was exceeded. Please check provider quota or retry shortly.';
       case 'PROVIDER_TIMEOUT':
         return 'Upstream AI service timed out before responding. Please try again.';
+      case 'EMPTY_RESPONSE':
+        return 'Upstream AI service returned an empty response. Please retry your message.';
+      case 'PROVIDER_UNAVAILABLE': {
+        if (/enotfound|econnrefused|econnreset|etimedout|fetch failed|network|socket|certificate|tls/i.test(rawInternalReason)) {
+          return 'Unable to connect to upstream AI provider due to a network or TLS failure. Please check deployment connectivity and retry.';
+        }
+        return INFRA_FRIENDLY_BUSY_MESSAGE;
+      }
+      case 'PROVIDER_OVERLOADED':
       default:
         return INFRA_FRIENDLY_BUSY_MESSAGE;
     }
@@ -1689,7 +1702,7 @@ export async function executeInfraModel(params: InfraExecutionParams): Promise<I
 
   throw Object.assign(new Error(publicDiagnosticMessage), {
     code: terminalCode,
-    internalReason: redactSecrets(terminalFailure?.message || 'All configured models unavailable.'),
+    internalReason: rawInternalReason,
     canRetry: terminalCode !== 'PROVIDER_AUTH_FAILED',
     requestId,
     attemptedProviders,

@@ -37,12 +37,12 @@ export interface ResolvedInfraBot {
 export const INFRA_BOTS: InfraBotDefinition[] = [
   {
     id: 'infra-assistant',
-    name: 'INFRA Assistant',
-    shortName: 'Assistant',
-    tagline: 'Balanced AI Partner',
-    description: 'All-around intelligence for everyday conversation, writing, explanations and fast productivity.',
+    name: 'ASTRA Assistant',
+    shortName: 'ASTRA',
+    tagline: 'General Intelligence & Research',
+    description: 'All-around intelligence for everyday conversation, live research, explanations and fast productivity.',
     category: 'general',
-    defaultModel: 'atom',
+    defaultModel: 'astra',
     accentHex: '#FFFFFF',
     icon: 'sparkles',
     starterPrompts: [
@@ -51,16 +51,128 @@ export const INFRA_BOTS: InfraBotDefinition[] = [
       'Compare pros and cons before making a decision',
     ],
     systemDirective:
-      'Operate as INFRA Assistant: balanced, adaptable, well-structured, and direct. Match depth cleanly to the task without fluff.',
+      'Operate as INFRA ASTRA: balanced, adaptable, well-structured, and direct. Match depth cleanly to the task without fluff.',
+  },
+  {
+    id: 'fable-studio',
+    name: 'FABLE Studio',
+    shortName: 'FABLE',
+    tagline: 'Creative Writing, Copy & Design',
+    description: 'Storytelling, polished executive emails, documentation, announcements, pitch copy and design ideation.',
+    category: 'creative',
+    defaultModel: 'fable',
+    accentHex: '#F59E0B',
+    icon: 'pen',
+    starterPrompts: [
+      'Turn these rough notes into an executive summary',
+      'Write a clear product launch announcement',
+      'Outline a sci-fi short story with vivid characters',
+    ],
+    systemDirective:
+      'Act as INFRA FABLE, an expert writer, creative director, and communications strategist. Deliver natural, vivid prose tailored cleanly to the intended audience.',
+  },
+  {
+    id: 'turbo-coder',
+    name: 'FORGE Architect',
+    shortName: 'FORGE',
+    tagline: 'Codex + Claude Software Engineer',
+    description: 'Multi-file TypeScript, React, Python, SQL, repository debugging, refactoring, automated tests and ZIP builds.',
+    category: 'coding',
+    defaultModel: 'forge',
+    thinkHarder: true,
+    accentHex: '#10B981',
+    icon: 'code',
+    starterPrompts: [
+      'Debug a race condition in async React state',
+      'Design a clean REST + SSE API route with validation',
+      'Refactor this module for strict TypeScript safety',
+    ],
+    systemDirective:
+      'Act as INFRA FORGE (formerly Code Architect), a principal full-stack engineer. Provide clean, strongly typed, multi-file production code with edge-case handling, exact root-cause diagnosis, and zero placeholders.',
+  },
+  {
+    id: 'game-studio',
+    name: 'VOXEL 3D & Godot',
+    shortName: 'VOXEL',
+    tagline: 'Blender 3D & Godot 4.x Engine',
+    description: 'Blender bpy 3D modelling, PBR materials, GLB/GLTF asset export, and full Godot 4.x GDScript/.tscn engineering.',
+    category: 'coding',
+    defaultModel: 'voxel',
+    thinkHarder: true,
+    accentHex: '#22D3EE',
+    icon: 'gamepad',
+    starterPrompts: [
+      'Generate a low-poly stylized tree prop in Blender and export GLB',
+      'Build a Godot 4.3 2D platformer with coyote time and SignalBus',
+      'Inspect and repair broken scene paths in project.godot and .tscn',
+    ],
+    systemDirective:
+      'Act as INFRA VOXEL, a 3D technical director and Godot 4.x game engineer. Use Blender Python (bpy) workflows and Godot 4.3+ GDScript 4 typed APIs strictly.',
+  },
+  {
+    id: 'core-reasoner',
+    name: 'ASTRA Reasoner',
+    shortName: 'Reasoner',
+    tagline: 'Deep Math & Logic',
+    description: 'Multi-step derivations, algorithmic trade-offs, STEM problem solving and rigorous verification.',
+    category: 'reasoning',
+    defaultModel: 'astra',
+    thinkHarder: true,
+    accentHex: '#8B5CF6',
+    icon: 'cpu',
+    starterPrompts: [
+      'Solve step by step and verify every equation',
+      'Analyze system architecture bottlenecks & latency',
+      'Prove why this greedy algorithm works or fails',
+    ],
+    systemDirective:
+      'Break multi-part math, logic, and systems problems into verified steps, state key assumptions clearly, and double-check final results before concluding.',
+  },
+  {
+    id: 'research-analyst',
+    name: 'ASTRA Researcher',
+    shortName: 'Research',
+    tagline: 'Live Search & Fact Synthesis',
+    description: 'Real-time web research, source comparison, verified facts and structured briefings with citations.',
+    category: 'research',
+    defaultModel: 'astra',
+    webSearchRecommended: true,
+    accentHex: '#38BDF8',
+    icon: 'globe',
+    starterPrompts: [
+      'Compare latest benchmarks and key changes with sources',
+      'Summarize recent developments on this topic accurately',
+      'Verify facts and list credible primary references',
+    ],
+    systemDirective:
+      'Ground answers in verified live sources whenever available, separate confirmed facts from uncertainty, include clear takeaways, and never fabricate links.',
+  },
+  {
+    id: 'vision-inspector',
+    name: 'ASTRA Vision',
+    shortName: 'Vision',
+    tagline: 'Screenshots, OCR & UI Audit',
+    description: 'Inspect images, camera photos, code screenshots, charts, receipts and multi-page PDF documents.',
+    category: 'vision',
+    defaultModel: 'astra',
+    accentHex: '#EC4899',
+    icon: 'eye',
+    starterPrompts: [
+      'Extract all visible text accurately from this image',
+      'Audit this UI screenshot for layout or contrast issues',
+      'Summarize the numbers and trend in this chart',
+    ],
+    systemDirective:
+      'Describe only what is genuinely visible in attached images or PDFs, perform exact OCR transcription when text appears, and highlight concrete visual details.',
   },
   {
     id: 'volt-speed',
-    name: 'Volt Speed',
-    shortName: 'Volt Bot',
-    tagline: 'Sub-Second Instant Answers',
-    description: 'Ultra-low-latency bot tuned for crisp, immediate answers, quick definitions and fast lookups.',
+    name: 'ASTRA Quick',
+    shortName: 'Quick',
+    tagline: 'Crisp Instant Answers',
+    description: 'Low-latency preset tuned for immediate concise answers, quick definitions and fast lookups.',
     category: 'speed',
-    defaultModel: 'volt',
+    defaultModel: 'astra',
     accentHex: '#4285F4',
     icon: 'zap',
     starterPrompts: [
@@ -71,122 +183,20 @@ export const INFRA_BOTS: InfraBotDefinition[] = [
     systemDirective:
       'Prioritize instant clarity and speed. Give direct, accurate answers right away in compact, high-signal formatting.',
   },
-  {
-    id: 'turbo-coder',
-    name: 'Code Architect',
-    shortName: 'Coder',
-    tagline: 'Full-Stack & Systems Engineer',
-    description: 'Production TypeScript, React, Python, SQL, API debugging, architecture reviews and security hardening.',
-    category: 'coding',
-    defaultModel: 'code',
-    accentHex: '#10B981',
-    icon: 'code',
-    starterPrompts: [
-      'Debug a race condition in async React state',
-      'Design a clean REST + SSE API route with validation',
-      'Refactor this function for strict TypeScript safety',
-    ],
-    systemDirective:
-      'Act as Code Architect, a principal full-stack engineer. Provide clean, strongly typed, production-ready code with edge-case handling, exact root-cause diagnosis, and zero placeholders.',
-  },
-  {
-    id: 'core-reasoner',
-    name: 'Core Reasoner',
-    shortName: 'Reasoner',
-    tagline: 'Deep Math & Logic',
-    description: 'Multi-step derivations, algorithmic trade-offs, STEM problem solving and rigorous verification.',
-    category: 'reasoning',
-    defaultModel: 'core',
-    thinkHarder: true,
-    accentHex: '#8B5CF6',
-    icon: 'cpu',
-    starterPrompts: [
-      'Solve step by step and verify every equation',
-      'Analyze system architecture bottlenecks & latency',
-      'Prove why this greedy algorithm works or fails',
-    ],
-    systemDirective:
-      'Act as Core Reasoner. Break multi-part math, logic, and systems problems into verified steps, state key assumptions clearly, and double-check final results before concluding.',
-  },
-  {
-    id: 'research-analyst',
-    name: 'Web Researcher',
-    shortName: 'Research',
-    tagline: 'Live Search & Fact Synthesis',
-    description: 'Real-time web research, source comparison, verified facts and structured briefings with citations.',
-    category: 'research',
-    defaultModel: 'research',
-    webSearchRecommended: true,
-    accentHex: '#22D3EE',
-    icon: 'globe',
-    starterPrompts: [
-      'Compare latest benchmarks and key changes with sources',
-      'Summarize recent developments on this topic accurately',
-      'Verify facts and list credible primary references',
-    ],
-    systemDirective:
-      'Act as Web Researcher. Ground answers in verified live sources whenever available, separate confirmed facts from uncertainty, include clear takeaways, and never fabricate links.',
-  },
-  {
-    id: 'vision-inspector',
-    name: 'Vision Inspector',
-    shortName: 'Vision',
-    tagline: 'Screenshots, OCR & UI Audit',
-    description: 'Inspect images, camera photos, code screenshots, charts, receipts and multi-page PDF documents.',
-    category: 'vision',
-    defaultModel: 'vision',
-    accentHex: '#EC4899',
-    icon: 'eye',
-    starterPrompts: [
-      'Extract all visible text accurately from this image',
-      'Audit this UI screenshot for layout or contrast issues',
-      'Summarize the numbers and trend in this chart',
-    ],
-    systemDirective:
-      'Act as Vision Inspector. Describe only what is genuinely visible in attached images or PDFs, perform exact OCR transcription when text appears, and highlight concrete visual details.',
-  },
-  {
-    id: 'writing-studio',
-    name: 'Writing Studio',
-    shortName: 'Writer',
-    tagline: 'Sharp Copy, Docs & Emails',
-    description: 'Polished executive emails, documentation, announcements, pitch copy and respectful multilingual drafting.',
-    category: 'creative',
-    defaultModel: 'turbo',
-    accentHex: '#F59E0B',
-    icon: 'pen',
-    starterPrompts: [
-      'Turn these rough notes into an executive summary',
-      'Write a clear product launch announcement',
-      'Polish tone to be warm, confident, and concise',
-    ],
-    systemDirective:
-      'Act as Writing Studio, an expert editor and communications strategist. Write clear, natural, jargon-free prose tailored cleanly to the intended audience.',
-  },
-  {
-    id: 'game-studio',
-    name: 'Game & 3D Studio',
-    shortName: 'Game Dev',
-    tagline: 'Playable HTML5 & Three.js',
-    description: 'Build interactive HTML5 Canvas and Three.js mini-games with crisp controls, HUD and live preview.',
-    category: 'coding',
-    defaultModel: 'code',
-    accentHex: '#34D399',
-    icon: 'gamepad',
-    starterPrompts: [
-      'Build a fast neon arcade HTML5 Canvas game with score',
-      'Create a Three.js 3D orbiting space dodge mini-game',
-      'Add smooth keyboard + touch controls and pause state',
-    ],
-    systemDirective:
-      'Act as Game & 3D Studio. Build complete, self-contained, immediately runnable HTML/JS/Canvas or Three.js experiences with clean animation loops, responsive controls, HUD, and restart logic.',
-  },
 ];
+
+const BOT_ID_ALIASES: Record<string, string> = {
+  'infra-astra': 'infra-assistant',
+  'forge-architect': 'turbo-coder',
+  'voxel-studio': 'game-studio',
+  'writing-studio': 'fable-studio',
+};
 
 export function getInfraBotById(botId?: string | null): InfraBotDefinition | undefined {
   const clean = (botId || '').trim().toLowerCase();
   if (!clean) return undefined;
-  return INFRA_BOTS.find((b) => b.id === clean);
+  const resolvedId = BOT_ID_ALIASES[clean] || clean;
+  return INFRA_BOTS.find((b) => b.id === resolvedId);
 }
 
 export function sanitizeCustomBotPayload(raw?: CustomBotPayload | null): ResolvedInfraBot | null {
@@ -205,7 +215,7 @@ export function sanitizeCustomBotPayload(raw?: CustomBotPayload | null): Resolve
   return {
     id: safeId,
     name: safeName,
-    defaultModel: normalizeModelMode(raw.defaultModel || 'atom'),
+    defaultModel: normalizeModelMode(raw.defaultModel || 'astra'),
     thinkHarder: Boolean(raw.thinkHarder),
     systemDirective: safeDirective,
     isCustom: true,

@@ -255,6 +255,7 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
   const effectivePrompt = atParsed.strippedMessage;
 
   const activeBot = resolveActiveInfraBot({ botId: req.botId, customBot: req.customBot });
+  const rawModelRequested = (req.modelType || activeBot?.defaultModel || '').trim().toLowerCase();
   const modelMode: InfraModelMode = normalizeModelMode(req.modelType || activeBot?.defaultModel);
   const resolvedCommandMode =
     atParsed.detectedMode && atParsed.detectedMode !== 'standard'
@@ -263,15 +264,17 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
   const thinkHarder =
     Boolean(req.thinkHarder) ||
     Boolean(activeBot?.thinkHarder) ||
-    modelMode === 'core' ||
-    modelMode === 'apex' ||
+    modelMode === 'forge' ||
+    modelMode === 'voxel' ||
+    rawModelRequested === 'core' ||
+    rawModelRequested === 'apex' ||
     resolvedCommandMode === 'reasoning';
   const effectiveComposerMode: ComposerMode =
     resolvedCommandMode && resolvedCommandMode !== 'standard'
       ? resolvedCommandMode
-      : modelMode === 'research' && webSearchEnabled
+      : rawModelRequested === 'research' && webSearchEnabled
       ? 'deep_research'
-      : modelMode === 'code'
+      : modelMode === 'forge' || modelMode === 'voxel' || rawModelRequested === 'code'
       ? 'building_workflow'
       : thinkHarder
       ? 'reasoning'
@@ -720,7 +723,7 @@ export async function runInfraChatPipeline(req: InfraPipelineRequest): Promise<I
       isTeen,
       isOwner: isVerifiedOwner,
       availableCredits: reserveRes.summary.creditsRemaining + reserveRes.reservation.reservedCredits,
-      modelMode,
+      modelMode: rawModelRequested || modelMode,
       thinkHarder,
       providerPreference,
       allowFallback,

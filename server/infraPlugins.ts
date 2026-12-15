@@ -11,9 +11,17 @@ import { lookupInstagram, researchYouTube } from './socialIntegrations';
 import { listLibraryDocuments, searchUserLibrary } from './libraryService';
 import {
   GodotGenre,
+  inspectGodotWorkspaceProject,
+  repairGodotSceneReferences,
   scaffoldGodotProjectToWorkspace,
+  updateGodotProjectConfig,
   validateGodotWorkspaceProject,
 } from './engines/godotEngine';
+import {
+  BlenderTaskMode,
+  executeBlenderTask,
+  inspectBlenderProject,
+} from './engines/blenderEngine';
 import { inspectGitHubRepository } from './engines/gitHubApiEngine';
 
 export type InfraPluginId =
@@ -36,6 +44,11 @@ export type InfraPluginId =
   | 'workspace_search'
   | 'godot_generate_project'
   | 'godot_validate'
+  | 'godot_inspect_project'
+  | 'godot_update_config'
+  | 'godot_repair_scene'
+  | 'blender_execute_task'
+  | 'blender_inspect_project'
   | 'github_inspect_repo';
 
 export interface InfraPluginPermissions {
@@ -269,6 +282,56 @@ export const INFRA_ENGINEERING_TOOL_REGISTRY: InfraPluginDefinition[] = [
     permissionsRequired: ['READ_FILES'],
     settingsKey: 'codeSandbox',
     timeoutMs: 8000,
+  },
+  {
+    id: 'godot_inspect_project',
+    name: 'Godot 4 Project Inspector',
+    version: '1.0.0',
+    description: 'Inspects Godot 4 project.godot, scenes (.tscn), GDScript files, shaders, assets, autoloads, input actions, Android export presets, and broken res:// references.',
+    category: 'devtools',
+    permissionsRequired: ['READ_FILES'],
+    settingsKey: 'codeSandbox',
+    timeoutMs: 6000,
+  },
+  {
+    id: 'godot_update_config',
+    name: 'Godot 4 Config Updater',
+    version: '1.0.0',
+    description: 'Incrementally updates project.godot settings, autoloads, input actions, and Android export_presets.cfg while preserving unrelated config.',
+    category: 'devtools',
+    permissionsRequired: ['WRITE_FILES'],
+    settingsKey: 'codeSandbox',
+    timeoutMs: 6000,
+  },
+  {
+    id: 'godot_repair_scene',
+    name: 'Godot 4 Scene Reference Repairer',
+    version: '1.0.0',
+    description: 'Scans .tscn, .tres, and .gd files to detect and repair broken res:// paths using workspace file matching.',
+    category: 'devtools',
+    permissionsRequired: ['WRITE_FILES'],
+    settingsKey: 'codeSandbox',
+    timeoutMs: 6000,
+  },
+  {
+    id: 'blender_execute_task',
+    name: 'Blender 3D Workspace Worker',
+    version: '1.0.0',
+    description: 'Generates and runs sandboxed bpy Python scripts through a real Blender binary to produce .blend and GLB/GLTF assets.',
+    category: 'devtools',
+    permissionsRequired: ['WRITE_FILES', 'TERMINAL_ACCESS'],
+    settingsKey: 'codeSandbox',
+    timeoutMs: 62000,
+  },
+  {
+    id: 'blender_inspect_project',
+    name: 'Blender & GLTF/GLB Inspector',
+    version: '1.0.0',
+    description: 'Inspects .glb, .gltf, and .blend scene hierarchies, objects, materials, cameras, lights, and animations.',
+    category: 'devtools',
+    permissionsRequired: ['READ_FILES'],
+    settingsKey: 'codeSandbox',
+    timeoutMs: 30000,
   },
   {
     id: 'github_inspect_repo',
@@ -767,6 +830,99 @@ export async function executeInfraPlugin(
             };
           }
 
+          case 'godot_inspect_project': {
+            const workspaceId = typeof rawArgs.workspaceId === 'string' && rawArgs.workspaceId.trim() ? rawArgs.workspaceId.trim() : 'default';
+            const inspection = await inspectGodotWorkspaceProject(ctx.uid, workspaceId);
+            return {
+              ok: inspection.hasProjectGodot,
+              data: inspection,
+              summaryText: inspection.hasProjectGodot
+                ? `Godot "${inspection.projectName || 'Unnamed'}" (${inspection.godotVersionTarget}): ${inspection.counts.scenes} scenes, ${inspection.counts.scripts} scripts, ${inspection.counts.assets} assets, ${inspection.brokenReferences.length} broken res:// refs.`
+                : `No project.godot found in workspace "${workspaceId}" (${inspection.counts.totalFiles} files present).`,
+            };
+          }
+
+          case 'godot_update_config': {
+            const workspaceId = typeof rawArgs.workspaceId === 'string' && rawArgs.workspaceId.trim() ? rawArgs.workspaceId.trim() : 'default';
+            const out = await updateGodotProjectConfig({
+              uid: ctx.uid,
+              workspaceId,
+              projectName: typeof rawArgs.projectName === 'string' ? rawArgs.projectName : undefined,
+              mainScene: typeof rawArgs.mainScene === 'string' ? rawArgs.mainScene : undefined,
+              autoloads: rawArgs.autoloads && typeof rawArgs.autoloads === 'object' ? rawArgs.autoloads : undefined,
+              inputActions: Array.isArray(rawArgs.inputActions) ? rawArgs.inputActions : undefined,
+              settings: rawArgs.settings && typeof rawArgs.settings === 'object' ? rawArgs.settings : undefined,
+              androidExport: rawArgs.androidExport && typeof rawArgs.androidExport === 'object' ? rawArgs.androidExport : undefined,
+              approved: true,
+            });
+            return {
+              ok: out.ok,
+              data: out,
+              summaryText: `Updated Godot config (${out.updatedFiles.join(', ')}) in workspace "${workspaceId}". Validation: ${out.validation.ok ? 'PASSED' : `${out.validation.errors.length} error(s)`}.`,
+            };
+          }
+
+          case 'godot_repair_scene': {
+            const workspaceId = typeof rawArgs.workspaceId === 'string' && rawArgs.workspaceId.trim() ? rawArgs.workspaceId.trim() : 'default';
+            const out = await repairGodotSceneReferences({
+              uid: ctx.uid,
+              workspaceId,
+              scenePath: typeof rawArgs.scenePath === 'string' ? rawArgs.scenePath : undefined,
+              dryRun: Boolean(rawArgs.dryRun),
+              approved: true,
+            });
+            return {
+              ok: out.ok,
+              data: out,
+              summaryText: `Godot scene reference scan: ${out.repaired.length} repaired, ${out.unresolved.length} unresolved across ${out.modifiedFiles.length} file(s).`,
+            };
+          }
+
+          case 'blender_execute_task': {
+            const workspaceId = typeof rawArgs.workspaceId === 'string' && rawArgs.workspaceId.trim() ? rawArgs.workspaceId.trim() : 'default';
+            const out = await executeBlenderTask({
+              uid: ctx.uid,
+              workspaceId,
+              taskPrompt: typeof rawArgs.taskPrompt === 'string' ? rawArgs.taskPrompt : undefined,
+              bpyScript: typeof rawArgs.bpyScript === 'string' ? rawArgs.bpyScript : undefined,
+              mode: (typeof rawArgs.mode === 'string' ? rawArgs.mode : 'asset') as BlenderTaskMode,
+              assetName: typeof rawArgs.assetName === 'string' ? rawArgs.assetName : undefined,
+              optimizeLowPoly: Boolean(rawArgs.optimizeLowPoly),
+              blendOutputPath: typeof rawArgs.blendOutputPath === 'string' ? rawArgs.blendOutputPath : undefined,
+              exportGltfPath: typeof rawArgs.exportGltfPath === 'string' ? rawArgs.exportGltfPath : undefined,
+              approved: true,
+            });
+            return {
+              ok: out.ok,
+              data: out,
+              error: out.error,
+              summaryText: out.ok
+                ? `Blender (${out.blenderVersion || 'runtime'}) executed and produced ${out.generatedFiles.map((g) => g.path).join(', ')}.`
+                : out.error || 'Blender task failed.',
+            };
+          }
+
+          case 'blender_inspect_project': {
+            const workspaceId = typeof rawArgs.workspaceId === 'string' && rawArgs.workspaceId.trim() ? rawArgs.workspaceId.trim() : 'default';
+            const relativePath = typeof rawArgs.relativePath === 'string' ? rawArgs.relativePath.trim() : '';
+            if (!relativePath) {
+              return { ok: false, summaryText: 'blender_inspect_project requires "relativePath".', error: 'INVALID_ARGS' };
+            }
+            const out = await inspectBlenderProject({
+              uid: ctx.uid,
+              workspaceId,
+              relativePath,
+            });
+            return {
+              ok: out.ok,
+              data: out,
+              error: out.error,
+              summaryText: out.ok
+                ? `Inspected ${out.format.toUpperCase()} "${out.filePath}" (${out.bytes} bytes): ${out.scene?.objects?.length || 0} objects, ${out.scene?.materials?.length || 0} materials.`
+                : out.error || 'Blender inspection failed.',
+            };
+          }
+
           case 'github_inspect_repo': {
             const repo = typeof rawArgs.repo === 'string' ? rawArgs.repo.trim() : '';
             if (!repo) return { ok: false, summaryText: 'github_inspect_repo requires "repo" (owner/repo or URL).', error: 'INVALID_ARGS' };
@@ -1015,6 +1171,80 @@ export function getGeminiFunctionDeclarations(perms: InfraPluginPermissions): Fu
           properties: {
             workspaceId: { type: Type.STRING, description: 'Target workspace ID' },
           },
+        },
+      },
+    },
+    {
+      id: 'godot_inspect_project',
+      decl: {
+        name: 'godot_inspect_project',
+        description: 'Inspect a Godot 4 project in the workspace: settings, autoloads, inputs, scenes, scripts, assets, and broken res:// references.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            workspaceId: { type: Type.STRING, description: 'Target workspace ID' },
+          },
+        },
+      },
+    },
+    {
+      id: 'godot_update_config',
+      decl: {
+        name: 'godot_update_config',
+        description: 'Incrementally update project.godot settings, main scene, autoloads, input actions, or Android export presets.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            workspaceId: { type: Type.STRING, description: 'Target workspace ID' },
+            projectName: { type: Type.STRING, description: 'Project display name' },
+            mainScene: { type: Type.STRING, description: 'Main scene res:// path' },
+          },
+        },
+      },
+    },
+    {
+      id: 'godot_repair_scene',
+      decl: {
+        name: 'godot_repair_scene',
+        description: 'Detect and automatically repair broken res:// references across .tscn, .tres, and .gd files in a Godot 4 project.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            workspaceId: { type: Type.STRING, description: 'Target workspace ID' },
+            scenePath: { type: Type.STRING, description: 'Optional single scene path to inspect/repair' },
+          },
+        },
+      },
+    },
+    {
+      id: 'blender_execute_task',
+      decl: {
+        name: 'blender_execute_task',
+        description: 'Create or export 3D Blender assets (.blend and GLB/GLTF for Godot) by executing a sandboxed bpy script on the configured Blender runtime.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            assetName: { type: Type.STRING, description: 'Asset identifier (used for output filenames)' },
+            taskPrompt: { type: Type.STRING, description: '3D modeling/scene goal description' },
+            mode: { type: Type.STRING, description: 'asset, low_poly_prop, environment, archviz, or character_blockout' },
+            workspaceId: { type: Type.STRING, description: 'Target workspace ID' },
+          },
+          required: ['assetName'],
+        },
+      },
+    },
+    {
+      id: 'blender_inspect_project',
+      decl: {
+        name: 'blender_inspect_project',
+        description: 'Inspect a .glb, .gltf, or .blend 3D asset in the workspace (objects, materials, cameras, lights).',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            relativePath: { type: Type.STRING, description: 'Workspace-relative path to .blend, .glb, or .gltf file' },
+            workspaceId: { type: Type.STRING, description: 'Target workspace ID' },
+          },
+          required: ['relativePath'],
         },
       },
     },

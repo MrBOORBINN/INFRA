@@ -346,6 +346,35 @@ export class WorkspaceService {
     return data;
   }
 
+  public async inspectZip(file: File): Promise<{
+    fileCount: number;
+    importableCount: number;
+    totalUncompressedBytes: number;
+    totalCompressedBytes: number;
+    detectedProjectTypes: string[];
+    warnings: string[];
+    files: Array<{ path: string; uncompressedSize: number; compressedSize: number; isBinary: boolean; excludedReason?: string }>;
+  }> {
+    const arrayBuffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(arrayBuffer);
+    let binary = '';
+    for (let i = 0; i < bytes.byteLength; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    const base64Zip = btoa(binary);
+    const res = await authFetch('/api/workspace/zip/inspect', {
+      method: 'POST',
+      json: true,
+      skipIfUnauthenticated: true,
+      body: JSON.stringify({ base64Zip }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || `ZIP inspection failed (${res.status})`);
+    }
+    return data.inspection || data;
+  }
+
   public async importZip(file: File, workspaceId: string = 'default'): Promise<{ importedFiles: string[]; skippedEntries: string[] }> {
     const arrayBuffer = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuffer);
@@ -371,21 +400,21 @@ export class WorkspaceService {
   }
 
   public async exportZip(workspaceId: string = 'default'): Promise<{ blob: Blob; filename: string; fileCount: number }> {
-    const res = await authFetch(`/api/workspace/zip/export?workspaceId=${encodeURIComponent(workspaceId)}`, { skipIfUnauthenticated: true });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.base64) {
-      throw new Error(data?.error || `ZIP export failed (${res.status})`);
+    const res = await authFetch(`/api/workspace/zip/download?workspaceId=${encodeURIComponent(workspaceId)}`, {
+      skipIfUnauthenticated: true,
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData?.error || `ZIP export failed (${res.status})`);
     }
-    const binary = atob(data.base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    const blob = new Blob([bytes], { type: 'application/zip' });
+    const disposition = res.headers.get('content-disposition') || '';
+    const match = disposition.match(/filename="?([^"]+)"?/i);
+    const headerCount = Number(res.headers.get('x-infra-file-count') || 0);
+    const blob = await res.blob();
     return {
       blob,
-      filename: data.fileName || `infra-workspace-${workspaceId}.zip`,
-      fileCount: Number(data.fileCount || 0),
+      filename: match?.[1] || `infra-workspace-${workspaceId}.zip`,
+      fileCount: Number.isFinite(headerCount) ? headerCount : 0,
     };
   }
 

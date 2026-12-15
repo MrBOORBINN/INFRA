@@ -72,7 +72,7 @@ export interface Message {
   };
   provider?: string;
   model?: string;
-  modelTier?: 'atom' | 'volt' | 'turbo' | 'core' | 'code' | 'vision' | 'research' | 'apex' | string;
+  modelTier?: 'astra' | 'fable' | 'forge' | 'voxel' | string;
   botId?: string;
   botName?: string;
   thinkHarder?: boolean;
@@ -209,7 +209,7 @@ export interface UserSettings {
     codeFirst: boolean;
     provider?: 'auto' | 'claude' | 'chatgpt' | 'gemini' | 'codex';
     allowFallback?: boolean;
-    defaultModel?: 'atom' | 'volt' | 'turbo' | 'core' | 'code' | 'vision' | 'research' | 'apex';
+    defaultModel?: 'astra' | 'fable' | 'forge' | 'voxel';
   };
   memory: {
     enabled: boolean;

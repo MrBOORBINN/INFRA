@@ -137,7 +137,7 @@ export const BotsDirectoryModal: React.FC<BotsDirectoryModalProps> = ({
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [name, setName] = useState('');
   const [tagline, setTagline] = useState('');
-  const [defaultModel, setDefaultModel] = useState<InfraModelId>('volt');
+  const [defaultModel, setDefaultModel] = useState<InfraModelId>('astra');
   const [systemDirective, setSystemDirective] = useState('');
   const [thinkHarder, setThinkHarder] = useState(false);
 
@@ -153,7 +153,7 @@ export const BotsDirectoryModal: React.FC<BotsDirectoryModalProps> = ({
     });
     setName('');
     setTagline('');
-    setDefaultModel('volt');
+    setDefaultModel('astra');
     setSystemDirective('');
     setThinkHarder(false);
     setShowCreateForm(false);

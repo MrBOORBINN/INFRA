@@ -8,7 +8,9 @@ import { Attachment, Memory, ProviderId, ProviderPreference } from "../types";
 import { auth } from "../firebase";
 import { getApiUrl } from "../lib/apiBase";
 
-export type InfraModelId =
+export type InfraModelId = 'astra' | 'fable' | 'forge' | 'voxel';
+export type ModelType =
+  | InfraModelId
   | 'atom'
   | 'volt'
   | 'turbo'
@@ -16,8 +18,11 @@ export type InfraModelId =
   | 'code'
   | 'vision'
   | 'research'
-  | 'apex';
-export type ModelType = InfraModelId | 'fast' | 'pro' | 'brain-0.1' | 'brain-turbo';
+  | 'apex'
+  | 'fast'
+  | 'pro'
+  | 'brain-0.1'
+  | 'brain-turbo';
 
 export interface InfraModelMeta {
   id: InfraModelId;
@@ -31,108 +36,60 @@ export interface InfraModelMeta {
 
 export const INFRA_MODEL_CATALOG: InfraModelMeta[] = [
   {
-    id: 'volt',
-    name: 'INFRA VOLT',
-    shortName: 'VOLT',
-    tagline: 'Ultra-Fast Inference',
-    description: 'Sub-second responses, simple questions and instant everyday tasks.',
-    speedLabel: '<1s',
-    accentHex: '#4285F4',
-  },
-  {
-    id: 'turbo',
-    name: 'INFRA TURBO',
-    shortName: 'TURBO',
-    tagline: 'Instant Flash Lite',
-    description: 'Rapid lightweight reasoning, fast drafting and quick summaries.',
-    speedLabel: '<1s',
-    accentHex: '#F59E0B',
-  },
-  {
-    id: 'atom',
-    name: 'INFRA ATOM',
-    shortName: 'ATOM',
-    tagline: 'Balanced Intelligence',
-    description: 'General conversations, explanations, research and everyday assistance.',
-    speedLabel: '~1.2s',
+    id: 'astra',
+    name: 'INFRA ASTRA',
+    shortName: 'ASTRA',
+    tagline: 'General Intelligence & Research',
+    description: 'Adaptive intelligence for reasoning, live research, multimodal analysis and daily tasks.',
+    speedLabel: 'Adaptive',
     accentHex: '#FFFFFF',
   },
   {
-    id: 'code',
-    name: 'INFRA CODE',
-    shortName: 'CODE',
-    tagline: 'Development Intelligence',
-    description: 'Programming, debugging, code generation, repository analysis and dev workflows.',
-    speedLabel: '~1.3s',
+    id: 'fable',
+    name: 'INFRA FABLE',
+    shortName: 'FABLE',
+    tagline: 'Creative Writing & Design',
+    description: 'Storytelling, polished copywriting, brainstorming and creative content design.',
+    speedLabel: 'Creative',
+    accentHex: '#F59E0B',
+  },
+  {
+    id: 'forge',
+    name: 'INFRA FORGE',
+    shortName: 'FORGE',
+    tagline: 'Coding & Software Engineering',
+    description: 'Multi-file programming, repository inspection, debugging, refactoring and builds.',
+    speedLabel: 'Pro Dev',
     accentHex: '#10B981',
   },
   {
-    id: 'vision',
-    name: 'INFRA VISION',
-    shortName: 'VISION',
-    tagline: 'Visual Intelligence',
-    description: 'Image understanding, screenshot analysis, camera photos, OCR and visual documents.',
-    speedLabel: '~1.3s',
-    accentHex: '#EC4899',
-  },
-  {
-    id: 'research',
-    name: 'INFRA RESEARCH',
-    shortName: 'RESEARCH',
-    tagline: 'Research Intelligence',
-    description: 'Live web search, source verification, current facts and multi-source synthesis.',
-    speedLabel: 'Live Web',
+    id: 'voxel',
+    name: 'INFRA VOXEL',
+    shortName: 'VOXEL',
+    tagline: '3D, Blender & Godot 4',
+    description: 'Blender bpy 3D modelling, PBR materials, GLB/GLTF export and Godot 4.x games.',
+    speedLabel: '3D Engine',
     accentHex: '#22D3EE',
-  },
-  {
-    id: 'core',
-    name: 'INFRA CORE',
-    shortName: 'CORE',
-    tagline: 'Advanced Reasoning',
-    description: 'Complex questions, deeper analysis, mathematics and difficult problems.',
-    speedLabel: 'Deep',
-    accentHex: '#8B5CF6',
-  },
-  {
-    id: 'apex',
-    name: 'INFRA APEX',
-    shortName: 'APEX',
-    tagline: 'Flagship Reasoning',
-    description: 'Maximum-depth problem solving with automatic instant backup failover.',
-    speedLabel: 'Pro Deep',
-    accentHex: '#A855F7',
   },
 ];
 
 export function normalizeClientModelType(model?: ModelType | string | null): InfraModelId {
   const val = (model || '').trim().toLowerCase();
-  if (val === 'atom' || val === 'pro' || val === 'brain-0.1') {
-    return 'atom';
+  if (val === 'fable' || val === 'fast' || val === 'turbo' || val === 'brain-turbo' || val === 'flash-lite' || val === 'instant' || val === 'creative' || val === 'writer') {
+    return 'fable';
   }
-  if (val === 'turbo' || val === 'brain-turbo' || val === 'flash-lite' || val === 'instant') {
-    return 'turbo';
+  if (val === 'forge' || val === 'code' || val === 'coding' || val === 'dev' || val === 'developer' || val === 'codex' || val === 'engineering') {
+    return 'forge';
   }
-  if (val === 'apex' || val === 'deep' || val === 'hydrogen' || val === 'ultra') {
-    return 'apex';
+  if (val === 'voxel' || val === 'blender' || val === 'godot' || val === '3d' || val === 'game' || val === 'gamedev' || val === 'spatial') {
+    return 'voxel';
   }
-  if (val === 'core' || val === 'reasoning') {
-    return 'core';
-  }
-  if (val === 'code' || val === 'coding') {
-    return 'code';
-  }
-  if (val === 'vision' || val === 'visual') {
-    return 'vision';
-  }
-  if (val === 'research' || val === 'search') {
-    return 'research';
-  }
-  return 'volt';
+  return 'astra';
 }
 
 export function getInfraModelDisplayLabel(modelTier?: string | null): string {
   const normalized = normalizeClientModelType(modelTier);
-  return INFRA_MODEL_CATALOG.find((m) => m.id === normalized)?.name || 'INFRA ATOM';
+  return INFRA_MODEL_CATALOG.find((m) => m.id === normalized)?.name || 'INFRA ASTRA';
 }
 
 export interface BrainStatus {
@@ -244,7 +201,7 @@ export async function generateChatTitle(prompt: string, idToken?: string): Promi
 export async function* getChatResponseStream(
   message: string,
   history: { role: 'user' | 'assistant'; content: string }[],
-  modelType: ModelType = 'atom',
+  modelType: ModelType = 'astra',
   attachments: Attachment[] = [],
   temperature: number = 0.7,
   enableSearch: boolean = false,
@@ -391,34 +348,32 @@ export async function* getChatResponseStream(
 
     if (!response.ok) {
       const serverErrorText = await response.text();
-      let errorMsg = response.status === 503 || response.status >= 500
-        ? "INFRA is temporarily busy right now. Please try again in a moment."
-        : "Request could not be processed. Please review your input or account limits.";
+      let errorMsg =
+        response.status === 503
+          ? 'INFRA upstream service is temporarily overloaded (HTTP 503). Please retry.'
+          : response.status === 502 || response.status === 504
+          ? `Server gateway timeout or upstream error (HTTP ${response.status}). Please retry.`
+          : response.status >= 500
+          ? `Backend request failed (HTTP ${response.status}). Please check server configuration or try again.`
+          : 'Request could not be processed. Please review your input or account limits.';
       let errCode = `HTTP_${response.status}`;
       let canRetry = response.status >= 500 || response.status === 429;
-      if (response.status === 503) {
-        try {
-          const parsedErr = JSON.parse(serverErrorText);
-          if (parsedErr.code) errCode = parsedErr.code;
-        } catch {}
-      } else {
-        try {
-          const parsedErr = JSON.parse(serverErrorText);
-          if (parsedErr.code) errCode = parsedErr.code;
-          if (typeof parsedErr.canRetry === 'boolean') canRetry = parsedErr.canRetry;
-          const candidate = parsedErr.error || parsedErr.message;
-          if (candidate && typeof candidate === 'string' && candidate.trim()) {
-            errorMsg = candidate.trim();
-          }
-        } catch {
-          // Non-JSON HTML/text response (e.g. proxy 502/504); keep clean fallback
+      try {
+        const parsedErr = JSON.parse(serverErrorText);
+        if (parsedErr.code) errCode = parsedErr.code;
+        if (typeof parsedErr.canRetry === 'boolean') canRetry = parsedErr.canRetry;
+        const candidate = parsedErr.error || parsedErr.message;
+        if (candidate && typeof candidate === 'string' && candidate.trim()) {
+          errorMsg = candidate.trim();
         }
+      } catch {
+        // Non-JSON HTML/text response (e.g. proxy 502/504 gateway timeout)
       }
       yield {
         type: 'error',
         code: errCode,
         message: errorMsg,
-        canRetry
+        canRetry,
       };
       return;
     }

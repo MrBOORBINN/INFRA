@@ -2,16 +2,18 @@ import crypto from 'crypto';
 import {
   InfraModelMode,
   isPlaceholderOrMalformedApiKey,
+  normalizeModelMode,
   normalizeProviderPreference,
   parseBoundedIntEnv,
   ProviderId,
   ProviderPreference,
   resolveModelFromEnv,
+  resolveRequestTimeoutMs,
 } from './infraConfig';
 import { resolveEffectiveProviderAuth } from './aiConnectionsService';
 
 export type { ProviderId } from './infraConfig';
-export type ModelTier = InfraModelMode;
+export type ModelTier = InfraModelMode | string;
 export type ModelHealthStatus = 'healthy' | 'degraded' | 'cooldown' | 'auth_failed';
 export type ModelCapability =
   | 'text'
@@ -134,35 +136,32 @@ const AUTH_FAILURE_COOLDOWN_MS = parseBoundedIntEnv(
   30 * 60_000
 );
 
-function buildDefaultRegistry(uid?: string, requestedTier: InfraModelMode = 'atom'): RegisteredModelConfig[] {
+function buildDefaultRegistry(uid?: string, requestedTier: ModelTier = 'astra'): RegisteredModelConfig[] {
   const geminiAuth = uid ? resolveEffectiveProviderAuth(uid, 'gemini') : null;
   const chatgptAuth = uid ? resolveEffectiveProviderAuth(uid, 'chatgpt') : null;
   const claudeAuth = uid ? resolveEffectiveProviderAuth(uid, 'claude') : null;
   const codexAuth = uid ? resolveEffectiveProviderAuth(uid, 'codex') : null;
 
-  const capableTier: InfraModelMode =
-    requestedTier === 'volt' || requestedTier === 'turbo' ? 'atom' : requestedTier;
+  const normalizedMode = normalizeModelMode(requestedTier);
+  const rawLower = String(requestedTier || '').trim().toLowerCase();
+  const isDeepIdentity = normalizedMode === 'forge' || normalizedMode === 'voxel' || rawLower === 'core' || rawLower === 'apex';
+  const isFableTarget = normalizedMode === 'fable' || rawLower === 'turbo';
 
-  const voltGeminiModel = resolveModelFromEnv('gemini', 'volt') || geminiAuth?.modelId || '';
-  const turboGeminiModel = resolveModelFromEnv('gemini', 'turbo') || '';
-  const atomGeminiModel = resolveModelFromEnv('gemini', capableTier) || geminiAuth?.modelId || '';
-  const fallbackCapableGemini =
-    atomGeminiModel === 'gemini-3.5-flash'
+  const fastGeminiModel = resolveModelFromEnv('gemini', 'volt') || geminiAuth?.modelId || '';
+  const fableGeminiModel = isFableTarget ? resolveModelFromEnv('gemini', 'fable') : '';
+  const capableGeminiModel = resolveModelFromEnv('gemini', normalizedMode) || geminiAuth?.modelId || '';
+  const backupCapableGemini =
+    capableGeminiModel === 'gemini-3.5-flash'
       ? ''
-      : resolveModelFromEnv('gemini', 'atom') || 'gemini-3.5-flash';
-  const claudeModel = claudeAuth?.modelId || resolveModelFromEnv('claude', capableTier);
-  const chatgptVoltModel = resolveModelFromEnv('chatgpt', 'volt') || chatgptAuth?.modelId || '';
-  const chatgptAtomModel = resolveModelFromEnv('chatgpt', capableTier) || chatgptAuth?.modelId || '';
-  const codexModel = codexAuth?.modelId || resolveModelFromEnv('codex', 'code');
+      : resolveModelFromEnv('gemini', 'astra') || 'gemini-3.5-flash';
 
-  const voltTimeout = parseBoundedIntEnv(process.env.INFRA_VOLT_TIMEOUT_MS, 45_000, 8000, 120_000);
-  const atomTimeout = parseBoundedIntEnv(process.env.INFRA_ATOM_TIMEOUT_MS, 60_000, 10_000, 120_000);
-  const deepTimeout =
-    requestedTier === 'core' || requestedTier === 'apex'
-      ? parseBoundedIntEnv(process.env.INFRA_CORE_TIMEOUT_MS, 90_000, 15_000, 150_000)
-      : requestedTier === 'code'
-      ? parseBoundedIntEnv(process.env.INFRA_CODE_TIMEOUT_MS, 75_000, 10_000, 150_000)
-      : atomTimeout;
+  const claudeModel = claudeAuth?.modelId || resolveModelFromEnv('claude', normalizedMode);
+  const chatgptFastModel = resolveModelFromEnv('chatgpt', 'fable') || chatgptAuth?.modelId || '';
+  const chatgptCapableModel = resolveModelFromEnv('chatgpt', normalizedMode) || chatgptAuth?.modelId || '';
+  const codexModel = codexAuth?.modelId || resolveModelFromEnv('codex', 'forge');
+
+  const requestTimeout = resolveRequestTimeoutMs(isDeepIdentity ? 75_000 : 60_000);
+  const fastTimeout = Math.min(requestTimeout, 45_000);
 
   const geminiEnabled = geminiAuth ? geminiAuth.enabled : true;
   const geminiApiKey = geminiAuth?.apiKey || resolveGeminiApiKeySafe();
@@ -170,16 +169,16 @@ function buildDefaultRegistry(uid?: string, requestedTier: InfraModelMode = 'ato
   const base: RegisteredModelConfig[] = [
     {
       provider: 'gemini',
-      modelId: voltGeminiModel,
+      modelId: fastGeminiModel,
       internalRole: 'gemini-volt-ultra-fast',
       tier: 'volt',
       capabilities: ['text', 'streaming', 'tools', 'vision', 'pdf', 'search_grounding'],
       contextWindow: 1_000_000,
-      maxOutputTokens: 4096,
-      timeoutMs: voltTimeout,
+      maxOutputTokens: 8192,
+      timeoutMs: fastTimeout,
       priority: 1,
       fallbackPriority: 1,
-      enabled: Boolean(voltGeminiModel) && geminiEnabled,
+      enabled: Boolean(fastGeminiModel) && geminiEnabled,
       pricing: {
         inputUsdPer1M: 0.10,
         outputUsdPer1M: 0.40,
@@ -192,18 +191,18 @@ function buildDefaultRegistry(uid?: string, requestedTier: InfraModelMode = 'ato
     },
     {
       provider: 'gemini',
-      modelId: atomGeminiModel,
-      internalRole: 'gemini-balanced',
-      tier: 'atom',
-      capabilities: ['text', 'streaming', 'tools', 'vision', 'pdf', 'thinking', 'search_grounding'],
+      modelId: capableGeminiModel,
+      internalRole: isFableTarget ? 'gemini-turbo-lite' : 'gemini-balanced',
+      tier: isFableTarget ? 'volt' : 'atom',
+      capabilities: ['text', 'streaming', 'tools', 'vision', 'pdf', 'thinking', 'search_grounding', 'coding'],
       contextWindow: 1_000_000,
-      maxOutputTokens: requestedTier === 'core' || requestedTier === 'code' || requestedTier === 'apex' ? 16384 : 8192,
-      timeoutMs: deepTimeout,
+      maxOutputTokens: isDeepIdentity ? 16384 : 12288,
+      timeoutMs: requestTimeout,
       priority: 2,
       fallbackPriority: 2,
       enabled:
-        Boolean(atomGeminiModel) &&
-        atomGeminiModel !== voltGeminiModel &&
+        Boolean(capableGeminiModel) &&
+        capableGeminiModel !== fastGeminiModel &&
         geminiEnabled,
       pricing: {
         inputUsdPer1M: 0.25,
@@ -217,19 +216,19 @@ function buildDefaultRegistry(uid?: string, requestedTier: InfraModelMode = 'ato
     },
     {
       provider: 'gemini',
-      modelId: turboGeminiModel,
+      modelId: fableGeminiModel,
       internalRole: 'gemini-turbo-lite',
       tier: 'volt',
       capabilities: ['text', 'streaming', 'tools', 'vision', 'pdf', 'search_grounding'],
       contextWindow: 1_000_000,
       maxOutputTokens: 8192,
-      timeoutMs: voltTimeout,
+      timeoutMs: fastTimeout,
       priority: 3,
       fallbackPriority: 3,
       enabled:
-        Boolean(turboGeminiModel) &&
-        turboGeminiModel !== voltGeminiModel &&
-        turboGeminiModel !== atomGeminiModel &&
+        Boolean(fableGeminiModel) &&
+        fableGeminiModel !== fastGeminiModel &&
+        fableGeminiModel !== capableGeminiModel &&
         geminiEnabled,
       pricing: {
         inputUsdPer1M: 0.10,
@@ -243,20 +242,20 @@ function buildDefaultRegistry(uid?: string, requestedTier: InfraModelMode = 'ato
     },
     {
       provider: 'gemini',
-      modelId: fallbackCapableGemini,
+      modelId: backupCapableGemini,
       internalRole: 'gemini-capable-backup',
       tier: 'atom',
-      capabilities: ['text', 'streaming', 'tools', 'vision', 'pdf', 'thinking', 'search_grounding'],
+      capabilities: ['text', 'streaming', 'tools', 'vision', 'pdf', 'thinking', 'search_grounding', 'coding'],
       contextWindow: 1_000_000,
-      maxOutputTokens: 8192,
-      timeoutMs: atomTimeout,
+      maxOutputTokens: 12288,
+      timeoutMs: requestTimeout,
       priority: 4,
       fallbackPriority: 4,
       enabled:
-        Boolean(fallbackCapableGemini) &&
-        fallbackCapableGemini !== voltGeminiModel &&
-        fallbackCapableGemini !== turboGeminiModel &&
-        fallbackCapableGemini !== atomGeminiModel &&
+        Boolean(backupCapableGemini) &&
+        backupCapableGemini !== fastGeminiModel &&
+        backupCapableGemini !== fableGeminiModel &&
+        backupCapableGemini !== capableGeminiModel &&
         geminiEnabled,
       pricing: {
         inputUsdPer1M: 0.25,
@@ -276,15 +275,15 @@ function buildDefaultRegistry(uid?: string, requestedTier: InfraModelMode = 'ato
       capabilities: ['text', 'streaming', 'tools', 'vision', 'pdf', 'thinking', 'search_grounding'],
       contextWindow: 1_000_000,
       maxOutputTokens: 8192,
-      timeoutMs: atomTimeout,
+      timeoutMs: requestTimeout,
       priority: 5,
       fallbackPriority: 5,
       enabled:
         geminiEnabled &&
-        'gemini-4-hydrogen' !== voltGeminiModel &&
-        'gemini-4-hydrogen' !== turboGeminiModel &&
-        'gemini-4-hydrogen' !== atomGeminiModel &&
-        'gemini-4-hydrogen' !== fallbackCapableGemini,
+        'gemini-4-hydrogen' !== fastGeminiModel &&
+        'gemini-4-hydrogen' !== fableGeminiModel &&
+        'gemini-4-hydrogen' !== capableGeminiModel &&
+        'gemini-4-hydrogen' !== backupCapableGemini,
       pricing: {
         inputUsdPer1M: 0.15,
         outputUsdPer1M: 0.6,
@@ -303,7 +302,7 @@ function buildDefaultRegistry(uid?: string, requestedTier: InfraModelMode = 'ato
       capabilities: ['text', 'streaming', 'tools', 'vision', 'thinking', 'coding'],
       contextWindow: 200_000,
       maxOutputTokens: 8192,
-      timeoutMs: deepTimeout,
+      timeoutMs: requestTimeout,
       priority: 3,
       fallbackPriority: 3,
       enabled: Boolean(claudeModel) && (claudeAuth ? claudeAuth.enabled : true),
@@ -320,16 +319,16 @@ function buildDefaultRegistry(uid?: string, requestedTier: InfraModelMode = 'ato
     },
     {
       provider: 'chatgpt',
-      modelId: chatgptVoltModel,
+      modelId: chatgptFastModel,
       internalRole: 'chatgpt-fast',
       tier: 'volt',
       capabilities: ['text', 'streaming', 'tools', 'vision'],
       contextWindow: 128_000,
       maxOutputTokens: 4096,
-      timeoutMs: voltTimeout,
+      timeoutMs: fastTimeout,
       priority: 4,
       fallbackPriority: 4,
-      enabled: Boolean(chatgptVoltModel) && (chatgptAuth ? chatgptAuth.enabled : true),
+      enabled: Boolean(chatgptFastModel) && (chatgptAuth ? chatgptAuth.enabled : true),
       pricing: {
         inputUsdPer1M: 0.15,
         outputUsdPer1M: 0.60,
@@ -343,18 +342,18 @@ function buildDefaultRegistry(uid?: string, requestedTier: InfraModelMode = 'ato
     },
     {
       provider: 'chatgpt',
-      modelId: chatgptAtomModel,
+      modelId: chatgptCapableModel,
       internalRole: 'chatgpt-capable',
       tier: 'atom',
-      capabilities: ['text', 'streaming', 'tools', 'vision', 'thinking'],
+      capabilities: ['text', 'streaming', 'tools', 'vision', 'thinking', 'coding'],
       contextWindow: 128_000,
       maxOutputTokens: 8192,
-      timeoutMs: deepTimeout,
+      timeoutMs: requestTimeout,
       priority: 5,
       fallbackPriority: 5,
       enabled:
-        Boolean(chatgptAtomModel) &&
-        chatgptAtomModel !== chatgptVoltModel &&
+        Boolean(chatgptCapableModel) &&
+        chatgptCapableModel !== chatgptFastModel &&
         (chatgptAuth ? chatgptAuth.enabled : true),
       pricing: {
         inputUsdPer1M: 2.50,
@@ -375,7 +374,7 @@ function buildDefaultRegistry(uid?: string, requestedTier: InfraModelMode = 'ato
       capabilities: ['text', 'streaming', 'tools', 'coding', 'thinking'],
       contextWindow: 200_000,
       maxOutputTokens: 8192,
-      timeoutMs: deepTimeout,
+      timeoutMs: requestTimeout,
       priority: 6,
       fallbackPriority: 6,
       enabled: Boolean(codexModel) && (codexAuth ? codexAuth.enabled : true),
@@ -606,7 +605,13 @@ export type RequestComplexity = 'low' | 'medium' | 'high';
 
 export function isCodingWorkflowPrompt(prompt: string, composerMode?: string): boolean {
   if (composerMode === 'building_workflow') return true;
-  return /\b(code|debug|fix|bug|error|stack\s*trace|function|class|component|typescript|javascript|python|react|sql|npm|pip|git|refactor|compile|test|workspace|script|terminal|command|api\s*route)\b|```/i.test(
+  return /\b(code|debug|fix|bug|error|stack\s*trace|function|class|component|typescript|javascript|python|react|sql|npm|pip|git|refactor|compile|test|workspace|script|terminal|command|api\s*route|godot|gdscript|blender|bpy|tscn)\b|```/i.test(
+    prompt || ''
+  );
+}
+
+export function isSpatialOr3DPrompt(prompt: string): boolean {
+  return /\b(blender|bpy|\.blend|glb|gltf|3d\s*model|mesh|shader|pbr|rigging|godot|gdscript|\.tscn|\.tres|characterbody|tilemap)\b/i.test(
     prompt || ''
   );
 }
@@ -629,7 +634,7 @@ export function classifyRequestComplexity(params: {
   const text = (params.prompt || '').trim();
   if (text.length > 650 || (params.historyCount || 0) >= 12) return 'high';
   if (
-    /\b(architect|algorithm|optimize|debug|stack trace|refactor|concurrency|race condition|typescript|postgresql|firestore rules|three\.js|webgl|theorem|proof|step-by-step|compare|analyze)\b/i.test(
+    /\b(architect|algorithm|optimize|debug|stack trace|refactor|concurrency|race condition|typescript|postgresql|firestore rules|three\.js|webgl|theorem|proof|step-by-step|compare|analyze|blender|godot)\b/i.test(
       text
     )
   ) {
@@ -662,6 +667,8 @@ export function routeInfraModels(params: {
   availableCredits?: number;
   isOwner?: boolean;
 }): RouteModelSelection {
+  const normalizedMode = normalizeModelMode(params.requestedTier);
+  const rawLower = String(params.requestedTier || '').trim().toLowerCase();
   const registry = buildDefaultRegistry(params.uid, params.requestedTier);
   const complexity = classifyRequestComplexity({
     prompt: params.prompt,
@@ -670,8 +677,11 @@ export function routeInfraModels(params: {
     hasPdfs: params.hasPdfs,
     composerMode: params.composerMode,
   });
+  const isSpatialTask = normalizedMode === 'voxel' || isSpatialOr3DPrompt(params.prompt);
   const isCodingTask =
-    params.requestedTier === 'code' || isCodingWorkflowPrompt(params.prompt, params.composerMode);
+    normalizedMode === 'forge' ||
+    isSpatialTask ||
+    isCodingWorkflowPrompt(params.prompt, params.composerMode);
 
   const pref = normalizeProviderPreference(params.providerPreference);
   const allowFallback = params.allowFallback !== false;
@@ -681,7 +691,7 @@ export function routeInfraModels(params: {
   for (const p of ['claude', 'chatgpt', 'gemini', 'codex'] as ProviderId[]) {
     const auth = params.uid ? resolveEffectiveProviderAuth(params.uid, p) : null;
     const key = auth ? auth.apiKey : resolveProviderApiKeySafe(p);
-    const mod = auth ? auth.modelId : resolveModelFromEnv(p, params.requestedTier);
+    const mod = auth ? auth.modelId : resolveModelFromEnv(p, normalizedMode);
     if (!key) skippedReasons[`${p}:key`] = 'missing_api_key';
     else if (!mod) skippedReasons[`${p}:model`] = 'missing_model_env';
   }
@@ -716,18 +726,11 @@ export function routeInfraModels(params: {
     return true;
   });
 
-  const isExplicitFastTier = params.requestedTier === 'volt' || params.requestedTier === 'turbo';
-  const preferCapableFirst =
-    Boolean(params.thinkHarder) ||
-    params.hasPdfs ||
-    (!isExplicitFastTier &&
-      (params.hasImages ||
-        params.requestedTier === 'core' ||
-        params.requestedTier === 'apex' ||
-        params.requestedTier === 'code' ||
-        params.requestedTier === 'vision' ||
-        params.requestedTier === 'research' ||
-        (!params.fastAnswers && (params.requestedTier === 'atom' || complexity === 'high'))));
+  const isFastPath =
+    rawLower === 'volt' ||
+    rawLower === 'turbo' ||
+    normalizedMode === 'fable' ||
+    (normalizedMode === 'astra' && Boolean(params.fastAnswers) && !params.thinkHarder && !params.hasImages && !params.hasPdfs);
 
   const scored = capable.map((cfg) => {
     const readiness = isModelHealthyAndReady(cfg, now);
@@ -742,24 +745,36 @@ export function routeInfraModels(params: {
       score += 2500;
     }
 
-    if (params.requestedTier === 'volt' && cfg.internalRole === 'gemini-volt-ultra-fast') {
+    if (rawLower === 'volt' && cfg.internalRole === 'gemini-volt-ultra-fast') {
       score += 650;
-    } else if (params.requestedTier === 'turbo' && cfg.internalRole === 'gemini-turbo-lite') {
+    } else if ((rawLower === 'turbo' || normalizedMode === 'fable') && cfg.internalRole === 'gemini-turbo-lite') {
       score += 650;
-    } else if (params.requestedTier === 'volt' && cfg.internalRole === 'gemini-balanced') {
-      score += 260;
-    } else if (!isExplicitFastTier && cfg.internalRole === 'gemini-balanced') {
+    } else if (!isFastPath && !isCodingTask && !isSpatialTask && cfg.internalRole === 'gemini-balanced') {
       score += 450;
+    } else if (isFastPath && cfg.internalRole === 'gemini-volt-ultra-fast') {
+      score += 420;
     }
 
-    if (params.requestedTier === 'research' && cfg.capabilities.includes('search_grounding')) {
+    if ((rawLower === 'research' || params.composerMode === 'browsing' || params.composerMode === 'deep_research') && cfg.capabilities.includes('search_grounding')) {
       score += 1200;
-    } else if (params.requestedTier === 'vision' && cfg.provider === 'gemini') {
+    } else if ((rawLower === 'vision' || params.hasImages || params.hasPdfs) && cfg.provider === 'gemini') {
       score += 1100;
-    } else if ((isCodingTask || params.requestedTier === 'code') && cfg.provider === 'codex') {
-      score += 900;
-    } else if ((isCodingTask || params.requestedTier === 'code') && cfg.provider === 'claude') {
-      score += 700;
+    } else if (normalizedMode === 'voxel' || isSpatialTask) {
+      if (cfg.provider === 'claude') score += 1250;
+      else if (cfg.provider === 'codex') score += 1150;
+      else if (cfg.provider === 'gemini') score += 620;
+      else score += 400;
+    } else if (normalizedMode === 'forge' || isCodingTask) {
+      if (cfg.provider === 'codex') score += 1300;
+      else if (cfg.provider === 'claude') score += 1100;
+      else if (cfg.provider === 'gemini') score += 550;
+      else score += 450;
+    } else if (normalizedMode === 'fable') {
+      if (cfg.provider === 'gemini' && cfg.internalRole === 'gemini-turbo-lite') score += 800;
+      else if (cfg.provider === 'claude') score += 650;
+      else if (cfg.provider === 'chatgpt') score += 550;
+      else if (cfg.provider === 'gemini') score += 520;
+      else score += 300;
     } else {
       score +=
         cfg.provider === 'gemini'
@@ -771,7 +786,7 @@ export function routeInfraModels(params: {
           : 300;
     }
 
-    if (preferCapableFirst) {
+    if (!isFastPath) {
       score += cfg.tier === 'atom' ? 400 : 180;
     } else {
       score += cfg.tier === 'volt' ? 400 : 180;
@@ -811,9 +826,19 @@ export const TOOL_TOKEN_COSTS: Record<string, number> = {
   youtube_research: 2,
   instagram_lookup: 1,
   github_inspect: 2,
+  github_inspect_repo: 2,
   safe_code_runner: 2,
   code_assistant: 1,
   file_reader: 1,
+  workspace_read_file: 1,
+  workspace_search: 1,
+  godot_generate_project: 2,
+  godot_validate: 1,
+  godot_inspect_project: 1,
+  godot_update_config: 1,
+  godot_repair_scene: 1,
+  blender_execute_task: 3,
+  blender_inspect_project: 1,
   weather: 1,
   news_research: 1,
   calculator: 1,

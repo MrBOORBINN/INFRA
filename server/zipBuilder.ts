@@ -7,7 +7,7 @@ import { resolveDataDir, resolveDataFile } from './runtimePaths';
 
 export interface ZipInputFile {
   path: string;
-  content: string;
+  content: string | Buffer;
 }
 
 export interface ZipExportMetadata {
@@ -71,6 +71,30 @@ export function sanitizeZipEntryPath(rawPath: string): string {
   return normalized;
 }
 
+export function isSecretArchivePath(relPath: string): boolean {
+  const clean = relPath.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+  const base = path.posix.basename(clean);
+  if (
+    clean.startsWith('.git/') ||
+    clean === '.git' ||
+    clean.startsWith('node_modules/') ||
+    clean.startsWith('__macosx/')
+  ) {
+    return true;
+  }
+  if (base === '.env' || (base.startsWith('.env.') && base !== '.env.example')) {
+    return true;
+  }
+  if (
+    /\.(?:pem|key|p12|pfx|keystore|jks)$/i.test(base) ||
+    /^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$/i.test(base) ||
+    /(?:service-?account|firebase-?adminsdk|credentials?).*\.json$/i.test(base)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function buildValidatedZipArchive(params: {
   uid: string;
   projectName: string;
@@ -82,8 +106,8 @@ export async function buildValidatedZipArchive(params: {
   if (!Array.isArray(files) || files.length === 0) {
     throw new Error('At least one file is required to build a ZIP archive.');
   }
-  if (files.length > 100) {
-    throw new Error('ZIP export supports up to 100 files per archive.');
+  if (files.length > 400) {
+    throw new Error('ZIP export supports up to 400 files per archive.');
   }
 
   const zip = new JSZip();
@@ -93,32 +117,49 @@ export async function buildValidatedZipArchive(params: {
 
   for (const file of files) {
     const cleanPath = sanitizeZipEntryPath(file.path);
-    const contentStr = typeof file.content === 'string' ? file.content : String(file.content ?? '');
-
-    const safety = evaluateInputSafety(contentStr.slice(0, 8000), {
-      isTeen,
-      uid,
-      source: 'zip'
-    });
-    if (!safety.allowed) {
-      throw new Error(safety.refusalMessage || `Safety check rejected archive entry "${cleanPath}".`);
+    if (isSecretArchivePath(cleanPath)) {
+      continue;
     }
 
-    const byteLen = Buffer.byteLength(contentStr, 'utf-8');
+    const isBuf = Buffer.isBuffer(file.content);
+    const payloadData: string | Buffer = isBuf
+      ? (file.content as Buffer)
+      : typeof file.content === 'string'
+      ? file.content
+      : String(file.content ?? '');
+
+    if (!isBuf) {
+      const safety = evaluateInputSafety((payloadData as string).slice(0, 8000), {
+        isTeen,
+        uid,
+        source: 'zip',
+      });
+      if (!safety.allowed) {
+        throw new Error(safety.refusalMessage || `Safety check rejected archive entry "${cleanPath}".`);
+      }
+    }
+
+    const byteLen = isBuf
+      ? (payloadData as Buffer).byteLength
+      : Buffer.byteLength(payloadData as string, 'utf-8');
     totalBytes += byteLen;
-    if (totalBytes > 25 * 1024 * 1024) {
-      throw new Error('Total archive source size exceeds 25 MB limit.');
+    if (totalBytes > 35 * 1024 * 1024) {
+      throw new Error('Total archive source size exceeds 35 MB limit.');
     }
 
-    zip.file(cleanPath, contentStr);
+    zip.file(cleanPath, payloadData);
     expectedEntries.set(cleanPath, byteLen);
     filesSummary.push({ path: cleanPath, bytes: byteLen });
+  }
+
+  if (filesSummary.length === 0) {
+    throw new Error('No eligible non-secret files remain to package in ZIP archive.');
   }
 
   const buffer = await zip.generateAsync({
     type: 'nodebuffer',
     compression: 'DEFLATE',
-    compressionOptions: { level: 6 }
+    compressionOptions: { level: 6 },
   });
 
   // Immediate round-trip integrity check
@@ -136,11 +177,12 @@ export async function buildValidatedZipArchive(params: {
 
   const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
   const exportId = `zip_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  const safeBaseName = (projectName || 'infra-project')
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48) || 'infra-project';
+  const safeBaseName =
+    (projectName || 'infra-project')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'infra-project';
 
   const fileName = `${safeBaseName}.zip`;
   const zipDiskPath = path.join(EXPORTS_DIR, `${exportId}.zip`);
@@ -155,7 +197,7 @@ export async function buildValidatedZipArchive(params: {
     fileCount: filesSummary.length,
     totalBytes,
     filesSummary,
-    createdAt: new Date().toISOString()
+    createdAt: new Date().toISOString(),
   };
 
   exportIndex.set(exportId, metadata);

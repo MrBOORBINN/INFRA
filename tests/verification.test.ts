@@ -29,26 +29,35 @@ async function runTests() {
     }
   }
 
-  // Scenario 1: INFRA ATOM & INFRA VOLT profiles and legacy model normalization
-  await test("Scenario 1: INFRA ATOM & VOLT model profiles map cleanly and migrate legacy aliases", async () => {
+  // Scenario 1: INFRA 4-Identity (ASTRA, FABLE, FORGE, VOXEL) profiles & legacy alias migration
+  await test("Scenario 1: INFRA 4 identities map cleanly and migrate legacy aliases", async () => {
     const { normalizeModelMode, getInfraModelProfile } = await import("../server/infraConfig");
 
-    assert(normalizeModelMode("atom") === "atom", "atom resolves to atom");
-    assert(normalizeModelMode("pro") === "atom", "legacy pro migrates to atom");
-    assert(normalizeModelMode("brain-0.1") === "atom", "legacy brain-0.1 migrates to atom");
-    assert(normalizeModelMode("volt") === "volt", "volt resolves to volt");
-    assert(normalizeModelMode("fast") === "volt", "legacy fast migrates to volt");
-    assert(normalizeClientModelType("fast") === "volt", "client normalizer migrates fast -> volt");
-    assert(normalizeClientModelType("pro") === "atom", "client normalizer migrates pro -> atom");
+    assert(normalizeModelMode("astra") === "astra", "astra resolves to astra");
+    assert(normalizeModelMode("atom") === "astra", "legacy atom migrates to astra");
+    assert(normalizeModelMode("pro") === "astra", "legacy pro migrates to astra");
+    assert(normalizeModelMode("fable") === "fable", "fable resolves to fable");
+    assert(normalizeModelMode("volt") === "astra", "legacy volt resolves cleanly to astra");
+    assert(normalizeModelMode("turbo") === "fable", "legacy turbo migrates to fable");
+    assert(normalizeModelMode("code") === "forge", "legacy code migrates to forge");
+    assert(normalizeModelMode("blender") === "voxel", "legacy blender migrates to voxel");
+    assert(normalizeClientModelType("fast") === "fable", "client normalizer migrates fast -> fable");
+    assert(normalizeClientModelType("pro") === "astra", "client normalizer migrates pro -> astra");
+    assert(normalizeClientModelType("code") === "forge", "client normalizer migrates code -> forge");
+    assert(normalizeClientModelType("godot") === "voxel", "client normalizer migrates godot -> voxel");
 
     await withServerTestEnv(
-      { geminiModel: "gemini-atom-test", geminiVoltModel: "gemini-volt-test" },
+      { geminiModel: null, geminiVoltModel: null },
       () => {
-        const atom = getInfraModelProfile("atom");
-        const volt = getInfraModelProfile("volt");
-        assert(atom.displayName === "INFRA ATOM" && atom.tagline === "Balanced Intelligence", "ATOM identity must match");
-        assert(volt.displayName === "INFRA VOLT" && volt.tagline === "High-Speed Inference", "VOLT identity must match");
-        assert(atom.geminiModel !== volt.geminiModel, "ATOM and VOLT should target distinct Gemini reasoning/speed models");
+        const astra = getInfraModelProfile("astra");
+        const fable = getInfraModelProfile("fable");
+        const forge = getInfraModelProfile("forge");
+        const voxel = getInfraModelProfile("voxel");
+        assert(astra.displayName === "INFRA ASTRA", "ASTRA identity must match");
+        assert(fable.displayName === "INFRA FABLE", "FABLE identity must match");
+        assert(forge.displayName === "INFRA FORGE", "FORGE identity must match");
+        assert(voxel.displayName === "INFRA VOXEL", "VOXEL identity must match");
+        assert(astra.geminiModel !== fable.geminiModel, "ASTRA and FABLE should use distinct Gemini defaults when GEMINI_MODEL is unset");
       }
     );
   });
@@ -69,7 +78,7 @@ async function runTests() {
     const { compileInfraSystemInstruction } = await import("../server/infraConfig");
 
     const prompt = compileInfraSystemInstruction({
-      modelMode: "atom",
+      modelMode: "astra",
       aiStyle: "coding",
       responseLength: "comprehensive",
       emojiFrequency: "none",
@@ -79,7 +88,7 @@ async function runTests() {
       customSystemInstructions: "Always show big-O complexity",
     });
 
-    assert(prompt.includes("INFRA ATOM"), "Prompt must identify INFRA ATOM mode");
+    assert(prompt.includes("INFRA ASTRA"), "Prompt must identify INFRA ASTRA mode");
     assert(prompt.includes("ZERO emojis"), "Prompt must include zero-emoji directive");
     assert(prompt.includes("Gujarati"), "Prompt must include Gujarati directive");
     assert(prompt.includes("Prefers strict TypeScript"), "Prompt must include formatted memories");
@@ -3132,8 +3141,8 @@ async function runTests() {
     }
   });
 
-  // Scenario 87: 6 INFRA models normalization, catalog & safe defaults when GEMINI_MODEL is unset
-  await test("Scenario 87: All 6 INFRA models resolve cleanly even when GEMINI_MODEL env is unset", async () => {
+  // Scenario 87: 4 INFRA models normalization, catalog & safe defaults when GEMINI_MODEL is unset
+  await test("Scenario 87: All 4 INFRA models resolve cleanly even when GEMINI_MODEL env is unset", async () => {
     const {
       normalizeModelMode,
       getAllInfraModelProfiles,
@@ -3142,9 +3151,9 @@ async function runTests() {
     } = await import("../server/infraConfig");
     const { routeInfraModels } = await import("../server/modelRegistry");
 
-    const allModes = ["atom", "volt", "core", "code", "vision", "research"] as const;
+    const allModes = ["astra", "fable", "forge", "voxel"] as const;
     const profiles = getAllInfraModelProfiles();
-    assert(profiles.length === 6, `Expected 6 INFRA model profiles, got ${profiles.length}`);
+    assert(profiles.length === 4, `Expected 4 INFRA model profiles, got ${profiles.length}`);
     for (const mode of allModes) {
       assert(normalizeModelMode(mode) === mode, `Mode ${mode} should normalize cleanly`);
       assert(getInfraModelDisplayName(mode).startsWith("INFRA "), `Display name must start with INFRA`);
@@ -3159,8 +3168,8 @@ async function runTests() {
             requestedTier: mode,
             providerPreference: "gemini",
             allowFallback: true,
-            prompt: mode === "code" ? "Write a TypeScript helper" : "Explain this concept",
-            hasImages: mode === "vision",
+            prompt: mode === "forge" ? "Write a TypeScript helper" : "Explain this concept",
+            hasImages: mode === "voxel",
           });
           assert(
             routed.candidates.some((c) => c.provider === "gemini" && c.enabled && c.modelId.length > 0),
@@ -3375,38 +3384,38 @@ async function runTests() {
       "Malformed key INFRA@1020# must still be rejected"
     );
 
-    assert(getDefaultUpstreamModel("gemini", "volt") === "gemini-3.5-flash-lite", "VOLT must default to gemini-3.5-flash-lite");
-    assert(getDefaultUpstreamModel("gemini", "turbo") === "gemini-3.1-flash-lite", "TURBO must default to gemini-3.1-flash-lite");
-    assert(getDefaultUpstreamModel("gemini", "atom") === "gemini-3.5-flash", "ATOM must default to gemini-3.5-flash");
-    assert(getAllInfraModelProfiles().length === 6, "Core model profiles must remain 6");
-    assert(getAllExtendedInfraModelProfiles().length === 8, "Extended catalog must include volt & turbo & apex (8 total)");
+    assert(getDefaultUpstreamModel("gemini", "volt") === "gemini-3.5-flash-lite", "VOLT alias must default to gemini-3.5-flash-lite");
+    assert(getDefaultUpstreamModel("gemini", "fable") === "gemini-3.1-flash-lite", "FABLE must default to gemini-3.1-flash-lite");
+    assert(getDefaultUpstreamModel("gemini", "astra") === "gemini-3.5-flash", "ASTRA must default to gemini-3.5-flash");
+    assert(getAllInfraModelProfiles().length === 4, "Core model profiles must be 4 (ASTRA, FABLE, FORGE, VOXEL)");
+    assert(getAllExtendedInfraModelProfiles().length === 4, "Extended catalog must match the 4 identities");
 
     await withServerTestEnv(
       { geminiApiKey: "__AI_test_env_key_1234567890", geminiModel: null, geminiVoltModel: null },
       () => {
         const voltRoute = routeInfraModels({ requestedTier: "volt", prompt: "Hi", fastAnswers: true });
         assert(voltRoute.candidates[0]?.modelId === "gemini-3.5-flash-lite", "VOLT route must prioritize gemini-3.5-flash-lite");
-        const turboRoute = routeInfraModels({ requestedTier: "turbo", prompt: "Quick summary" });
-        assert(turboRoute.candidates[0]?.modelId === "gemini-3.1-flash-lite", "TURBO route must prioritize gemini-3.1-flash-lite");
-        const atomRoute = routeInfraModels({ requestedTier: "atom", prompt: "Explain quantum tunneling" });
-        assert(atomRoute.candidates[0]?.modelId === "gemini-3.5-flash", "ATOM route must prioritize gemini-3.5-flash");
+        const fableRoute = routeInfraModels({ requestedTier: "fable", prompt: "Write a short launch poem" });
+        assert(fableRoute.candidates[0]?.modelId === "gemini-3.1-flash-lite", "FABLE route must prioritize gemini-3.1-flash-lite");
+        const astraRoute = routeInfraModels({ requestedTier: "astra", prompt: "Explain quantum tunneling" });
+        assert(astraRoute.candidates[0]?.modelId === "gemini-3.5-flash", "ASTRA route must prioritize gemini-3.5-flash");
       }
     );
 
     assert(INFRA_BOTS.length >= 8, "Must expose at least 8 real built-in specialist bots");
     const coder = resolveActiveInfraBot({ botId: "turbo-coder" });
-    assert(coder?.id === "turbo-coder" && coder.defaultModel === "code", "turbo-coder bot must resolve cleanly");
+    assert(coder?.id === "turbo-coder" && coder.defaultModel === "forge", "turbo-coder bot must resolve cleanly to forge");
     const custom = resolveActiveInfraBot({
       customBot: { name: "SQL Reviewer\n", systemDirective: "Review SQL queries carefully.", defaultModel: "core" },
     });
-    assert(custom?.isCustom && custom.name === "SQL Reviewer" && custom.defaultModel === "core", "Custom bot payload must sanitize and resolve");
+    assert(custom?.isCustom && custom.name === "SQL Reviewer" && custom.defaultModel === "astra", "Custom bot payload must sanitize and migrate core -> astra");
 
     const prompt = compileInfraSystemInstruction({
-      modelMode: "code",
+      modelMode: "forge",
       botName: coder?.name,
       botDirective: coder?.systemDirective,
     });
-    assert(prompt.includes("[ACTIVE SPECIALIST BOT: Code Architect]"), "System instruction must include active bot directive");
+    assert(prompt.includes("[BOT: FORGE Architect]"), "System instruction must include active FORGE bot directive");
 
     const aiProvidersSrc = fs.readFileSync("server/aiProviders.ts", "utf8");
     assert(aiProvidersSrc.includes("googleSearchFallbackAttempted"), "runGeminiTurn must gracefully fall back when googleSearch hits quota");
@@ -5729,6 +5738,345 @@ async function runTests() {
           workspaceDb.gitSnapshots.delete(s.id);
         }
       }
+    }
+  });
+
+  // Scenario 132: 4-Identity Consolidation (ASTRA, FABLE, FORGE, VOXEL), Health Endpoint & Smart Routing
+  await test("Scenario 132: Health & models endpoints expose strictly 4 AI identities and route FORGE/VOXEL to Codex/Claude", async () => {
+    const { createInfraApp } = await import("../server/createApp");
+    const { dispatchExpressRequest } = await import("../netlify/functions/api");
+    const { INFRA_MODEL_CATALOG } = await import("../src/services/infBrainService");
+    const { routeInfraModels } = await import("../server/modelRegistry");
+
+    assert(
+      INFRA_MODEL_CATALOG.length === 4 &&
+        INFRA_MODEL_CATALOG.map((m) => m.id).join(",") === "astra,fable,forge,voxel",
+      `Frontend INFRA_MODEL_CATALOG must contain strictly astra,fable,forge,voxel, got ${INFRA_MODEL_CATALOG.map((m) => m.id).join(",")}`
+    );
+
+    const app = await createInfraApp();
+    const healthRes = await dispatchExpressRequest(app, new Request("http://localhost:3000/api/infra/health"));
+    const healthJson = (await healthRes.json()) as any;
+    const healthIds = Object.keys(healthJson.models || {});
+    assert(
+      healthRes.status === 200 &&
+        healthIds.length === 4 &&
+        healthIds.join(",") === "astra,fable,forge,voxel",
+      `/api/infra/health must return strictly 4 identities, got ${healthIds.join(",")}`
+    );
+
+    const modelsRes = await dispatchExpressRequest(app, new Request("http://localhost:3000/api/brain/models"));
+    const modelsJson = (await modelsRes.json()) as any;
+    assert(
+      modelsRes.status === 200 && Array.isArray(modelsJson.models) && modelsJson.models.length === 4,
+      `/api/brain/models must return strictly 4 identities, got ${modelsJson?.models?.length}`
+    );
+
+    await withServerTestEnv(
+      {
+        claudeApiKey: "sk-ant-test-forge-1234567890",
+        openAiApiKey: "sk-test-forge-openai-1234567890",
+        geminiApiKey: "AIzaSyTestForgeGemini1234567890",
+      },
+      () => {
+        const forgeRoute = routeInfraModels({ requestedTier: "forge", prompt: "Refactor multi-file TypeScript backend", allowFallback: true });
+        assert(
+          forgeRoute.candidates[0]?.provider === "codex" || forgeRoute.candidates[0]?.provider === "claude",
+          `FORGE coding prompt must prioritize codex/claude first, got ${forgeRoute.candidates[0]?.provider}`
+        );
+        const voxelRoute = routeInfraModels({ requestedTier: "voxel", prompt: "Create a Blender bpy low-poly crate and export GLB for Godot 4", allowFallback: true });
+        assert(
+          voxelRoute.candidates[0]?.provider === "claude" || voxelRoute.candidates[0]?.provider === "codex",
+          `VOXEL Blender/Godot prompt must prioritize claude/codex first, got ${voxelRoute.candidates[0]?.provider}`
+        );
+      }
+    );
+  });
+
+  // Scenario 133: VOXEL Blender 3D Engine (AST Sandbox, Honest Binary Detection & Real Subprocess Execution/Inspection)
+  await test("Scenario 133: Blender engine blocks unsafe bpy AST, reports missing binary honestly, and executes/inspects real BLENDER_BIN runtime", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { deleteAllUserTasksAndWorkspace } = await import("../server/executionEngine");
+    const {
+      executeBlenderTask,
+      inspectBlenderProject,
+      validateBpyScriptSandbox,
+    } = await import("../server/engines/blenderEngine");
+    const { workspaceDb } = await import("../server/core/workspaceSchema");
+
+    // 1. AST Sandbox must reject unsafe OS / network / traversal calls in bpy scripts
+    const unsafeRes = validateBpyScriptSandbox("import bpy, subprocess\nsubprocess.run(['rm', '-rf', '/'])\n");
+    assert(!unsafeRes.allowed && unsafeRes.errors.length > 0, "Blender sandbox must reject subprocess import/calls");
+    const traversalRes = validateBpyScriptSandbox("import bpy\nbpy.ops.wm.open_mainfile(filepath='../../etc/passwd')\n");
+    assert(!traversalRes.allowed, "Blender sandbox must reject path traversal in bpy script");
+
+    const uid = `sc133-${Date.now()}`;
+    const wsId = "voxel-blender";
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "infra-blender-bin-"));
+    const prevBlenderBin = process.env.BLENDER_BIN;
+
+    try {
+      // 2. When BLENDER_BIN is unset (and host lacks blender), report BLENDER_BINARY_MISSING honestly
+      delete process.env.BLENDER_BIN;
+      const missingRes = await executeBlenderTask({
+        uid,
+        workspaceId: wsId,
+        assetName: "crate_prop",
+        taskPrompt: "Create a low-poly wooden crate",
+        approved: true,
+      });
+      if (!missingRes.binaryFound) {
+        assert(
+          !missingRes.ok && !missingRes.executed && missingRes.code === "BLENDER_BINARY_MISSING",
+          `Expected BLENDER_BINARY_MISSING when host lacks blender, got ${JSON.stringify(missingRes)}`
+        );
+        assert((missingRes.setupInstructions || []).length >= 2, "Must provide clear Blender setup instructions");
+      }
+
+      // 3. Real subprocess execution via BLENDER_BIN wrapper generating valid .blend + GLB v2 (.glb) files
+      const fakeBlenderScript = path.join(tmpDir, "blender-runtime.js");
+      fs.writeFileSync(
+        fakeBlenderScript,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  console.log('Blender 4.2.1');
+  process.exit(0);
+}
+const pyIdx = args.indexOf('--python');
+const pyFile = pyIdx >= 0 ? args[pyIdx + 1] : '';
+if (pyFile && fs.existsSync(pyFile)) {
+  const src = fs.readFileSync(pyFile, 'utf8');
+  if (src.includes('__INFRA_BLEND_INSPECT__')) {
+    console.log('__INFRA_BLEND_INSPECT__' + JSON.stringify({
+      objects: [{ name: 'CrateBody', type: 'MESH', vertices: 24, faces: 6, location: [0, 0, 0] }],
+      materials: ['WoodMat'],
+      cameras: ['MainCamera'],
+      lights: ['SunLight'],
+      animations: [],
+      collections: ['SceneCollection']
+    }));
+    process.exit(0);
+  }
+}
+fs.mkdirSync(path.join(process.cwd(), 'assets/blender'), { recursive: true });
+fs.mkdirSync(path.join(process.cwd(), 'assets/models'), { recursive: true });
+fs.writeFileSync(path.join(process.cwd(), 'assets/blender/crate_prop.blend'), Buffer.from('BLENDER-v402TEST'));
+const gltfJson = Buffer.from(JSON.stringify({
+  asset: { version: '2.0', generator: 'Blender 4.2.1' },
+  nodes: [{ name: 'CrateBody', mesh: 0, translation: [0, 0, 0] }],
+  materials: [{ name: 'WoodMat' }],
+  cameras: [{ name: 'MainCamera' }]
+}));
+const header = Buffer.alloc(20);
+header.writeUInt32LE(0x46546c67, 0);
+header.writeUInt32LE(2, 4);
+header.writeUInt32LE(20 + gltfJson.length, 8);
+header.writeUInt32LE(gltfJson.length, 12);
+header.writeUInt32LE(0x4e4f534a, 16);
+fs.writeFileSync(path.join(process.cwd(), 'assets/models/crate_prop.glb'), Buffer.concat([header, gltfJson]));
+console.log('Saved blend & glb cleanly');
+`,
+        { mode: 0o755 }
+      );
+
+      process.env.BLENDER_BIN = fakeBlenderScript;
+      const execRes = await executeBlenderTask({
+        uid,
+        workspaceId: wsId,
+        assetName: "crate_prop",
+        taskPrompt: "Create a low-poly wooden crate",
+        optimizeLowPoly: true,
+        approved: true,
+      });
+      assert(
+        execRes.ok && execRes.executed && execRes.binaryFound && execRes.blenderVersion === "Blender 4.2.1",
+        `Expected real BLENDER_BIN execution to succeed, got ${JSON.stringify(execRes)}`
+      );
+      assert(
+        execRes.generatedFiles.some((f) => f.path === "assets/blender/crate_prop.blend") &&
+          execRes.generatedFiles.some((f) => f.path === "assets/models/crate_prop.glb"),
+        "Generated files must include both .blend and .glb artifacts"
+      );
+
+      const glbInspect = await inspectBlenderProject({ uid, workspaceId: wsId, relativePath: "assets/models/crate_prop.glb" });
+      assert(
+        glbInspect.ok && glbInspect.format === "glb" && glbInspect.scene?.objects[0]?.name === "CrateBody",
+        `GLB inspection must extract CrateBody node, got ${JSON.stringify(glbInspect)}`
+      );
+
+      const blendInspect = await inspectBlenderProject({ uid, workspaceId: wsId, relativePath: "assets/blender/crate_prop.blend" });
+      assert(
+        blendInspect.ok && blendInspect.format === "blend" && blendInspect.scene?.materials.includes("WoodMat"),
+        `BLEND inspection must extract WoodMat material, got ${JSON.stringify(blendInspect)}`
+      );
+    } finally {
+      if (prevBlenderBin === undefined) delete process.env.BLENDER_BIN;
+      else process.env.BLENDER_BIN = prevBlenderBin;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      deleteAllUserTasksAndWorkspace(uid);
+      if (typeof (workspaceDb as any).deleteAllForUser === "function") {
+        (workspaceDb as any).deleteAllForUser(uid);
+      } else if (typeof workspaceDb.gitSnapshots?.listByUid === "function") {
+        for (const s of workspaceDb.gitSnapshots.listByUid(uid)) {
+          workspaceDb.gitSnapshots.delete(s.id);
+        }
+      }
+    }
+  });
+
+  // Scenario 134: Godot 4 Inspection, Incremental Config Update, Reference Repair, Binary-Safe & Secret-Filtered ZIP
+  await test("Scenario 134: Godot 4 engine inspects, updates project.godot incrementally, repairs res:// paths, and preserves binary files while stripping secrets in ZIP", async () => {
+    const JSZip = (await import("jszip")).default;
+    const fs = await import("node:fs");
+    const pathMod = await import("node:path");
+    const {
+      deleteAllUserTasksAndWorkspace,
+      exportWorkspaceZipBuffer,
+      extractWorkspaceZipArchive,
+      inspectWorkspaceZipArchive,
+      resolveSafeWorkspacePath,
+      saveWorkspaceFile,
+    } = await import("../server/executionEngine");
+    const {
+      exportGodotProjectZip,
+      inspectGodotWorkspaceProject,
+      repairGodotSceneReferences,
+      scaffoldGodotProjectToWorkspace,
+      updateGodotProjectConfig,
+    } = await import("../server/engines/godotEngine");
+    const { deleteUserZipExports } = await import("../server/zipBuilder");
+
+    const uid = `sc134-${Date.now()}`;
+    const wsId = "godot-pro";
+    try {
+      await scaffoldGodotProjectToWorkspace({
+        uid,
+        workspaceId: wsId,
+        projectName: "Skyline Knights",
+        genre: "platformer_2d",
+        approved: true,
+      });
+
+      // Add a binary PNG asset + an accidental .env secret file
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe, 0xab]);
+      const pngAbs = resolveSafeWorkspacePath(uid, wsId, "assets/sprites/hero.png");
+      fs.mkdirSync(pathMod.dirname(pngAbs), { recursive: true });
+      fs.writeFileSync(pngAbs, pngBytes);
+      saveWorkspaceFile(uid, wsId, ".env.production", "GEMINI_API_KEY=secret_do_not_export\n");
+
+      // Incremental project.godot update must preserve existing SignalBus autoload while adding GameState + dash input + Android preset
+      const cfgOut = await updateGodotProjectConfig({
+        uid,
+        workspaceId: wsId,
+        projectName: "Skyline Knights Remastered",
+        autoloads: { GameState: "scripts/SignalBus.gd" },
+        inputActions: [{ name: "dash", keycode: "K" }],
+        androidExport: { packageName: "com.infra.skyline", appName: "Skyline Knights" },
+        approved: true,
+      });
+      assert(cfgOut.ok && cfgOut.inspection.projectName === "Skyline Knights Remastered", "Config update must rename project cleanly");
+      assert(Boolean(cfgOut.inspection.autoloads.SignalBus) && Boolean(cfgOut.inspection.autoloads.GameState), "Config update must preserve SignalBus and add GameState autoload");
+      assert(cfgOut.inspection.inputActions.includes("dash") && cfgOut.inspection.hasAndroidExportPreset, "Config update must add dash input and Android preset");
+
+      // Introduce broken res:// reference (wrong subfolder) and repair it automatically
+      saveWorkspaceFile(
+        uid,
+        wsId,
+        "scenes/HeroBroken.tscn",
+        '[gd_scene format=3]\n[ext_resource type="Texture2D" path="res://wrong_dir/hero.png" id="1_tex"]\n[node name="Hero" type="Node2D"]\n'
+      );
+      const beforeInspect = await inspectGodotWorkspaceProject(uid, wsId);
+      assert(beforeInspect.brokenReferences.some((r) => r.target === "wrong_dir/hero.png"), "Inspector must detect broken res://wrong_dir/hero.png");
+
+      const repairRes = await repairGodotSceneReferences({ uid, workspaceId: wsId, approved: true });
+      assert(
+        repairRes.repaired.some((r) => r.oldTarget === "wrong_dir/hero.png" && r.newTarget === "assets/sprites/hero.png"),
+        `Scene repair must resolve wrong_dir/hero.png -> assets/sprites/hero.png, got ${JSON.stringify(repairRes)}`
+      );
+
+      // Export binary-safe Godot & Workspace ZIPs and confirm .env is stripped while hero.png bytes are exact
+      const godotZip = await exportGodotProjectZip({ uid, workspaceId: wsId, projectName: "Skyline" });
+      const loadedGodotZip = await JSZip.loadAsync(godotZip.buffer);
+      assert(!loadedGodotZip.file(".env.production"), "Secret .env.production must be excluded from Godot ZIP export");
+      const exportedPng = await loadedGodotZip.file("assets/sprites/hero.png")?.async("nodebuffer");
+      assert(exportedPng && exportedPng.equals(pngBytes), "Binary PNG bytes must be preserved identically across Godot ZIP export");
+
+      const wsZip = await exportWorkspaceZipBuffer(uid, wsId);
+      const b64 = wsZip.buffer.toString("base64");
+      const zipInspect = await inspectWorkspaceZipArchive(b64);
+      assert(
+        zipInspect.detectedProjectTypes.includes("godot4") &&
+          zipInspect.files.some((f) => f.path === "assets/sprites/hero.png" && f.isBinary),
+        "Pre-extraction ZIP inspector must detect godot4 project and binary PNG asset"
+      );
+
+      const wsImportUid = `${uid}-reimport`;
+      try {
+        const extracted = await extractWorkspaceZipArchive(wsImportUid, "reimported", b64);
+        assert(extracted.importedFiles.includes("assets/sprites/hero.png"), "Round-trip ZIP import must extract hero.png cleanly");
+      } finally {
+        deleteAllUserTasksAndWorkspace(wsImportUid);
+      }
+    } finally {
+      deleteAllUserTasksAndWorkspace(uid);
+      deleteUserZipExports(uid);
+    }
+  });
+
+  // Scenario 135: Netlify Chat Immediate TTFB Preamble & Honest Diagnostic Error Passthrough
+  await test("Scenario 135: Netlify chat emits immediate : connected SSE frame and surfaces diagnostic non-overload provider errors", async () => {
+    const netlifyChat = (await import("../netlify/functions/chat")).default;
+    const { seedVerifiedTokenForTests, clearVerifiedTokenCacheForTests } = await import("../server/firebaseAdmin");
+
+    const testJwt = "eyJhbGciOiJSUzI1NiJ9.eyJ1aWQiOiJzYzEzNS1uZXRsaWZ5LXVzZXIifQ.c2ln";
+    seedVerifiedTokenForTests(testJwt, {
+      uid: "sc135-netlify-user",
+      email: "sc135@example.com",
+      emailVerified: true,
+      isAnonymous: false,
+      signInProvider: "google.com",
+      customAttributes: {},
+    });
+
+    try {
+      await withServerTestEnv(
+        {
+          geminiApiKey: null,
+          openAiApiKey: null,
+          anthropicApiKey: null,
+        },
+        async () => {
+          const req = new Request("http://localhost:3000/.netlify/functions/chat", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${testJwt}`,
+            },
+            body: JSON.stringify({
+              message: "Hello INFRA",
+              modelType: "astra",
+            }),
+          });
+          const res = await netlifyChat(req);
+          assert(res.status === 200, `Expected HTTP 200 SSE response, got ${res.status}`);
+          const sseBody = await res.text();
+          assert(
+            sseBody.startsWith(": connected\n\n"),
+            `Netlify chat SSE stream must flush immediate ': connected' preamble for instant TTFB, got: ${JSON.stringify(sseBody.slice(0, 80))}`
+          );
+          assert(
+            sseBody.includes('"type":"error"') && !sseBody.includes("INFRA is temporarily busy right now"),
+            `Non-overload error must surface diagnostic reason instead of generic busy mask, got: ${sseBody}`
+          );
+        }
+      );
+    } finally {
+      clearVerifiedTokenCacheForTests();
     }
   });
 

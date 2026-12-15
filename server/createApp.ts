@@ -133,9 +133,11 @@ import {
   deleteWorkspaceEntry,
   detectWorkspaceProject,
   exportWorkspaceZipArchive,
+  exportWorkspaceZipBuffer,
   extractWorkspaceZipArchive,
   getGitWorkspaceStatus,
   getUserTask,
+  inspectWorkspaceZipArchive,
   installGitHubRepoInWorkspace,
   installPackageInWorkspace,
   listFileHistory,
@@ -453,10 +455,10 @@ export async function createInfraApp(options?: CreateInfraAppOptions): Promise<e
     });
   });
 
-  // GET /api/infra/health & /api/brain/status — Sanitized 6-Model & 4-Provider Readiness (no internal secrets or failure traces)
+  // GET /api/infra/health & /api/brain/status — Sanitized 4-Identity & 4-Provider Readiness (no internal secrets or failure traces)
   const handleInfraHealth = (_req: express.Request, res: express.Response) => {
     const avail = getProviderAvailability();
-    const profiles = (['atom', 'volt', 'core', 'code', 'vision', 'research'] as const).map((m) =>
+    const profiles = (['astra', 'fable', 'forge', 'voxel'] as const).map((m) =>
       getInfraModelProfile(m)
     );
     const ready = avail.infra.available;
@@ -1422,16 +1424,9 @@ export async function createInfraApp(options?: CreateInfraAppOptions): Promise<e
       );
 
       const safePublicMessage =
-        errCode === 'NO_AI_PROVIDER_CONFIGURED' ||
-        errCode === 'AGE_ELIGIBILITY_BLOCKED' ||
-        errCode === 'CREDITS_EXHAUSTED' ||
-        errCode === 'MODEL_CONFIG_INVALID' ||
-        errCode === 'PROVIDER_AUTH_FAILED' ||
-        errCode === 'MODEL_NOT_FOUND' ||
-        errCode === 'PROVIDER_RATE_LIMITED' ||
-        errCode === 'PROVIDER_TIMEOUT'
-          ? rawErrMsg
-          : INFRA_FRIENDLY_BUSY_MESSAGE;
+        errCode === 'PROVIDER_OVERLOADED'
+          ? INFRA_FRIENDLY_BUSY_MESSAGE
+          : rawErrMsg || INFRA_FRIENDLY_BUSY_MESSAGE;
 
       if (!res.writableEnded) {
         res.write(`data: ${JSON.stringify({
@@ -2167,6 +2162,19 @@ export async function createInfraApp(options?: CreateInfraAppOptions): Promise<e
     }
   });
 
+  app.post("/api/workspace/zip/inspect", largeBodyParser, async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    const { base64Zip } = req.body || {};
+    try {
+      const inspection = await inspectWorkspaceZipArchive(base64Zip);
+      res.json({ success: true, inspection });
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to inspect ZIP archive.") });
+    }
+  });
+
   app.post("/api/workspace/zip/import", largeBodyParser, async (req, res) => {
     const authUser = await requireAuth(req, res);
     if (!authUser) return;
@@ -2178,6 +2186,23 @@ export async function createInfraApp(options?: CreateInfraAppOptions): Promise<e
       res.json({ success: true, ...imported });
     } catch (err: any) {
       res.status(400).json({ error: redactSecrets(err?.message || "Failed to import ZIP archive.") });
+    }
+  });
+
+  app.get("/api/workspace/zip/download", async (req, res) => {
+    const authUser = await requireAuth(req, res);
+    if (!authUser) return;
+    if (!requireVerifiedAccount(authUser, res)) return;
+    const workspaceId = typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'default';
+    try {
+      const exported = await exportWorkspaceZipBuffer(authUser.uid, workspaceId);
+      res.setHeader("Content-Type", "application/zip");
+      res.setHeader("Content-Disposition", `attachment; filename="${exported.fileName}"`);
+      res.setHeader("X-Infra-File-Count", String(exported.fileCount));
+      res.setHeader("X-Infra-Excluded-Secrets", String(exported.excludedSecrets));
+      res.send(exported.buffer);
+    } catch (err: any) {
+      res.status(400).json({ error: redactSecrets(err?.message || "Failed to download workspace ZIP.") });
     }
   });
 

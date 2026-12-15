@@ -7,6 +7,7 @@ import { Worker } from 'node:worker_threads';
 import JSZip from 'jszip';
 import { infraEventBus } from './core/eventBus';
 import { resolveWorkspacesRoot } from './runtimePaths';
+import { isSecretArchivePath } from './zipBuilder';
 import {
   AgentTask,
   AgentTaskStatus,
@@ -674,9 +675,117 @@ export function searchWorkspace(
   return hits;
 }
 
+export interface WorkspaceZipInspectionEntry {
+  path: string;
+  uncompressedSize: number;
+  compressedSize: number;
+  isBinary: boolean;
+  excludedReason?: string;
+}
+
+export interface WorkspaceZipInspection {
+  fileCount: number;
+  importableCount: number;
+  totalUncompressedBytes: number;
+  totalCompressedBytes: number;
+  detectedProjectTypes: string[];
+  warnings: string[];
+  files: WorkspaceZipInspectionEntry[];
+}
+
+export async function inspectWorkspaceZipArchive(base64Zip: string): Promise<WorkspaceZipInspection> {
+  const cleanB64 = (base64Zip || '').replace(/^data:[^;]+;base64,/, '').trim();
+  if (!cleanB64) {
+    throw new Error('Empty ZIP archive payload.');
+  }
+  const buf = Buffer.from(cleanB64, 'base64');
+  if (buf.length > 15 * 1024 * 1024) {
+    throw new Error('ZIP archive exceeds 15MB upload limit.');
+  }
+
+  const zip = await JSZip.loadAsync(buf);
+  const files: WorkspaceZipInspectionEntry[] = [];
+  const warnings: string[] = [];
+  const projectTypes = new Set<string>();
+  let totalUncompressedBytes = 0;
+  let totalCompressedBytes = 0;
+  let importableCount = 0;
+
+  for (const [entryName, entry] of Object.entries(zip.files)) {
+    if (entry.dir) continue;
+    const rawOriginalName =
+      typeof (entry as any).unsafeOriginalName === 'string'
+        ? (entry as any).unsafeOriginalName
+        : entryName;
+    const cleanRel = entryName.replace(/\\/g, '/').replace(/^\/+/, '');
+    const normalizedOrig = rawOriginalName.replace(/\\/g, '/');
+
+    let excludedReason: string | undefined;
+    if (
+      !cleanRel ||
+      cleanRel.includes('..') ||
+      cleanRel.includes('\0') ||
+      path.isAbsolute(cleanRel) ||
+      normalizedOrig.includes('..') ||
+      normalizedOrig.includes('\0') ||
+      path.isAbsolute(normalizedOrig)
+    ) {
+      excludedReason = 'unsafe_path';
+      warnings.push(`Rejected unsafe ZIP path: ${rawOriginalName}`);
+    } else if (cleanRel.startsWith('.git/') || cleanRel.startsWith('node_modules/') || cleanRel.startsWith('__MACOSX/')) {
+      excludedReason = 'ignored_directory';
+    } else if (isSecretArchivePath(cleanRel)) {
+      excludedReason = 'secret_file_excluded';
+      warnings.push(`Excluded secret/credential file: ${cleanRel}`);
+    }
+
+    const contentBuf = await entry.async('nodebuffer');
+    const uncompressedSize = contentBuf.length;
+    const compressedSize = Number((entry as any)?._data?.compressedSize ?? uncompressedSize);
+    const isBinary =
+      /\.(png|jpe?g|webp|gif|glb|gltf|blend|ogg|wav|mp3|ttf|otf|woff2|bin|pck|so|dll|exe)$/i.test(cleanRel) ||
+      contentBuf.subarray(0, 512).includes(0);
+
+    if (!excludedReason) {
+      totalUncompressedBytes += uncompressedSize;
+      totalCompressedBytes += compressedSize;
+      importableCount++;
+      if (cleanRel === 'project.godot' || cleanRel.endsWith('/project.godot')) projectTypes.add('godot4');
+      if (/\.(blend|glb|gltf)$/i.test(cleanRel)) projectTypes.add('blender');
+      if (cleanRel === 'package.json') projectTypes.add('node');
+      if (cleanRel === 'requirements.txt' || cleanRel === 'pyproject.toml') projectTypes.add('python');
+    }
+
+    files.push({
+      path: cleanRel || rawOriginalName,
+      uncompressedSize,
+      compressedSize,
+      isBinary,
+      ...(excludedReason ? { excludedReason } : {}),
+    });
+  }
+
+  if (importableCount > 400) {
+    warnings.push(`Archive contains ${importableCount} files; extraction is capped at 400 files.`);
+  }
+  if (totalUncompressedBytes > 35 * 1024 * 1024) {
+    warnings.push('Uncompressed archive exceeds 35MB security ceiling.');
+  }
+
+  return {
+    fileCount: files.length,
+    importableCount,
+    totalUncompressedBytes,
+    totalCompressedBytes,
+    detectedProjectTypes: Array.from(projectTypes),
+    warnings,
+    files: files.slice(0, 450),
+  };
+}
+
 export async function extractWorkspaceZipArchive(
   uid: string,
-  workspaceId: string,
+  workspaceId: string = 'default',
   base64Zip: string
 ): Promise<{ importedFiles: string[]; skippedEntries: string[] }> {
   const cleanB64 = (base64Zip || '').replace(/^data:[^;]+;base64,/, '').trim();
@@ -684,8 +793,8 @@ export async function extractWorkspaceZipArchive(
     throw new Error('Empty ZIP archive payload.');
   }
   const buf = Buffer.from(cleanB64, 'base64');
-  if (buf.length > 12 * 1024 * 1024) {
-    throw new Error('ZIP archive exceeds 12MB upload limit.');
+  if (buf.length > 15 * 1024 * 1024) {
+    throw new Error('ZIP archive exceeds 15MB upload limit.');
   }
 
   const zip = await JSZip.loadAsync(buf);
@@ -694,7 +803,7 @@ export async function extractWorkspaceZipArchive(
   let totalUncompressed = 0;
 
   for (const [entryName, entry] of Object.entries(zip.files)) {
-    if (importedFiles.length >= 200) {
+    if (importedFiles.length >= 400) {
       skippedEntries.push(`${entryName} (file count cap exceeded)`);
       continue;
     }
@@ -719,6 +828,10 @@ export async function extractWorkspaceZipArchive(
     if (cleanRel.startsWith('.git/') || cleanRel.startsWith('node_modules/') || cleanRel.startsWith('__MACOSX/')) {
       continue;
     }
+    if (isSecretArchivePath(cleanRel)) {
+      skippedEntries.push(`${cleanRel} (secret file excluded)`);
+      continue;
+    }
 
     if (entry.dir) {
       try {
@@ -732,8 +845,8 @@ export async function extractWorkspaceZipArchive(
 
     const contentBuf = await entry.async('nodebuffer');
     totalUncompressed += contentBuf.length;
-    if (totalUncompressed > 10 * 1024 * 1024) {
-      throw new Error('Uncompressed ZIP contents exceed 10MB security ceiling.');
+    if (totalUncompressed > 35 * 1024 * 1024) {
+      throw new Error('Uncompressed ZIP contents exceed 35MB security ceiling.');
     }
     try {
       const target = resolveSafeWorkspacePath(uid, workspaceId, cleanRel);
@@ -748,26 +861,49 @@ export async function extractWorkspaceZipArchive(
   return { importedFiles, skippedEntries };
 }
 
-export async function exportWorkspaceZipArchive(
+export async function exportWorkspaceZipBuffer(
   uid: string,
   workspaceId: string = 'default'
-): Promise<{ fileName: string; base64: string; fileCount: number }> {
-  const entries = listWorkspaceFiles(uid, workspaceId).filter((e) => !e.isDirectory);
+): Promise<{ fileName: string; buffer: Buffer; fileCount: number; excludedSecrets: number }> {
+  const entries = listWorkspaceFiles(uid, workspaceId).filter(
+    (e) => !e.isDirectory && !e.path.startsWith('.git/') && !e.path.startsWith('node_modules/')
+  );
   const zip = new JSZip();
   let count = 0;
-  for (const item of entries.slice(0, 300)) {
-    if (item.size > 2 * 1024 * 1024) continue;
+  let excludedSecrets = 0;
+
+  for (const item of entries.slice(0, 400)) {
+    if (isSecretArchivePath(item.path)) {
+      excludedSecrets++;
+      continue;
+    }
+    if (item.size > 5 * 1024 * 1024) continue;
     try {
       const full = resolveSafeWorkspacePath(uid, workspaceId, item.path);
       zip.file(item.path, fs.readFileSync(full));
       count++;
     } catch {}
   }
-  const base64 = await zip.generateAsync({ type: 'base64', compression: 'DEFLATE' });
+
+  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
   return {
     fileName: `infra-workspace-${sanitizeSegment(workspaceId)}.zip`,
-    base64,
+    buffer,
     fileCount: count,
+    excludedSecrets,
+  };
+}
+
+export async function exportWorkspaceZipArchive(
+  uid: string,
+  workspaceId: string = 'default'
+): Promise<{ fileName: string; base64: string; fileCount: number; excludedSecrets: number }> {
+  const out = await exportWorkspaceZipBuffer(uid, workspaceId);
+  return {
+    fileName: out.fileName,
+    base64: out.buffer.toString('base64'),
+    fileCount: out.fileCount,
+    excludedSecrets: out.excludedSecrets,
   };
 }
 
